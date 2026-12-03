@@ -409,7 +409,7 @@ optuna==4.9.0 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (p
     # via
     #   neuralforecast
     #   scale-forecasting
-packaging==26.2 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
+packaging==26.4 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via
     #   accelerate
     #   captum
@@ -429,6 +429,7 @@ packaging==26.2 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or 
     #   torchmetrics
     #   transformers
     #   utilsforecast
+    #   virtualenv
 pandas==2.3.3 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via
     #   catboost
@@ -447,14 +448,12 @@ pandas==2.3.3 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (p
     #   utilsforecast
 patsy==1.0.2 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via statsmodels
-pillow==12.3.0 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
+pillow==13.0.0 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via
     #   matplotlib
     #   tensorboard
 platformdirs==4.11.0 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
-    # via
-    #   python-discovery
-    #   virtualenv
+    # via virtualenv
 plotly==6.9.0 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via
     #   catboost
@@ -530,7 +529,7 @@ python-dateutil==2.9.0.post0 ; (platform_machine == 'arm64' and sys_platform == 
     #   kubernetes
     #   matplotlib
     #   pandas
-python-discovery==1.5.0 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
+python-discovery==1.9.9 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via virtualenv
 pytorch-lightning==2.5.6 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via
@@ -736,7 +735,7 @@ utilsforecast==0.2.16 ; (platform_machine == 'arm64' and sys_platform == 'darwin
     # via
     #   neuralforecast
     #   statsforecast
-virtualenv==21.7.0 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
+virtualenv==21.15.14 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via ray
 websocket-client==1.9.2 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via kubernetes
