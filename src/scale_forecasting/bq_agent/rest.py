@@ -8,12 +8,15 @@ forcing extra generated gRPC client distributions onto workers or notebooks.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import time
 from typing import Any
 
 from ..errors import RegistryError, require_modules
+
+logger = logging.getLogger(__name__)
 
 GEMINI_ANALYTICS_BASE_URL = "https://geminidataanalytics.googleapis.com/v1"
 KNOWLEDGE_CATALOG_BASE_URL = "https://dataplex.googleapis.com/v1"
@@ -188,8 +191,8 @@ def resolve_project_number(
         if num.isdigit():
             _PROJECT_NUMBER_CACHE[proj] = num
             return num
-    except Exception:  # noqa: BLE001 - degrade cleanly to list URL when offline
-        pass
+    except Exception as exc:  # noqa: BLE001 - degrade cleanly to list URL when offline
+        logger.debug("Skipping GCS project-number lookup for %s: %s", proj, exc)
 
     _PROJECT_NUMBER_CACHE[proj] = ""
     return None

@@ -358,3 +358,19 @@ def test_visual_architecture_sync_and_drift_detection(tmp_path: Path) -> None:
     agent_surfaces.write_agent_surfaces(tmp_path)
     assert agent_surfaces.check_agent_surfaces(tmp_path) == []
     assert "(37 Models Total)" in visual_dst.read_text(encoding="utf-8")
+
+
+def test_render_release_notes_falls_back_to_cwd_and_rc_base_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Installed wheel without adjacent CHANGELOG.md resolves cwd CHANGELOG.md and RC tags."""
+    monkeypatch.setattr(agent_surfaces, "_default_repo_root", lambda: tmp_path / "site_packages")
+    monkeypatch.chdir(REPO_ROOT)
+
+    notes_final = agent_surfaces.render_release_notes("1.10.0")
+    assert "Release `v1.10.0` of `scale-forecasting`." not in notes_final
+    assert "Knowledge Catalog" in notes_final
+
+    notes_rc = agent_surfaces.render_release_notes("1.10.0rc1")
+    assert "# `scale-forecasting` v1.10.0rc1" in notes_rc
+    assert "Knowledge Catalog" in notes_rc

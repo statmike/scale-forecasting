@@ -2298,17 +2298,24 @@ def bump_version(
 def render_release_notes(version: str, repo_root: Path | None = None) -> str:
     """Render human-first GitHub Release notes for ``version`` from ``CHANGELOG.md``."""
     ver = version.strip().lstrip("v")
+    base_ver = re.sub(r"rc\d+$", "", ver)
     root = repo_root or _default_repo_root()
     changelog_path = root / "CHANGELOG.md"
+    if not changelog_path.is_file() and repo_root is None:
+        cwd_changelog = Path.cwd() / "CHANGELOG.md"
+        if cwd_changelog.is_file():
+            changelog_path = cwd_changelog
     section_body = ""
     if changelog_path.is_file():
         text = changelog_path.read_text(encoding="utf-8")
-        pattern = re.compile(
-            rf"(?ms)^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
-        )
-        m = pattern.search(text)
-        if m:
-            section_body = m.group(1).strip().rstrip("-").strip()
+        for candidate in (ver, base_ver):
+            pattern = re.compile(
+                rf"(?ms)^## \[{re.escape(candidate)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+            )
+            m = pattern.search(text)
+            if m:
+                section_body = m.group(1).strip().rstrip("-").strip()
+                break
 
     if not section_body:
         section_body = f"Release `v{ver}` of `scale-forecasting`."

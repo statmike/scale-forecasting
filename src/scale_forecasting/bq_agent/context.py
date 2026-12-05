@@ -128,7 +128,7 @@ def parse_table_fqn(
     return res
 
 
-def _table_exists(client: Any, fqn: str) -> bool:
+def table_exists(client: Any, fqn: str) -> bool:
     """Return True if ``fqn`` exists in BigQuery and is accessible to ``client``."""
     from google.api_core import exceptions as gcp_exceptions
 
@@ -140,6 +140,9 @@ def _table_exists(client: Any, fqn: str) -> bool:
     except gcp_exceptions.Forbidden:
         logger.warning("Skipping inaccessible table %s during BQ agent scope discovery", fqn)
         return False
+
+
+_table_exists = table_exists
 
 
 def discover_registry_scope(

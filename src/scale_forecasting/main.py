@@ -491,8 +491,8 @@ def _log_console_summary(run_id: str, settings: Settings) -> None:
         _log.info("console Knowledge Catalog glossary: %s", links.glossary_url)
         for job_link in links.by_category("compute"):
             _log.info("console %s: %s", job_link.label, job_link.url)
-    except Exception:  # noqa: BLE001 - console link logging must never affect run completion
-        pass
+    except Exception as exc:  # noqa: BLE001 - console link logging must never affect run completion
+        _log.debug("Skipping console link summary for run %s: %s", run_id, exc)
 
 
 def _emit_airflow(

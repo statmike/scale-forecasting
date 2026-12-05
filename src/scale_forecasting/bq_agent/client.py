@@ -28,9 +28,9 @@ from ..registry.views import VIEW_NAMES
 from .context import (
     BQAgentScope,
     IncludeSourcesMode,
-    _table_exists,
     build_published_context,
     discover_registry_scope,
+    table_exists,
 )
 from .glossary import sync_knowledge_catalog_glossary
 from .rest import (
@@ -205,8 +205,8 @@ class BQAgentResponse:
                         },
                         raw=True,
                     )
-            except Exception:  # noqa: BLE001 - IPython is optional outside notebooks
-                pass
+            except Exception as exc:  # noqa: BLE001 - IPython is optional outside notebooks
+                logger.debug("Skipping IPython Vega-Lite display outside notebook: %s", exc)
 
         frame = self.df
         if (
@@ -385,7 +385,7 @@ def resolve_registry_run_id(
 def _has_any_registry_object(client: Any, project_id: str, dataset_id: str) -> bool:
     """Return True if at least one canonical registry table or view already exists in BigQuery."""
     return any(
-        _table_exists(client, f"{project_id}.{dataset_id}.{name}")
+        table_exists(client, f"{project_id}.{dataset_id}.{name}")
         for name in (*REGISTRY_TABLE_NAMES, *VIEW_NAMES)
     )
 
