@@ -1,11 +1,11 @@
 # Copy to terraform.tfvars and fill in. terraform.tfvars is gitignored (never commit ids).
 #
 #   cp terraform.tfvars.example terraform.tfvars   # then edit
-#   terraform init -backend-config="bucket=statmike-scale-forecasting-tfstate"
+#   terraform init -backend-config="bucket=your-gcp-project-id-tfstate"
 #   terraform plan    # review
 #   terraform apply
 
-project_id      = "statmike-scale-forecasting"
+project_id      = "your-gcp-project-id"
 billing_account = "XXXXXX-XXXXXX-XXXXXX"
 region          = "us-central1"
 

@@ -739,3 +739,96 @@ def test_forecaster_convenience_aliases_delegate_cleanly(monkeypatch) -> None:
         "r-1",
         {"threshold_pct": 0.08, "tracking_signal_limit": 3.5, "limit": 20000},
     )
+
+
+def test_registry_init_honors_dataset_region_and_settings_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`Registry` honors `dataset_id`/`region` overrides with or without `settings`/`project_id`
+    and never leaks `SF_CONNECTION`/`SF_WAREHOUSE_URI` across mismatched projects."""
+    monkeypatch.setenv("SF_PROJECT_ID", "env-proj")
+    monkeypatch.setenv("SF_DATASET_ID", "env_ds")
+    monkeypatch.setenv("SF_REGION", "us-central1")
+    monkeypatch.setenv("SF_CONNECTION", "env-proj.us-central1.env-conn")
+    monkeypatch.setenv("SF_WAREHOUSE_URI", "gs://env-proj-custom/warehouse")
+    monkeypatch.setenv("SF_REGISTRY_DATASET_ID", "env_reg_override")
+
+    r_ds = sf.Registry(dataset_id="alt")
+    assert r_ds.dataset_ref == "env-proj.alt"
+    assert r_ds._settings is not None
+    assert r_ds._settings.dataset_id == "alt"
+    assert r_ds._settings.registry_dataset_id == "alt"
+    assert r_ds._settings.connection == "env-proj.us-central1.env-conn"
+
+    r_reg = sf.Registry(region="europe-west4")
+    assert r_reg._settings is not None
+    assert r_reg._settings.region == "europe-west4"
+    assert r_reg.dataset_ref == "env-proj.env_reg_override"
+
+    r_with_settings = sf.Registry(settings=_SETTINGS, dataset_id="alt", region="europe-west4")
+    assert r_with_settings.dataset_ref == "proj-x.alt"
+    assert r_with_settings._settings is not None
+    assert r_with_settings._settings.region == "europe-west4"
+    assert r_with_settings._settings.connection == _SETTINGS.connection
+
+    # Different project_id must NOT inherit SF_CONNECTION / SF_WAREHOUSE_URI from env-proj
+    r_other = sf.Registry(project_id="other-proj", dataset_id="other_ds", region="us-east1")
+    assert r_other._settings is not None
+    assert r_other.dataset_ref == "other-proj.other_ds"
+    assert r_other._settings.connection == "other-proj.us-east1.sf-iceberg"
+    assert r_other._settings.warehouse_uri == "gs://other-proj-warehouse/warehouse"
+
+    # Matching project_id DOES reuse SF_CONNECTION / SF_WAREHOUSE_URI from env
+    r_same = sf.Registry(project_id="env-proj", dataset_id="alt2")
+    assert r_same._settings is not None
+    assert r_same._settings.connection == "env-proj.us-central1.env-conn"
+    assert r_same._settings.warehouse_uri == "gs://env-proj-custom/warehouse"
+
+
+def test_main_idempotent_skip_honors_ensure_bq_agent_only_when_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cached `COMPLETED` re-runs skip `ensure_registry_agent` if already registered, and
+    register it (non-fatally) when missing."""
+    from types import SimpleNamespace
+
+    from scale_forecasting import launch_plan, main
+    from scale_forecasting.bq_agent import client as bq_client_mod
+    from scale_forecasting.config import RunConfig
+    from scale_forecasting.profiling import source as source_mod
+    from scale_forecasting.registry import header as header_mod
+
+    cfg = RunConfig.model_validate({**_cfg_dict(), "output": {"ensure_bq_agent": True}})
+    monkeypatch.setattr(source_mod, "check_pinned_source", lambda *a, **k: None)
+    monkeypatch.setattr(launch_plan, "preflight_short_series", lambda *a, **k: None)
+    monkeypatch.setattr(launch_plan, "lock_profile_source", lambda c, **k: c)
+    monkeypatch.setattr(header_mod, "header_status", lambda *a, **k: "COMPLETED")
+    monkeypatch.setattr(main, "_log_console_summary", lambda *a, **k: None)
+
+    ensure_calls: list[Any] = []
+    monkeypatch.setattr(
+        bq_client_mod,
+        "ensure_registry_agent",
+        lambda *, settings=None: (
+            ensure_calls.append(settings) or SimpleNamespace(agent_name="projects/p/dataAgents/a")
+        ),
+    )
+
+    # 1. Already exists -> get_registry_agent returns dict, ensure_registry_agent NOT called
+    monkeypatch.setattr(bq_client_mod, "get_registry_agent", lambda *, settings=None: {"name": "a"})
+    rid = main.run(cfg, settings=_SETTINGS)
+    assert rid
+    assert ensure_calls == []
+
+    # 2. Missing -> get_registry_agent returns None, ensure_registry_agent IS called once
+    monkeypatch.setattr(bq_client_mod, "get_registry_agent", lambda *, settings=None: None)
+    main.run(cfg, settings=_SETTINGS)
+    assert ensure_calls == [_SETTINGS]
+
+    # 3. Transient failure during agent check is non-fatal on cached run
+    monkeypatch.setattr(
+        bq_client_mod,
+        "get_registry_agent",
+        lambda *, settings=None: (_ for _ in ()).throw(RuntimeError("api disabled")),
+    )
+    assert main.run(cfg, settings=_SETTINGS) == rid

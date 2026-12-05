@@ -341,7 +341,7 @@ class McpServer:
                 "name": "list_catalog",
                 "description": (
                     "Query the canonical catalogs of models (37), metrics (21), runtimes (7), "
-                    "GPUs (4), dependency extras (13), BigQuery views (11), shipped configs (62), "
+                    "GPUs (4), dependency extras (13), BigQuery views (11), shipped configs (63), "
                     "synthetic DGP benchmarks (20), or Auto-Forecaster exposure tiers & scale "
                     "regimes."
                 ),
@@ -2566,6 +2566,7 @@ class McpServer:
                 }
 
             if mode == "feasibility":
+                import contextlib
                 import re
 
                 from .profiling.duration import predict_run_duration
@@ -2573,19 +2574,41 @@ class McpServer:
                 lines = launch_plan.feasibility_report(cfg)
                 parsed_n: int | None = None
                 parsed_obs: float | None = None
+                parsed_bq_bytes: int | None = None
+                byte_units = {
+                    "B": 1,
+                    "KiB": 1024,
+                    "MiB": 1024**2,
+                    "GiB": 1024**3,
+                    "TiB": 1024**4,
+                }
                 for line in lines:
-                    m_n = re.match(r"^feasibility:\s+(\d+)\s+series\b", str(line))
+                    text = str(line)
+                    m_n = re.match(r"^feasibility:\s+(\d+)\s+series\b", text)
                     if m_n:
                         parsed_n = int(m_n.group(1))
-                    m_obs = re.search(r"median_obs=([0-9.]+)", str(line))
+                    m_obs = re.search(r"median_obs=([0-9.]+)", text)
                     if m_obs:
                         parsed_obs = float(m_obs.group(1))
+                    m_bq = re.search(r"bq dry-run\s+([0-9.]+)\s*(B|KiB|MiB|GiB|TiB)\b", text)
+                    if m_bq:
+                        parsed_bq_bytes = round(float(m_bq.group(1)) * byte_units[m_bq.group(2)])
+                if (
+                    parsed_bq_bytes is None
+                    and parsed_n is not None
+                    and launch_plan.split_by_runtime(cfg)[1]
+                ):
+                    with contextlib.suppress(Exception):
+                        parsed_bq_bytes = launch_plan.dry_run_source_bytes(cfg)
                 return {
                     "mode": "feasibility",
                     "run_id": make_run_id(cfg),
                     "report_lines": list(lines),
                     "duration_estimate": predict_run_duration(
-                        cfg, n_series=parsed_n, median_n_obs=parsed_obs
+                        cfg,
+                        n_series=parsed_n,
+                        median_n_obs=parsed_obs,
+                        bq_dry_run_bytes=parsed_bq_bytes,
                     ).to_dict(),
                 }
 

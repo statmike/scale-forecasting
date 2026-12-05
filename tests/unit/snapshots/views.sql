@@ -102,7 +102,7 @@ CREATE OR REPLACE VIEW `proj.scale_forecasting.v_run_jobs` (
   started_at OPTIONS(description='UTC timestamp when job submission started.'),
   ended_at OPTIONS(description='UTC timestamp when job execution finished.'),
   runtime_seconds OPTIONS(description='Total wall-clock seconds for this job.'),
-  provision_seconds OPTIONS(description='Cloud VM/containerstartup and provisioning wait seconds before code execution began.'),
+  provision_seconds OPTIONS(description='Cloud VM/container startup and provisioning wait seconds before code execution began.'),
   execute_seconds OPTIONS(description='Active model training/scoring execution seconds once compute provisioned.'),
   failure_reason OPTIONS(description='Failure classification token and message when status=\'FAILED\'.'),
   device_verdict OPTIONS(description='GPU utilization audit verdict (e.g. ENGAGED_UTILISED vs IDLE_WASTE); NULL for CPU jobs.'),
@@ -378,7 +378,7 @@ classified AS (
     CASE
       WHEN REGEXP_CONTAINS(
         s.model_type,
-        r'_(bottom_up|wls_struct|mint_shrink|mint_nonneg|thief|cross_temporal_mint)$'
+        r'_(bottom_up|top_down|middle_out|ols|wls_struct|wls_var|mint_shrink|mint_nonneg|thief|cross_temporal_mint)$'
       ) THEN 6
       WHEN STARTS_WITH(s.model_type, 'ensemble_') OR s.ensemble_id IS NOT NULL THEN 5
       WHEN STARTS_WITH(
@@ -386,7 +386,7 @@ classified AS (
         'naive'
       ) THEN 1
       WHEN LOWER(COALESCE(m.base_model, SPLIT(s.model_type, '@')[SAFE_OFFSET(0)])) IN (
-        'arima_plus', 'auto_arima', 'auto_ces', 'auto_ets', 'bats', 'croston',
+        'arima_plus', 'auto_arima', 'auto_ces', 'auto_theta', 'autoets', 'bats', 'croston',
         'dynamic_optimized_theta', 'dynamicoptimizedtheta', 'ets', 'fft', 'holtwinters',
         'kalman', 'mstl', 'prophet', 'sarimax', 'stl_bagging', 'tbats', 'theta', 'ucm'
       ) THEN 2
@@ -935,7 +935,13 @@ baseline AS (
     run_id,
     pooled_wape AS baseline_wape
   FROM holdout_scores
-  WHERE NOT STARTS_WITH(model_type, 'ensemble_') AND ens_key = '' AND pooled_wape IS NOT NULL
+  WHERE NOT STARTS_WITH(model_type, 'ensemble_')
+    AND ens_key = ''
+    AND NOT REGEXP_CONTAINS(
+      model_type,
+      r'_(bottom_up|top_down|middle_out|ols|wls_struct|wls_var|mint_shrink|mint_nonneg|thief|cross_temporal_mint)$'
+    )
+    AND pooled_wape IS NOT NULL
   QUALIFY ROW_NUMBER() OVER (
     PARTITION BY run_id
     ORDER BY

@@ -185,6 +185,15 @@ def run(
     # (never ran, or a prior FAILED/PARTIAL) falls through and runs.
     if not force and header_status(run_id, settings=settings) == "COMPLETED":
         _log.info("run %s already COMPLETED; skipping relaunch (pass force=True to re-run)", run_id)
+        if cfg.output.ensure_bq_agent:
+            try:
+                from .bq_agent.client import ensure_registry_agent, get_registry_agent
+
+                if get_registry_agent(settings=settings) is None:
+                    agent_reg = ensure_registry_agent(settings=settings)
+                    _log.info("registered BigQuery Conversational Agent: %s", agent_reg.agent_name)
+            except Exception as exc:  # noqa: BLE001 - agent check must not fail cached run
+                _log.warning("ensure_bq_agent did not complete for run %s: %s", run_id, exc)
         _log_console_summary(run_id, settings)
         return run_id
 

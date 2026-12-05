@@ -740,3 +740,27 @@ def test_mcp_validate_and_plan_execution_surface_duration_estimates(
     assert not is_err_feas, feas_res
     assert feas_res["duration_estimate"]["n_series"] == 320
     assert feas_res["duration_estimate"]["n_series_source"] == "measured"
+    native_fam = next(
+        f for f in feas_res["duration_estimate"]["families"] if f["family"] == "native"
+    )
+    assert "bq dry-run 20.0 GiB" in native_fam["pricing_basis"]
+
+    # Also verify list_catalog advertises 63 shipped configs
+    tools_by_name = {t["name"]: t for t in server.list_tools()}
+    assert "shipped configs (63)" in tools_by_name["list_catalog"]["description"]
+
+    # Native-only config (single family, no `families:` line) falls back to dry_run_source_bytes
+    native_only_cfg = {
+        "run_name": "native-only-cost",
+        "models": ["arima_plus"],
+        "data": {"source_table": "source_series_native", "horizon": 14},
+    }
+    parsed_native = mcp._parse_run_config_input(native_only_cfg, REPO_ROOT)
+    native_lines = lp_mod.feasibility_lines(parsed_native, [365] * 100)
+    monkeypatch.setattr(lp_mod, "feasibility_report", lambda cfg: native_lines)
+    monkeypatch.setattr(lp_mod, "dry_run_source_bytes", lambda cfg: 100 * 1024**3)
+    is_err_nat, nat_res = _call_tool(
+        server, "plan_execution", {"config": native_only_cfg, "mode": "feasibility"}
+    )
+    assert not is_err_nat, nat_res
+    assert "bq dry-run 100.0 GiB" in nat_res["duration_estimate"]["families"][0]["pricing_basis"]

@@ -17,9 +17,9 @@ Skipped unless ``SF_PROJECT_ID`` (+ ADC) is set (see ``tests/conftest.py``). Bec
 inside :func:`main.run`, this launches a real Dataproc Serverless batch (the Spark model) *and* the
 in-BigQuery engine, so it carries the same spend + latency as the orchestration smoke. Run::
 
-    SF_PROJECT_ID=statmike-scale-forecasting \\
-    SF_CONNECTION=statmike-scale-forecasting.us-central1.sf-iceberg \\
-    SF_WAREHOUSE_URI=gs://statmike-scale-forecasting-warehouse/warehouse \\
+    SF_PROJECT_ID=your-gcp-project-id \\
+    SF_CONNECTION=your-gcp-project-id.us-central1.sf-iceberg \\
+    SF_WAREHOUSE_URI=gs://your-gcp-project-id-warehouse/warehouse \\
     SF_DATASET_ID=scale_forecasting \\
         uv run pytest -m gcp tests/integration/test_ensemble_smoke.py
 

@@ -202,6 +202,12 @@ from __future__ import annotations
 from .ids import REPAIR_SUFFIX
 from .metadata import column_description, object_description, sql_escape_description
 
+# Suffix regex identifying Stage 6 reconciled models across all 10 reconciliation methods.
+_RECONCILED_SUFFIX_REGEX = (
+    r"_(bottom_up|top_down|middle_out|ols|wls_struct|wls_var|"
+    r"mint_shrink|mint_nonneg|thief|cross_temporal_mint)$"
+)
+
 # View bodies. `{d}` is the dataset ref (`project.dataset` or `dataset`); the registry tables the
 # view reads are qualified with the same ref so a view and its sources always share a dataset.
 _VIEW_BODIES: dict[str, str] = {
@@ -464,7 +470,7 @@ classified AS (
     CASE
       WHEN REGEXP_CONTAINS(
         s.model_type,
-        r'_(bottom_up|wls_struct|mint_shrink|mint_nonneg|thief|cross_temporal_mint)$'
+        r'{reconciled_suffix_regex}'
       ) THEN 6
       WHEN STARTS_WITH(s.model_type, 'ensemble_') OR s.ensemble_id IS NOT NULL THEN 5
       WHEN STARTS_WITH(
@@ -472,7 +478,7 @@ classified AS (
         'naive'
       ) THEN 1
       WHEN LOWER(COALESCE(m.base_model, SPLIT(s.model_type, '@')[SAFE_OFFSET(0)])) IN (
-        'arima_plus', 'auto_arima', 'auto_ces', 'auto_ets', 'bats', 'croston',
+        'arima_plus', 'auto_arima', 'auto_ces', 'auto_theta', 'autoets', 'bats', 'croston',
         'dynamic_optimized_theta', 'dynamicoptimizedtheta', 'ets', 'fft', 'holtwinters',
         'kalman', 'mstl', 'prophet', 'sarimax', 'stl_bagging', 'tbats', 'theta', 'ucm'
       ) THEN 2
@@ -932,7 +938,13 @@ baseline AS (
     run_id,
     pooled_wape AS baseline_wape
   FROM holdout_scores
-  WHERE NOT STARTS_WITH(model_type, 'ensemble_') AND ens_key = '' AND pooled_wape IS NOT NULL
+  WHERE NOT STARTS_WITH(model_type, 'ensemble_')
+    AND ens_key = ''
+    AND NOT REGEXP_CONTAINS(
+      model_type,
+      r'{reconciled_suffix_regex}'
+    )
+    AND pooled_wape IS NOT NULL
   QUALIFY ROW_NUMBER() OVER (
     PARTITION BY run_id
     ORDER BY
@@ -1156,6 +1168,7 @@ def render_create_views(dataset: str) -> dict[str, str]:
             body[len(raw_prefix) :]
             .replace("{d}", dataset)
             .replace("{repair_suffix}", REPAIR_SUFFIX)
+            .replace("{reconciled_suffix_regex}", _RECONCILED_SUFFIX_REGEX)
         )
         out[name] = f"{_annotated_view_header(dataset, name)}{rest};"
     return out

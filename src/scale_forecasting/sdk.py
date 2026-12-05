@@ -2162,22 +2162,103 @@ class Registry:
         dataset_id: str | None = None,
         region: str | None = None,
     ) -> None:
-        if settings is None and project_id is not None:
-            import os
+        self._dataset_id_override = dataset_id
+        self._region_override = region
+        if settings is not None:
+            if project_id is not None or dataset_id is not None or region is not None:
+                import os
+                from dataclasses import replace
 
+                eff_proj = project_id or settings.project_id
+                eff_reg = region or settings.region
+                eff_ds = dataset_id or settings.dataset_id
+                updates: dict[str, Any] = {
+                    "project_id": eff_proj,
+                    "dataset_id": eff_ds,
+                    "region": eff_reg,
+                }
+                if dataset_id is not None:
+                    updates["registry_dataset_id_override"] = ""
+                if project_id is not None and project_id != settings.project_id:
+                    same_env = project_id == os.environ.get("SF_PROJECT_ID")
+                    updates["connection"] = (
+                        os.environ.get("SF_CONNECTION") if same_env else None
+                    ) or f"{eff_proj}.{eff_reg}.sf-iceberg"
+                    updates["warehouse_uri"] = (
+                        os.environ.get("SF_WAREHOUSE_URI") if same_env else None
+                    ) or f"gs://{eff_proj}-warehouse/warehouse"
+                settings = replace(settings, **updates)
+        elif project_id is not None or dataset_id is not None or region is not None:
+            import os
+            from dataclasses import replace
+
+            from .errors import ConfigError
             from .settings import Settings as _Settings
 
-            eff_ds = dataset_id or os.environ.get("SF_DATASET_ID", "scale_forecasting")
-            eff_reg = region or os.environ.get("SF_REGION", "us-central1")
-            settings = _Settings(
-                project_id=project_id,
-                dataset_id=eff_ds,
-                region=eff_reg,
-                connection=os.environ.get("SF_CONNECTION", f"{project_id}.{eff_reg}.sf-iceberg"),
-                warehouse_uri=os.environ.get(
-                    "SF_WAREHOUSE_URI", f"gs://{project_id}-warehouse/warehouse"
-                ),
-            )
+            if project_id is None:
+                try:
+                    base = _Settings.resolve()
+                    updates = {}
+                    if dataset_id is not None:
+                        updates["dataset_id"] = dataset_id
+                        updates["registry_dataset_id_override"] = ""
+                    if region is not None:
+                        updates["region"] = region
+                    settings = replace(base, **updates)
+                except ConfigError:
+                    env_proj = os.environ.get("SF_PROJECT_ID") or os.environ.get(
+                        "GOOGLE_CLOUD_PROJECT"
+                    )
+                    if env_proj:
+                        eff_ds = (
+                            dataset_id or os.environ.get("SF_DATASET_ID") or "scale_forecasting"
+                        )
+                        eff_reg = region or os.environ.get("SF_REGION") or "us-central1"
+                        same_env = env_proj == os.environ.get("SF_PROJECT_ID")
+                        settings = _Settings(
+                            project_id=env_proj,
+                            dataset_id=eff_ds,
+                            region=eff_reg,
+                            connection=(
+                                (os.environ.get("SF_CONNECTION") if same_env else None)
+                                or f"{env_proj}.{eff_reg}.sf-iceberg"
+                            ),
+                            warehouse_uri=(
+                                (os.environ.get("SF_WAREHOUSE_URI") if same_env else None)
+                                or f"gs://{env_proj}-warehouse/warehouse"
+                            ),
+                            registry_dataset_id_override=(
+                                ""
+                                if dataset_id is not None
+                                else (os.environ.get("SF_REGISTRY_DATASET_ID") or "")
+                                if same_env
+                                else ""
+                            ),
+                        )
+            else:
+                eff_ds = dataset_id or os.environ.get("SF_DATASET_ID") or "scale_forecasting"
+                eff_reg = region or os.environ.get("SF_REGION") or "us-central1"
+                same_env = project_id == os.environ.get("SF_PROJECT_ID")
+                settings = _Settings(
+                    project_id=project_id,
+                    dataset_id=eff_ds,
+                    region=eff_reg,
+                    connection=(
+                        (os.environ.get("SF_CONNECTION") if same_env else None)
+                        or f"{project_id}.{eff_reg}.sf-iceberg"
+                    ),
+                    warehouse_uri=(
+                        (os.environ.get("SF_WAREHOUSE_URI") if same_env else None)
+                        or f"gs://{project_id}-warehouse/warehouse"
+                    ),
+                    registry_dataset_id_override=(
+                        ""
+                        if dataset_id is not None
+                        else (os.environ.get("SF_REGISTRY_DATASET_ID") or "")
+                        if same_env
+                        else ""
+                    ),
+                )
         self._settings = settings
 
     def __repr__(self) -> str:
@@ -2188,6 +2269,8 @@ class Registry:
         """``project.dataset`` for this registry, or ``None`` when ``SF_*`` can't be resolved."""
         settings = self._settings
         if settings is None:
+            from dataclasses import replace
+
             from .errors import ConfigError
             from .settings import Settings
 
@@ -2195,6 +2278,14 @@ class Registry:
                 settings = Settings.resolve()
             except ConfigError:
                 return None
+            if self._dataset_id_override is not None or self._region_override is not None:
+                updates: dict[str, Any] = {}
+                if self._dataset_id_override is not None:
+                    updates["dataset_id"] = self._dataset_id_override
+                    updates["registry_dataset_id_override"] = ""
+                if self._region_override is not None:
+                    updates["region"] = self._region_override
+                settings = replace(settings, **updates)
         return settings.registry_dataset_ref
 
     def init(self, *, create_dataset: bool = False) -> str:

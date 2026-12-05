@@ -1147,3 +1147,141 @@ def test_plan_run_feasibility_and_forecaster_sdk_surface_estimates(
     custom_est = forecaster.predict_duration(n_series=250, bq_dry_run_bytes=50 * 1024**3)
     assert custom_est.n_series == 250
     assert custom_est.n_series_source == "measured"
+
+
+def test_duration_calibration_groups_by_runtime_mode_hardware_without_stray_str_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`calibrate_duration_from_frames` groups by `(rt, mode, hw)` with zero bare `str` keys,
+    and `calibrate_duration_from_registry` filters `fold_id IS NULL`."""
+    import pandas as pd
+
+    from scale_forecasting.profiling.duration import (
+        calibrate_duration_from_frames,
+        calibrate_duration_from_registry,
+    )
+
+    jobs_df = pd.DataFrame(
+        [
+            {
+                "run_id": "r1",
+                "runtime": "spark",
+                "spark_mode": "serverless",
+                "hardware": "cpu",
+                "status": "COMPLETED",
+                "provision_seconds": 60.0,
+            },
+            {
+                "run_id": "r2",
+                "runtime": "spark",
+                "spark_mode": "serverless",
+                "hardware": "cpu",
+                "status": "COMPLETED",
+                "provision_seconds": 70.0,
+            },
+            {
+                "run_id": "r3",
+                "runtime": "spark",
+                "spark_mode": "cluster",
+                "hardware": "cpu",
+                "status": "COMPLETED",
+                "provision_seconds": 190.0,
+            },
+            {
+                "run_id": "r4",
+                "runtime": "spark",
+                "spark_mode": "cluster",
+                "hardware": "gpu",
+                "status": "COMPLETED",
+                "provision_seconds": 410.0,
+            },
+            {
+                "run_id": "r5",
+                "runtime": "vertex",
+                "spark_mode": None,
+                "hardware": "cpu",
+                "status": "COMPLETED",
+                "provision_seconds": 150.0,
+            },
+        ]
+    )
+    meta_df = pd.DataFrame([{"model_type": "theta", "fit_seconds": 0.30}])
+    cal = calibrate_duration_from_frames(jobs_df, meta_df, project_id="demo-proj")
+
+    assert all(isinstance(k, tuple) and len(k) == 3 for k in cal.provisioning_priors), (
+        "provisioning_priors must contain only (runtime, mode, hardware) 3-tuples"
+    )
+    assert "spark" not in cal.provisioning_priors  # type: ignore[operator]
+    assert "vertex" not in cal.provisioning_priors  # type: ignore[operator]
+    assert cal.provisioning_priors[("spark", "serverless", "cpu")][0] == pytest.approx(65.0)
+    assert cal.provisioning_priors[("spark", "cluster", "cpu")][0] == pytest.approx(190.0)
+    assert cal.provisioning_priors[("spark", "cluster", "gpu")][0] == pytest.approx(410.0)
+    assert cal.provisioning_priors[("vertex", "custom_job", "cpu")][0] == pytest.approx(150.0)
+
+    # Verify calibrate_duration_from_registry filters `fold_id IS NULL` in SQL
+    executed_sql: list[str] = []
+
+    class _FakeQueryJob:
+        def __init__(self, df: pd.DataFrame) -> None:
+            self._df = df
+
+        def to_dataframe(self) -> pd.DataFrame:
+            return self._df
+
+    class _FakeBQClient:
+        def query(self, sql: str) -> _FakeQueryJob:
+            executed_sql.append(sql)
+            return _FakeQueryJob(jobs_df if "v_run_jobs" in sql else meta_df)
+
+    from scale_forecasting.registry import tables
+
+    monkeypatch.setattr(tables, "bigquery_client", lambda *a, **k: _FakeBQClient())
+    reg_cal = calibrate_duration_from_registry(settings=_SETTINGS)
+    assert reg_cal.n_runs_analyzed == 5
+    meta_queries = [q for q in executed_sql if "forecast_metadata" in q]
+    assert len(meta_queries) == 1
+    assert "fold_id IS NULL" in meta_queries[0]
+
+
+def test_duration_gke_ephemeral_vs_attached_cluster_mode() -> None:
+    """GKE uses `ephemeral_cluster` when `gke_cluster_name` is unset and `job` when attached."""
+    from scale_forecasting.profiling.duration import (
+        EMPIRICAL_PROVISIONING_PRIORS,
+        predict_run_duration,
+    )
+
+    cfg_ephemeral = _cfg(
+        python_runtime="gke",
+        data={"source_table": "source_series_native", "horizon": 14, "series_limit": 50},
+        models=["theta"],
+    )
+    cfg_attached = _cfg(
+        python_runtime="gke",
+        data={"source_table": "source_series_native", "horizon": 14, "series_limit": 50},
+        models=["theta"],
+        compute={"gke_cluster_name": "prod-gke-cluster"},
+    )
+    cfg_family_attached = _cfg(
+        data={"source_table": "source_series_native", "horizon": 14, "series_limit": 50},
+        models=["theta"],
+        compute={
+            "families": {
+                "statistical": {"runtime": "gke", "gke_cluster_name": "family-gke-cluster"}
+            }
+        },
+    )
+
+    est_eph = predict_run_duration(cfg_ephemeral)
+    est_att = predict_run_duration(cfg_attached)
+    est_fam = predict_run_duration(cfg_family_attached)
+
+    assert est_eph.families[0].mode == "ephemeral_cluster"
+    assert est_eph.families[0].provision_p50_s == pytest.approx(
+        EMPIRICAL_PROVISIONING_PRIORS[("gke", "ephemeral_cluster", "cpu")][0]
+    )
+    assert est_att.families[0].mode == "job"
+    assert est_att.families[0].provision_p50_s == pytest.approx(
+        EMPIRICAL_PROVISIONING_PRIORS[("gke", "job", "cpu")][0]
+    )
+    assert est_fam.families[0].mode == "job"
+    assert est_eph.total_p50_s > est_att.total_p50_s

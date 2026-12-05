@@ -30,10 +30,9 @@ Empirical Provenance
 --------------------
 The default coefficients in :data:`EMPIRICAL_PROVISIONING_PRIORS` and
 :data:`EMPIRICAL_MODEL_FIT_PRIORS` were calibrated from **606 completed multi-runtime runs** and
-**5,595,569 fitted `(ts_id, model_type)` cells** in the reference dataset
-(`statmike-scale-forecasting.scale_forecasting`). Enterprise operators can re-calibrate these
-coefficients against their own BigQuery registry via :func:`calibrate_duration_from_registry` or
-``Registry.calibrate_duration_model()``.
+**5,595,569 fitted `(ts_id, model_type)` cells** in the reference BigQuery registry. Enterprise
+operators can re-calibrate these coefficients against their own BigQuery registry via
+:func:`calibrate_duration_from_registry` or ``Registry.calibrate_duration_model()``.
 """
 
 from __future__ import annotations
@@ -415,6 +414,7 @@ def _resolve_runtime_mode(
     automl_mode: str | None,
     *,
     where_override: str | None = None,
+    gke_cluster_name: str | None = None,
 ) -> tuple[str, str]:
     """Map resolved family compute fields to ``(effective_runtime, effective_mode)``."""
     if where_override == "local":
@@ -431,9 +431,9 @@ def _resolve_runtime_mode(
     if runtime == "gke":
         if gke_mode == "ray":
             return "ray", "gke"
-        if cfg.compute.gke_cluster_name:
+        if gke_cluster_name or cfg.compute.gke_cluster_name:
             return "gke", "job"
-        return "gke", "job"
+        return "gke", "ephemeral_cluster"
     if runtime == "ray":
         if ray_mode == "gke":
             return "ray", "gke"
@@ -873,6 +873,7 @@ def predict_run_duration(
             None if comp is None else comp.gke_mode,
             None if comp is None else comp.automl_mode,
             where_override=where,
+            gke_cluster_name=None if comp is None else comp.gke_cluster_name,
         )
 
         # If every model in this family is borrowed from a prior run, no cluster is launched!
@@ -1037,6 +1038,18 @@ def predict_run_duration(
     )
 
 
+_DEFAULT_MODE_BY_RUNTIME: dict[str, str] = {
+    "spark": "serverless",
+    "vertex": "custom_job",
+    "gce": "single_vm",
+    "ray": "vertex",
+    "bigquery": "sql",
+    "vertex_automl": "tabular_workflow",
+    "local": "in_process",
+    "gke": "job",
+}
+
+
 def calibrate_duration_from_frames(
     jobs_df: pd.DataFrame,
     metadata_df: pd.DataFrame,
@@ -1051,7 +1064,7 @@ def calibrate_duration_from_frames(
     with completed observations in ``jobs_df`` / ``metadata_df``.
     """
     eff_source = f"{project_id}.{source_dataset}" if project_id else source_dataset
-    prov: dict[Any, Any] = dict(EMPIRICAL_PROVISIONING_PRIORS)
+    prov: dict[tuple[str, str, str], tuple[float, float]] = dict(EMPIRICAL_PROVISIONING_PRIORS)
     models = dict(EMPIRICAL_MODEL_FIT_PRIORS)
 
     n_runs = 0
@@ -1062,12 +1075,29 @@ def calibrate_duration_from_frames(
             if "status" in jobs_df.columns
             else jobs_df
         )
-        for (rt, hw), grp in completed.groupby(
-            [
-                completed["runtime"].fillna("spark"),
-                completed.get("hardware", pd.Series("cpu", index=completed.index)).fillna("cpu"),
-            ]
-        ):
+        rt_col = completed["runtime"].fillna("spark").astype(str)
+        hw_col = (
+            completed["hardware"].fillna("cpu").astype(str)
+            if "hardware" in completed.columns
+            else pd.Series("cpu", index=completed.index, dtype=str)
+        )
+        mode_raw = (
+            completed["mode"].tolist() if "mode" in completed.columns else [None] * len(completed)
+        )
+        spark_raw = (
+            completed["spark_mode"].tolist()
+            if "spark_mode" in completed.columns
+            else [None] * len(completed)
+        )
+        resolved_modes: list[str] = []
+        for rt_val, m_raw, sm_raw in zip(rt_col.tolist(), mode_raw, spark_raw, strict=True):
+            m_str = str(m_raw).strip() if pd.notna(m_raw) and str(m_raw).strip() else ""
+            if not m_str and pd.notna(sm_raw) and str(sm_raw).strip():
+                m_str = str(sm_raw).strip()
+            resolved_modes.append(m_str or _DEFAULT_MODE_BY_RUNTIME.get(rt_val, "job"))
+        mode_col = pd.Series(resolved_modes, index=completed.index, dtype=str)
+
+        for (rt, mode_val, hw), grp in completed.groupby([rt_col, mode_col, hw_col]):
             if "provision_seconds" in grp.columns:
                 vals = pd.to_numeric(grp["provision_seconds"], errors="coerce").dropna()
                 vals = vals[vals > 0]
@@ -1077,31 +1107,11 @@ def calibrate_duration_from_frames(
                 rt_vals = pd.to_numeric(grp["runtime_seconds"], errors="coerce").dropna()
                 vals = rt_vals[rt_vals > 0] * 0.25
             if len(vals) >= 1:
-                mode_col = grp.get("spark_mode", pd.Series(dtype=str)).fillna("")
-                default_mode = (
-                    "serverless"
-                    if rt == "spark"
-                    else "custom_job"
-                    if rt == "vertex"
-                    else "single_vm"
-                    if rt == "gce"
-                    else "vertex"
-                    if rt == "ray"
-                    else "sql"
-                    if rt == "bigquery"
-                    else "job"
-                )
-                mode_val = (
-                    str(mode_col.iloc[0])
-                    if not mode_col.empty and mode_col.iloc[0]
-                    else default_mode
-                )
                 pair = (
                     float(np.percentile(vals, 50)),
                     float(np.percentile(vals, 90)),
                 )
-                prov[(str(rt), mode_val, str(hw))] = pair
-                prov[str(rt)] = pair
+                prov[(str(rt), str(mode_val), str(hw))] = pair
 
     n_cells = 0
     if (
@@ -1166,7 +1176,7 @@ def calibrate_duration_from_registry(
       model_type,
       fit_seconds
     FROM `{ds_ref}.forecast_metadata`
-    WHERE fit_seconds IS NOT NULL AND fit_seconds > 0
+    WHERE fit_seconds IS NOT NULL AND fit_seconds > 0 AND fold_id IS NULL
     LIMIT 100000
     """
     jobs_df = client.query(jobs_sql).to_dataframe()

@@ -322,23 +322,47 @@ def _extract_run_artifacts(
     from ..registry.reads import read_oof, read_predictions
     from ..settings import Settings
 
-    eff_proj = (
-        project_id
-        or os.environ.get("SF_PROJECT_ID")
-        or os.environ.get("GOOGLE_CLOUD_PROJECT")
-        or "statmike-scale-forecasting"
-    )
     eff_ds = dataset_id or os.environ.get("SF_DATASET_ID") or "scale_forecasting"
     eff_reg = region or os.environ.get("SF_REGION") or "us-central1"
-    default_settings = Settings(
-        project_id=eff_proj,
-        connection=os.environ.get("SF_CONNECTION") or f"{eff_proj}.{eff_reg}.biglake",
-        warehouse_uri=os.environ.get("SF_WAREHOUSE_URI") or f"gs://{eff_proj}/warehouse",
-        dataset_id=eff_ds,
-        region=eff_reg,
-    )
+
+    def _resolve_default_settings(*, require_project: bool) -> Settings:
+        eff_proj: str | None = (
+            project_id or os.environ.get("SF_PROJECT_ID") or os.environ.get("GOOGLE_CLOUD_PROJECT")
+        )
+        if not eff_proj:
+            try:
+                import google.auth
+
+                _, adc_project = google.auth.default()
+                if isinstance(adc_project, str) and adc_project.strip():
+                    eff_proj = adc_project.strip()
+            except Exception:  # noqa: BLE001 - ADC may be unavailable or gcp extra uninstalled
+                eff_proj = None
+        if not eff_proj:
+            if require_project:
+                raise ConfigError(
+                    f"Cannot load BigQuery run_id {run_obj!r} without a GCP project ID. "
+                    "Set SF_PROJECT_ID or pass project_id=... explicitly."
+                )
+            eff_proj = "your-gcp-project-id"
+        env_proj = os.environ.get("SF_PROJECT_ID")
+        same_proj = bool(env_proj and eff_proj == env_proj)
+        return Settings(
+            project_id=eff_proj,
+            connection=(
+                (os.environ.get("SF_CONNECTION") if same_proj else None)
+                or f"{eff_proj}.{eff_reg}.biglake"
+            ),
+            warehouse_uri=(
+                (os.environ.get("SF_WAREHOUSE_URI") if same_proj else None)
+                or f"gs://{eff_proj}/warehouse"
+            ),
+            dataset_id=eff_ds,
+            region=eff_reg,
+        )
 
     if isinstance(run_obj, str):
+        default_settings = _resolve_default_settings(require_project=True)
         rid = run_obj.strip()
         f_obj: Any = None
         try:
@@ -427,14 +451,18 @@ def _extract_run_artifacts(
             if isinstance(res_p, pd.DataFrame):
                 pred_raw = res_p.copy()
 
-    run_settings = getattr(run_obj, "_settings", None) or default_settings
+    run_settings = getattr(run_obj, "_settings", None)
     if oof_raw.empty:
+        if run_settings is None:
+            run_settings = _resolve_default_settings(require_project=False)
         oof_rows = read_oof(rid, limit=50000, settings=run_settings)
         oof_raw = pd.DataFrame(oof_rows) if oof_rows else pd.DataFrame()
     if pred_raw.empty and (
         hasattr(run_obj, "_config") or getattr(run_obj, "_oof_df", None) is None
     ):
         try:
+            if run_settings is None:
+                run_settings = _resolve_default_settings(require_project=False)
             pred_rows = read_predictions(rid, limit=50000, settings=run_settings)
             pred_raw = pd.DataFrame(pred_rows) if pred_rows else pd.DataFrame()
         except Exception:  # noqa: BLE001 - offline mock without BigQuery registry

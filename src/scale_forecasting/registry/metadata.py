@@ -622,7 +622,7 @@ COLUMN_DESCRIPTIONS: dict[str, dict[str, str]] = {
         "ended_at": "UTC timestamp when job execution finished.",
         "runtime_seconds": "Total wall-clock seconds for this job.",
         "provision_seconds": (
-            "Cloud VM/containerstartup and provisioning wait seconds before code execution began."
+            "Cloud VM/container startup and provisioning wait seconds before code execution began."
         ),
         "execute_seconds": (
             "Active model training/scoring execution seconds once compute provisioned."
@@ -962,6 +962,11 @@ def sync_existing_descriptions(
         try:
             table_obj = client.get_table(fqn)
         except gcp_exceptions.NotFound:
+            continue
+        except gcp_exceptions.Forbidden as exc:
+            logger.warning(
+                "Metadata description sync skipped on read-restricted table %s (%s)", fqn, exc
+            )
             continue
 
         desired_desc = " ".join(object_description(name).split())

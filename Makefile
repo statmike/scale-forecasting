@@ -123,10 +123,11 @@ bump:
 	uv pip install --python .venv/bin/python --no-deps -e .
 
 ## image: build & push runtime container (:latest + :vX.Y.Z) and upload packed worker venv to GCS via Cloud Build.
-IMAGE_PROJECT ?= $(or $(SF_PROJECT_ID),statmike-scale-forecasting)
+IMAGE_PROJECT ?= $(SF_PROJECT_ID)
 IMAGE_REGION  ?= $(or $(SF_REGION),us-central1)
 IMAGE_BUCKET  ?= $(or $(SF_CODE_BUCKET),$(IMAGE_PROJECT)-code)
 image:
+	@test -n "$(IMAGE_PROJECT)" || { echo "ERROR: set SF_PROJECT_ID or IMAGE_PROJECT=<your-gcp-project-id>" >&2; exit 1; }
 	@VENV_HASH=$$(md5sum docker/requirements.txt | awk '{print $$1}'); \
 	PKG_VER=$$(uv run python -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])'); \
 	echo "Building runtime image :latest + :v$$PKG_VER (venv hash: $$VENV_HASH) in $(IMAGE_PROJECT)..."; \

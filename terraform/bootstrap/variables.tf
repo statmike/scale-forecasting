@@ -4,7 +4,7 @@
 # stage reads the project id and state bucket from here via its own variables.
 
 variable "project_id" {
-  description = "Project id to create (must be globally unique). e.g. statmike-scale-forecasting"
+  description = "Project id to create (must be globally unique). e.g. your-gcp-project-id"
   type        = string
 }
 
