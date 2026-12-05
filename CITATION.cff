@@ -10,7 +10,7 @@ repository-code: "https://github.com/statmike/scale-forecasting"
 url: "https://statmike.github.io/scale-forecasting/"
 license: Apache-2.0
 version: "1.10.0"
-date-released: "2026-10-29"
+date-released: "2026-12-05"
 keywords:
   - time-series
   - forecasting

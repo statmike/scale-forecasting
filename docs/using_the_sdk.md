@@ -226,7 +226,7 @@ reg.snapshot("before_migration", expiration_days=7)
 reg.export("gs://my-bucket/registry-dump", fmt="JSON")
 
 # Provision Knowledge Catalog + stateful BigQuery DataAgent & ask multi-turn questions
-reg.ensure_bq_agent(sync_glossary=True, enable_scans=True)
+reg.ensure_bq_agent(sync_glossary=True, run_scans=True)
 r1 = reg.ask("Which model won on the latest completed run and what was its pooled WAPE?")
 r2 = reg.ask("Show me the FVA waterfall stages for that same run.", conversation_id=r1.conversation_id)
 sop_df = reg.sop_summary_df(limit=5)

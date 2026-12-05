@@ -114,7 +114,7 @@ Launch any declarative configuration from the CLI, Python SDK, or a generated Cl
 ```bash
 # Run directly from the CLI or stage native gcloud / kubectl / bq / ray commands
 python -m scale_forecasting.main --config configs/ensemble_demo.json
-python -m scale_forecasting.main --config configs/spark_serverless_100k.json --emit-airflow dags/sf_100k.py
+python -m scale_forecasting.main --config configs/explode_100k.json --emit-airflow dags/sf_100k.py
 ```
 
 Review executive S&OP scorecards (`v_executive_sop_summary`) or ask multi-turn natural-language questions against your BigQuery Registry (with non-raising check-and-run readiness probing):

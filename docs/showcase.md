@@ -69,7 +69,7 @@ python -m scale_forecasting.bq_agent --dataset scale_forecasting --run-id foreca
 ```
 
 - **Pre-open Console tabs:** **Cmd+Click** `[1]` (BigQuery Agents Hub), `[2]` (Dataset `scale_forecasting`), `[3]` (Knowledge Catalog Glossary), `[5]`/`[7]` (Serverless Spark Batches), and `[8]` (GCS Artifacts).
-- **100% Idempotent:** Every command in Steps 1–5 can be run in any order, any number of times (`playground` is offline, `--feasibility` / `doctor` / `--links` are read-only, `main` skips `COMPLETED` runs in seconds at `\$0.00`, and `--chat` runs read-only `SELECT` queries).
+- **100% Idempotent:** Every command in Steps 1–5 can be run in any order, any number of times (`playground` is offline, `--feasibility` / `doctor` / `--links` are read-only, `main` skips `COMPLETED` runs in seconds at `$0.00`, and `--chat` runs read-only `SELECT` queries).
 
 </details>
 
@@ -195,7 +195,7 @@ Without rewriting modeling code, this config forecasts `25` daily series (`14`-d
 - **1 JSON Config, 5 Launch Surfaces &amp; 7 Cloud Runtimes:** Run this exact file unchanged from the **CLI** (`main`), **Python SDK** (`Forecaster.from_file`), **Interactive Notebooks** (Colab Enterprise `sf-main` / Jupyter), **Cloud Composer 3 / Airflow** (`--emit-airflow` generates the DAG), or **Headless Cloud Batch / CI containers** (`submit` / `--config-uri gs://...`) — and switch `"python_runtime"` across Spark, Ray, Vertex AI, GCE, GKE, AutoML, or BigQuery SQL with zero code changes.
 
 > [!NOTE]
-> **Expected Runtime & Cloud Cost:** **Cold run:** `~\$0.22–\$0.35 USD` total (`~2m` BigQuery `timesfm`/`arima_plus`; `~4–6m` Serverless Spark with warm image cache or `~12–16m` on first regional image pull; `\$0.00` idle afterward). **Unchanged repeat run:** `~9s` (`\$0.00`). **Incremental edit:** `~25–45s` (`0.00s` borrow of unchanged models; pass `--force` for a full cold re-run).
+> **Expected Runtime & Cloud Cost:** **Cold run:** `~$0.22–$0.35 USD` total (`~2m` BigQuery `timesfm`/`arima_plus`; `~4–6m` Serverless Spark with warm image cache or `~12–16m` on first regional image pull; `$0.00` idle afterward). **Unchanged repeat run:** `~9s` (`$0.00`). **Incremental edit:** `~25–45s` (`0.00s` borrow of unchanged models; pass `--force` for a full cold re-run).
 
 ### 2a. Preview Fold Survival & Cost (`~3s`)
 
@@ -322,7 +322,7 @@ python -m scale_forecasting.bq_agent --dataset scale_forecasting --run-id foreca
 
 | `[Cloud Console]` Tab | What to Check | Automated Under the Hood |
 | :--- | :--- | :--- |
-| **[Dataproc → Serverless → Batches](https://console.cloud.google.com/dataproc/batches)**<br>*(Links `[5]` &amp; `[7]`)* | `sf-forecaster-showcase-...-statistical-a1` &amp; `-ml-a1` → **Details** | Two parallel, profile-sized Spark batches (`OMP_NUM_THREADS=1`, right-sized executor memory); scaled back to **`0` executors** (`\$0.00` idle). |
+| **[Dataproc → Serverless → Batches](https://console.cloud.google.com/dataproc/batches)**<br>*(Links `[5]` &amp; `[7]`)* | `sf-forecaster-showcase-...-statistical-a1` &amp; `-ml-a1` → **Details** | Two parallel, profile-sized Spark batches (`OMP_NUM_THREADS=1`, right-sized executor memory); scaled back to **`0` executors** (`$0.00` idle). |
 | **[BigQuery Studio → Project History](https://console.cloud.google.com/bigquery)**<br>*(Links `[4]` &amp; `[6]`)* | Bottom bar → **Personal / Project history** | Executed `arima_plus` (`ARIMA_PLUS_XREG`) + zero-shot **`timesfm`** (`AI.FORECAST`) in **`125.7s`**, followed by the downstream `ensemble` join (`14.9s`) once all base families finished. |
 | **[Cloud Storage → Run Artifacts](https://console.cloud.google.com/storage/browser)**<br>*(Link `[8]`)* | `.../warehouse/artifacts/<project>/scale_forecasting/forecaster-showcase-.../` | Stored fitted `nnls` stacker weights (`ensemble_34432fdde9fa_nnls.pkl`) alongside BigLake Iceberg Parquet files. |
 
@@ -364,6 +364,10 @@ Google Cloud Console Links (project=your-gcp-project-id, dataset=scale_forecasti
   [8] Cloud Storage Warehouse & Run Artifacts
       https://console.cloud.google.com/storage/browser/your-gcp-project-id-warehouse/warehouse/artifacts/your-gcp-project-id/scale_forecasting/forecaster-showcase-f67fec77de66?project=your-gcp-project-id
       -> gs://your-gcp-project-id-warehouse/warehouse
+  [9]–[16] Direct BigQuery Console links for the 8 core analytical views
+      (`v_executive_sop_summary`, `v_model_leaderboard_comparable`, `v_fva_waterfall`,
+      `v_bias_and_exceptions`, `v_horizon_decay`, `v_feature_attributions`,
+      `v_run_summary`, `v_run_jobs`) — opened in Step 4.
 ```
 
 </details>
@@ -390,13 +394,13 @@ Google Cloud Console Links (project=your-gcp-project-id, dataset=scale_forecasti
 | **`forecast_predictions`** | Table | `1 row / (run, ts_id, model, date)` | Forward horizon forecasts (`yhat`, `yhat_lower`, `yhat_upper`, `quantiles`) and per-step driver explanations (`2,800` rows here). |
 | **`forecast_metadata`** | Table | `1 row / (run, ts_id, model, fold)` | All **21 point &amp; interval metrics**, CPU and peak memory usage, interval calibration status, and overall feature importances (`200` rows here). |
 | **`backtest_oof`** | Table | `1 row / (run, ts_id, model, fold, date)` | Rolling out-of-fold (`OOF`) actuals vs. predictions (`y_true`, `yhat`, `horizon_step`) on historical holdout folds (`5,600` rows here). |
-| **`v_executive_sop_summary`** | View | `1 row / run_id` | One-row S&amp;OP scorecard: `champion_model`, `champion_pooled_wape`, Forecast Value Added lift (`fva_relative_lift_pct`), exception count, coverage, and `total_forecast_units`. |
-| **`v_model_leaderboard_comparable`** | View | `1 row / (run, model)` | **Apples-to-apples leaderboard:** `pooled_wape`, `pooled_mae`, and `mean_mase` restricted to the exact shared `(ts_id, holdout_fold_id)` support set. |
-| **`v_fva_waterfall`** | View | `1 row / (run, stage, model)` | **Forecast Value Added (FVA)** waterfall measuring error reduction vs. `naive_seasonal` across `1_baseline_naive` → `2_statistical` → `4_covariate_ml_dl` → `5_ensemble`. |
+| **`v_executive_sop_summary`** | View | `1 row / run_id` | One-row S&amp;OP scorecard: `champion_model`, `champion_pooled_wape`, Forecast Value Added lift (`fva_relative_lift_pct`), exception count, `mean_interval_width`, and `total_forecast_units`. |
+| **`v_model_leaderboard_comparable`** | View | `1 row / (run, model)` | **Apples-to-apples leaderboard:** `pooled_wape` and `pooled_mae` restricted to the exact shared `(ts_id, holdout_fold_id)` support set. |
+| **`v_fva_waterfall`** | View | `1 row / (run, stage, model)` | **Forecast Value Added (FVA)** waterfall measuring error reduction vs. `naive_seasonal` across all 6 stages (`1_baseline_naive` → `2_statistical` → `3_univariate_ml_dl` → `4_covariate_ml_dl` → `5_ensemble` → `6_reconciled`). |
 | **`v_bias_and_exceptions`** | View | `1 row / (run, model, ts_id)` | Planner exception queue: `signed_bias`, **Trigg's `tracking_signal`** (`\|tracking_signal\| > 4.0`), and Syntetos-Boylan (`sbc_class`) demand category. |
 | **`v_horizon_decay`** | View | `1 row / (run, model, step)` | Lead-time accuracy curve (`Day 1` → `Day H` `pooled_wape`, `pooled_mae`, `signed_bias`, empirical interval coverage, and interval width). |
-| **`v_feature_attributions`** | View | `1 row / (run, model, ts_id, scope, feature)` | Global and horizon-local driver impacts (`price_index`, `promo_flag`, `is_holiday`, lags, trend, seasonality). |
-| **`v_anomalies`** | View | `1 row / flagged point` | Historical outlier spikes/dips and structural changepoints across backtest residuals and BQML anomaly runs. |
+| **`v_feature_attributions`** | View | `1 row / (run, model, ts_id, scope, feature)` | Global (`global_fit`) and per-step (`horizon_local`) driver impacts (`price_index`, `promo_flag`, `is_holiday`, lags, trend, seasonality). |
+| **`v_anomalies`** | View | `1 row / flagged point` | Out-of-fold (`backtest_oof`) residual outliers (`\|residual_zscore\| >= 2.5`) and prediction-interval breaches (`outside_interval = TRUE`), labeled `POSITIVE_SPIKE` or `NEGATIVE_DIP`. |
 | **`v_model_leaderboard`** | View | `1 row / (run, model)` | Full per-model cell summary across all folds (`mean_wape`, `median_fit_seconds`, `no_artifact_rate`). |
 | **`v_backtest_coverage`** | View | `1 row / (run, model)` | Fold-survival audit showing series counts achieving full folds vs. short-series fallbacks (`n_folds_achieved`). |
 | **`v_run_summary`** | View | `1 row / run_id` | Cross-run fleet ledger (`n_series` from `25` to `100,000+`, `n_models`, `backtest_on`, `runtime_seconds`, orchestration overhead). |

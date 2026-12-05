@@ -26,8 +26,8 @@
 
 - [Configuration Reference (`RunConfig`)](https://statmike.github.io/scale-forecasting/configuration_reference/): Complete JSON configuration guide.
 - [Forecaster's Workbench](https://statmike.github.io/scale-forecasting/forecaster_workbench/): Physical bounds, monotone quantiles, Newsvendor targets, SBC demand regimes, fold-safe hygiene, FVA, horizon decay, Trigg bias, AR(1) time rollup, THieF temporal & cross-temporal reconciliation, top-down Goal-Seek QP (`allocate_target`), compositional simplex (`clr`/`ilr`), Double-ML promo elasticity (`promo_elasticity_df`), cold-start NPI donor transfer (`cold_start_transfer_df`), online ACI conformal calibration (`aci_df`), joint copula trajectories & tail risk (`sample_trajectories`, `tail_risk_df`), multi-modal time-series similarity, donor matching, SKU substitutes & emerging trends (`similarity_df`, `find_similar_series_df`, `cluster_by_similarity_df`, `recommend_substitutes_df`, `detect_emerging_trends_df`, `compute_time_series_similarity`), portfolio inventory optimization (`optimize_inventory_df`), lifecycle markdown, space reclamation & vendor contract volume MILP (`optimize_clearance_df`, `optimize_contract_volume_df`), assortment delisting transference (`optimize_assortment_df`), simplex size-curve & integer pre-pack allocation (`optimize_prepacks_df`), lateral store-to-store rebalancing (`optimize_rebalancing_df`), prescriptive price & promo optimization (`optimize_scenario`), scenarios, and executive HTML/JSON reports.
-- [Time-Series Similarity & Merchandising](https://statmike.github.io/scale-forecasting/time_series_similarity/): 7-lens mathematical similarity (`hybrid`, `physics_attractor`, `spectral_phase`, `elastic_dtw`, `minirocket`, `structural_signature`, `foundation_latent`), multi-modal text/attribute/hierarchy fusion, Day-0 to Day-14 cold-start donor transfer, inventory-aware SKU substitutes (`recommend_substitutes_df`), and emerging trend breakouts (`detect_emerging_trends_df`).
-- [Temporal & Cross-Temporal Reconciliation](https://statmike.github.io/scale-forecasting/temporal_reconciliation_reference/): Mode 1 spatial (`BottomUp`, `WLS-Struct`, `MinT-Shrink`, `MinT-NonNeg`), Mode 2 temporal (`THieF`), and Mode 3 cross-temporal (`cross_temporal_mint`) coherence plus compositional simplex (`@transform_clr`, `@transform_ilr`).
+- [Time-Series Similarity & Merchandising](https://statmike.github.io/scale-forecasting/api/similarity/): 7-lens mathematical similarity (`hybrid`, `physics_attractor`, `spectral_phase`, `elastic_dtw`, `minirocket`, `structural_signature`, `foundation_latent`), multi-modal text/attribute/hierarchy fusion, Day-0 to Day-14 cold-start donor transfer, inventory-aware SKU substitutes (`recommend_substitutes_df`), and emerging trend breakouts (`detect_emerging_trends_df`).
+- [Temporal & Cross-Temporal Reconciliation](https://statmike.github.io/scale-forecasting/hierarchical_forecasting/): Mode 1 spatial (`BottomUp`, `WLS-Struct`, `MinT-Shrink`, `MinT-NonNeg`), Mode 2 temporal (`THieF`), and Mode 3 cross-temporal (`cross_temporal_mint`) coherence plus compositional simplex (`@transform_clr`, `@transform_ilr`).
 - [Auto-Forecaster & Bounded `autofocus`](https://statmike.github.io/scale-forecasting/auto_forecaster/): Step 0 data profiling (`Forecaster.profile_data`), observational exposure tiers (`first_light`, `wide_field`, `deep_sky`, `deep_field`), multi-branch `autofocus` refinement with cell borrowing, 7-Question Practitioner Assessment (`f.practitioner_assessment_df()`, `f.compare_models()`), 7-runtime parametric wall-clock predictor, 20 synthetic DGP benchmarks, and AlphaEvolve calibration.
 - [Auto-Forecaster Benchmarks (29 Datasets & AlphaEvolve)](https://statmike.github.io/scale-forecasting/auto_forecaster_benchmarks/): Full 4-tier × `autofocus` progression across 20 synthetic DGP recipes, 8 AlphaEvolve evolution stages, and 9 public open-data benchmarks (`M5`, `Favorita`, `M4`, `Monash`, `ETT`).
 - [Auto-Forecaster Cloud Scale (7 Runtimes & AutoML)](https://statmike.github.io/scale-forecasting/auto_forecaster_cloud_scale/): 70+ live Google Cloud runs (`10` -> `100,000` series) across `bigquery`, `spark`, `vertex` (`L4` GPU & CPU), `gce`, `gke`, `ray`, and `vertex_automl` (`vertex_tide`, `vertex_l2l`), plus cross-run cell borrowing.
@@ -507,13 +507,13 @@ Resource ceiling (`max_executors`) for surgical `--retry` repairs.
 
 | Extra | Install Command | Key Probe Modules | Purpose |
 | :--- | :--- | :--- | :--- |
-| `core` (base) | `pip install scale-forecasting` | `pydantic`, `pandas`, `statsmodels`, `sklearn`, `optuna` | Pure offline layer: 14 core models, 21 metrics, backtesting, ensembling, reconciliation, playground, dry-run, MCP server |
+| `core` (base) | `pip install scale-forecasting` | `pydantic`, `pandas`, `statsmodels`, `sklearn`, `optuna` | Pure offline layer: 15 core models, 21 metrics, backtesting, ensembling, reconciliation, playground, dry-run, MCP server |
 | `[gcp]` | `pip install "scale-forecasting[gcp]"` | `google.cloud.bigquery`, `google.cloud.bigquery_storage`, `google.cloud.storage`, `google.cloud.dataproc_v1` (+1 more) | Google Cloud clients (BigQuery, Storage Read/Write APIs, GCS, Dataproc, Vertex AI) |
 | `[notebook]` | `pip install "scale-forecasting[notebook]"` | `matplotlib` | Interactive notebook kernel and matplotlib plotting helpers |
 | `[spark]` | `pip install "scale-forecasting[spark]"` | `google.cloud.bigquery`, `google.cloud.bigquery_storage`, `google.cloud.storage`, `google.cloud.dataproc_v1` (+2 more) | PySpark runtime client plus [gcp] |
 | `[ray]` | `pip install "scale-forecasting[ray]"` | `google.cloud.bigquery`, `google.cloud.bigquery_storage`, `google.cloud.storage`, `google.cloud.dataproc_v1` (+2 more) | Ray cluster/job submission client plus [gcp] |
 | `[submit]` | `pip install "scale-forecasting[submit]"` | `google.cloud.bigquery`, `google.cloud.bigquery_storage`, `google.cloud.storage`, `google.cloud.dataproc_v1` (+2 more) | Alias for [ray] (thin launch-host client for all cloud runtimes) |
-| `[models-stats]` | `pip install "scale-forecasting[models-stats]"` | `statsforecast` | Nixtla statsforecast and pmdarima statistical models (5 models) |
+| `[models-stats]` | `pip install "scale-forecasting[models-stats]"` | `statsforecast` | Nixtla statsforecast statistical models (4 models) |
 | `[models-trees]` | `pip install "scale-forecasting[models-trees]"` | `xgboost`, `lightgbm`, `catboost` | Gradient-boosted tree models: XGBoost, LightGBM, CatBoost (3 models) |
 | `[models-prophet]` | `pip install "scale-forecasting[models-prophet]"` | `prophet` | Prophet additive/multiplicative decomposable model (1 model) |
 | `[models-dl]` | `pip install "scale-forecasting[models-dl]"` | `torch`, `neuralprophet`, `neuralforecast` | PyTorch, NeuralProphet, and NeuralForecast deep-learning models (5 models) |
@@ -528,7 +528,7 @@ Resource ceiling (`max_executors`) for surgical `--retry` repairs.
 
 | Surface | Canonical Names | Description |
 | :--- | :--- | :--- |
-| **Source Tables (4)** | `source_series_iceberg`, `source_series_native`, `source_series_wide_native`, `source_series_hierarchical_native` | Input time-series panels (Apache Iceberg on GCS via BigLake + native BigQuery tables). |
+| **Source Tables (4)** | `source_series_iceberg`, `source_series_native`, `source_series_covariates_iceberg`, `source_series_covariates_native` | Input time-series panels (Apache Iceberg on GCS via BigLake + native BigQuery tables). |
 | **Registry Tables (5)** | `run_registry`, `run_jobs`, `forecast_metadata`, `forecast_predictions`, `backtest_oof` | Append-only experiment header, per-family job ledger, cell metadata/metrics, forward predictions, and out-of-fold backtests. |
 | **Analytical SQL Views (11)** | `v_run_summary`, `v_run_jobs`, `v_model_leaderboard`, `v_backtest_coverage`, `v_model_leaderboard_comparable`, `v_fva_waterfall`, `v_horizon_decay`, `v_bias_and_exceptions`, `v_anomalies`, `v_feature_attributions`, `v_executive_sop_summary` | Self-documenting leaderboards, comparable cohort rankings, backtest fold coverage, run time & job ledgers, FVA waterfall, horizon decay, Trigg bias & exceptions, anomaly flags, feature attributions, and executive S&OP summary. |
 
@@ -764,7 +764,7 @@ python -m scale_forecasting.main --config configs/ensemble_demo.json
 python -m scale_forecasting.main --config configs/ensemble_demo.json --force
 
 # Filter config to models whose optional Python packages are installed locally
-python -m scale_forecasting.main --config configs/all_models.json --ignore-unavailable-models --dry-run
+python -m scale_forecasting.main --config configs/smokes/21_full_catalogue.json --ignore-unavailable-models --dry-run
 ```
 
 Python SDK equivalent:
@@ -781,12 +781,12 @@ result = f.run(n_series=100)   # RunResult(run_id, dataset_ref, views, status, r
 Submit a single family or runtime directly when driving jobs from an external scheduler:
 
 ```bash
-python -m scale_forecasting.submit --config configs/example_config.json --family statistical
+python -m scale_forecasting.submit --config configs/smokes/01_serverless_cpu.json --family statistical
 python -m scale_forecasting.ray_submit --config configs/ray_gpu_demo.json --family deep_learning
-python -m scale_forecasting.vertex_submit --config configs/vertex_demo.json --family ml
-python -m scale_forecasting.gce_submit --config configs/gce_demo.json --family statistical
+python -m scale_forecasting.vertex_submit --config configs/smokes/38_vertex_custom_job.json --family ml
+python -m scale_forecasting.gce_submit --config configs/smokes/39_gce_single_vm.json --family statistical
 python -m scale_forecasting.gke_submit --config configs/gke_demo.json --family statistical
-python -m scale_forecasting.automl_submit --config configs/automl_demo.json --family automl
+python -m scale_forecasting.automl_submit --config configs/smokes/42_vertex_automl_tabular_workflow.json --family automl
 python -m scale_forecasting.ensemble_run --config configs/ensemble_demo.json
 ```
 
@@ -838,5 +838,5 @@ All mutating verbs default to **preview mode** and require `--yes` (CLI) or `yes
 | `drop-run` | `python -m scale_forecasting.registry.ops drop-run <run_id> [--yes]` | Delete named run(s) across GCS artifacts, BigQuery rows, and BQML model objects. |
 | `sweep-orphans` | `python -m scale_forecasting.registry.ops sweep-orphans [--yes]` | Delete GCS artifact prefixes under this registry with no `run_registry` header row. |
 | `reap-clusters` | `python -m scale_forecasting.registry.ops reap-clusters [--yes]` | Delete orphaned Vertex AI Ray clusters whose owning run is already terminal. |
-| `snapshot` | `python -m scale_forecasting.registry.ops snapshot --suffix <tag> [--yes]` | Create expirable BigQuery table snapshots of all 5 registry tables. |
-| `export` | `python -m scale_forecasting.registry.ops export --Dest gs://... [--format PARQUET\|JSON] [--yes]` | Export registry tables to Cloud Storage in Parquet or newline-delimited JSON. |
+| `snapshot` | `python -m scale_forecasting.registry.ops snapshot <tag> [--into <dataset>] [--expiration-days <days>]` | Create expirable BigQuery table snapshots of all 5 registry tables. |
+| `export` | `python -m scale_forecasting.registry.ops export gs://... [--format PARQUET\|JSON]` | Export registry tables to Cloud Storage in Parquet or newline-delimited JSON. |

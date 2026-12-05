@@ -155,7 +155,7 @@ uv run python -m scale_forecasting.registry.ops reap-clusters       # preview: w
 uv run python -m scale_forecasting.registry.ops reap-clusters --yes
 ```
 
-If you previously enabled **Cloud Composer 3** (`create_composer = true`, estimated `~\$300–\$400/month` continuous billing while active) and later turned it off (`create_composer = false`), note that Google Cloud does **not** automatically delete the Composer environment's Cloud Storage bucket (`gs://<region>-<env-name>-<hash>-bucket`). List and remove any retired Composer buckets when you no longer need their DAGs or task logs (`gcloud storage buckets list` / `gcloud storage rm -r gs://<composer-bucket>`). See [Cost estimates & controls](./cost_estimates.md) for all ongoing-cost switches.
+If you previously enabled **Cloud Composer 3** (`create_composer = true`, estimated `~$300–$400/month` continuous billing while active) and later turned it off (`create_composer = false`), note that Google Cloud does **not** automatically delete the Composer environment's Cloud Storage bucket (`gs://<region>-<env-name>-<hash>-bucket`). List and remove any retired Composer buckets when you no longer need their DAGs or task logs (`gcloud storage buckets list` / `gcloud storage rm -r gs://<composer-bucket>`). See [Cost estimates & controls](./cost_estimates.md) for all ongoing-cost switches.
 
 The full verb set (`init` / `doctor` / `close-runs` / `drop-run` / `sweep-orphans` /
 `reap-clusters` / `snapshot` / `export`) and the
@@ -202,7 +202,7 @@ done
 
 Drop the views before the tables — they read the tables, so the reverse order trips a dependency.
 Recreate everything (including all 11 self-documenting SQL views and any missing table/column `OPTIONS(description='...')` on pre-existing registries) with `python -m scale_forecasting.registry.ops init` (or just submit a run;
-`ensure_tables` runs on the way in). To register or refresh the dataset's **Knowledge Catalog** Business Glossary, DataProfile scans, and stateful BigQuery Conversational Analytics Agent (`sf-registry-<dataset>`), run `python -m scale_forecasting.bq_agent --ensure-agent --sync-glossary --enable-scans`.
+`ensure_tables` runs on the way in). To register or refresh the dataset's **Knowledge Catalog** Business Glossary, DataProfile scans, and stateful BigQuery Conversational Analytics Agent (`sf-registry-<dataset>`), run `python -m scale_forecasting.bq_agent --ensure-agent --run-scans`.
 
 > **Want a disposable registry instead?** Give it its own dataset via `SF_REGISTRY_DATASET_ID` and
 > `registry.ops init` it. Then discarding it is one `bq rm -r -f` that cannot reach the source panel

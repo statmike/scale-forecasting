@@ -149,7 +149,7 @@ EXTRA_DESCRIPTIONS: dict[str, str] = {
     "spark": "PySpark runtime client plus [gcp]",
     "ray": "Ray cluster/job submission client plus [gcp]",
     "submit": "Alias for [ray] (thin launch-host client for all cloud runtimes)",
-    "models-stats": "Nixtla statsforecast and pmdarima statistical models (5 models)",
+    "models-stats": "Nixtla statsforecast statistical models (4 models)",
     "models-trees": "Gradient-boosted tree models: XGBoost, LightGBM, CatBoost (3 models)",
     "models-prophet": "Prophet additive/multiplicative decomposable model (1 model)",
     "models-dl": "PyTorch, NeuralProphet, and NeuralForecast deep-learning models (5 models)",
@@ -1108,7 +1108,7 @@ def render_skill_catalog_reference(repo_root: Path | None = None) -> str:
             "| :--- | :--- | :--- | :--- |",
             (
                 "| `core` (base) | `pip install scale-forecasting` | `pydantic`, `pandas`, "
-                "`statsmodels`, `sklearn`, `optuna` | Pure offline layer: 14 core models, "
+                "`statsmodels`, `sklearn`, `optuna` | Pure offline layer: 15 core models, "
                 "21 metrics, backtesting, ensembling, reconciliation, playground, dry-run, "
                 "MCP server |"
             ),
@@ -1137,8 +1137,9 @@ def render_skill_catalog_reference(repo_root: Path | None = None) -> str:
             "| Surface | Canonical Names | Description |",
             "| :--- | :--- | :--- |",
             (
-                f"| **Source Tables (4)** | {src_tables_inline}, `source_series_wide_native`, "
-                "`source_series_hierarchical_native` | Input time-series panels (Apache Iceberg "
+                f"| **Source Tables (4)** | {src_tables_inline}, "
+                "`source_series_covariates_iceberg`, `source_series_covariates_native` | "
+                "Input time-series panels (Apache Iceberg "
                 "on GCS via BigLake + native BigQuery tables). |"
             ),
             (
@@ -1410,7 +1411,8 @@ def render_skill_execution_paths_reference() -> str:
             "# Filter config to models whose optional Python packages are installed locally",
             (
                 "python -m scale_forecasting.main "
-                "--config configs/all_models.json --ignore-unavailable-models --dry-run"
+                "--config configs/smokes/21_full_catalogue.json "
+                "--ignore-unavailable-models --dry-run"
             ),
             "```",
             "",
@@ -1436,7 +1438,7 @@ def render_skill_execution_paths_reference() -> str:
             "```bash",
             (
                 "python -m scale_forecasting.submit "
-                "--config configs/example_config.json --family statistical"
+                "--config configs/smokes/01_serverless_cpu.json --family statistical"
             ),
             (
                 "python -m scale_forecasting.ray_submit "
@@ -1444,11 +1446,11 @@ def render_skill_execution_paths_reference() -> str:
             ),
             (
                 "python -m scale_forecasting.vertex_submit "
-                "--config configs/vertex_demo.json --family ml"
+                "--config configs/smokes/38_vertex_custom_job.json --family ml"
             ),
             (
                 "python -m scale_forecasting.gce_submit "
-                "--config configs/gce_demo.json --family statistical"
+                "--config configs/smokes/39_gce_single_vm.json --family statistical"
             ),
             (
                 "python -m scale_forecasting.gke_submit "
@@ -1456,7 +1458,7 @@ def render_skill_execution_paths_reference() -> str:
             ),
             (
                 "python -m scale_forecasting.automl_submit "
-                "--config configs/automl_demo.json --family automl"
+                "--config configs/smokes/42_vertex_automl_tabular_workflow.json --family automl"
             ),
             "python -m scale_forecasting.ensemble_run --config configs/ensemble_demo.json",
             "```",
@@ -1637,13 +1639,14 @@ def render_skill_execution_paths_reference() -> str:
             ),
             (
                 "| `snapshot` | "
-                "`python -m scale_forecasting.registry.ops snapshot --suffix <tag> [--yes]` | "
+                "`python -m scale_forecasting.registry.ops snapshot <tag> "
+                "[--into <dataset>] [--expiration-days <days>]` | "
                 "Create expirable BigQuery table snapshots of all 5 registry tables. |"
             ),
             (
                 "| `export` | "
                 "`python -m scale_forecasting.registry.ops export "
-                "--Dest gs://... [--format PARQUET\\|JSON] [--yes]` | "
+                "gs://... [--format PARQUET\\|JSON]` | "
                 "Export registry tables to Cloud Storage in Parquet or newline-delimited JSON. |"
             ),
         ]
@@ -1765,7 +1768,7 @@ def render_llms_txt() -> str:
             ),
             (
                 f"- [Time-Series Similarity & Merchandising]"
-                f"({_SITE_BASE}/time_series_similarity/): "
+                f"({_SITE_BASE}/api/similarity/): "
                 "7-lens mathematical similarity (`hybrid`, `physics_attractor`, `spectral_phase`, "
                 "`elastic_dtw`, `minirocket`, `structural_signature`, `foundation_latent`), "
                 "multi-modal text/attribute/hierarchy fusion, Day-0 to Day-14 cold-start donor "
@@ -1774,7 +1777,7 @@ def render_llms_txt() -> str:
             ),
             (
                 f"- [Temporal & Cross-Temporal Reconciliation]"
-                f"({_SITE_BASE}/temporal_reconciliation_reference/): Mode 1 spatial (`BottomUp`, "
+                f"({_SITE_BASE}/hierarchical_forecasting/): Mode 1 spatial (`BottomUp`, "
                 "`WLS-Struct`, `MinT-Shrink`, `MinT-NonNeg`), Mode 2 temporal (`THieF`), and Mode "
                 "3 cross-temporal (`cross_temporal_mint`) coherence plus compositional simplex "
                 "(`@transform_clr`, `@transform_ilr`)."
@@ -2331,7 +2334,7 @@ def render_release_notes(version: str, repo_root: Path | None = None) -> str:
         "",
         "```bash",
         (
-            "# Core offline package (playground, 14 statistical/ML models, "
+            "# Core offline package (playground, 15 statistical/ML models, "
             "21 metrics, Auto-Forecaster, MCP server)"
         ),
         f'pip install --upgrade "scale-forecasting=={ver}"',

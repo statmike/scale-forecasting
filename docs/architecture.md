@@ -361,7 +361,7 @@ The files:
 - [`artifacts.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/registry/artifacts.py) — the GCS artifact layout
   `<artifact_root>/<run_id>/<basename>`, in both directions: upload for serialized models (lineage),
   and reading the layout back — which run owns a blob, which prefixes the registry has no row for,
-  and deleting them. `registry.ops.py`'s destructive verbs run on that second half.
+  and deleting them. `registry/ops.py`'s destructive verbs run on that second half.
 - [`views.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/registry/views.py) — the eleven analytical SQL views: five core operational views (`v_run_summary`, `v_run_jobs`, `v_model_leaderboard`, `v_model_leaderboard_comparable`, `v_backtest_coverage`) plus six server-side diagnostic and S&OP views (`v_fva_waterfall`, `v_horizon_decay`, `v_bias_and_exceptions`, `v_anomalies`, `v_feature_attributions`, `v_executive_sop_summary`), all created with column-level `OPTIONS(description='...')`.
 - [`bq_agent/`](https://github.com/statmike/scale-forecasting/tree/main/src/scale_forecasting/bq_agent) — the opt-in Knowledge Catalog & stateful BigQuery Conversational Analytics Agent subpackage: syncs 44 forecasting Business Glossary terms and `DataProfile` scans to **Knowledge Catalog**, discovers strictly scoped registry tables/views plus verified `$.data.source_table` inputs, registers a stateful `DataAgent` (`sf-registry-<dataset>`) with 32 verified Golden SQL queries defaulting to the latest `COMPLETED` run, and exposes multi-turn natural-language Q&A via `Registry.ask()`, `Forecaster.ask()`, `python -m scale_forecasting.bq_agent`, and the `ask_forecast_registry` MCP tool.
 

@@ -89,7 +89,7 @@ python -m scale_forecasting.main --config configs/ensemble_demo.json
 python -m scale_forecasting.main --config configs/ensemble_demo.json --force
 
 # Filter config to models whose optional Python packages are installed locally
-python -m scale_forecasting.main --config configs/all_models.json --ignore-unavailable-models --dry-run
+python -m scale_forecasting.main --config configs/smokes/21_full_catalogue.json --ignore-unavailable-models --dry-run
 ```
 
 Python SDK equivalent:
@@ -106,12 +106,12 @@ result = f.run(n_series=100)   # RunResult(run_id, dataset_ref, views, status, r
 Submit a single family or runtime directly when driving jobs from an external scheduler:
 
 ```bash
-python -m scale_forecasting.submit --config configs/example_config.json --family statistical
+python -m scale_forecasting.submit --config configs/smokes/01_serverless_cpu.json --family statistical
 python -m scale_forecasting.ray_submit --config configs/ray_gpu_demo.json --family deep_learning
-python -m scale_forecasting.vertex_submit --config configs/vertex_demo.json --family ml
-python -m scale_forecasting.gce_submit --config configs/gce_demo.json --family statistical
+python -m scale_forecasting.vertex_submit --config configs/smokes/38_vertex_custom_job.json --family ml
+python -m scale_forecasting.gce_submit --config configs/smokes/39_gce_single_vm.json --family statistical
 python -m scale_forecasting.gke_submit --config configs/gke_demo.json --family statistical
-python -m scale_forecasting.automl_submit --config configs/automl_demo.json --family automl
+python -m scale_forecasting.automl_submit --config configs/smokes/42_vertex_automl_tabular_workflow.json --family automl
 python -m scale_forecasting.ensemble_run --config configs/ensemble_demo.json
 ```
 
@@ -163,5 +163,5 @@ All mutating verbs default to **preview mode** and require `--yes` (CLI) or `yes
 | `drop-run` | `python -m scale_forecasting.registry.ops drop-run <run_id> [--yes]` | Delete named run(s) across GCS artifacts, BigQuery rows, and BQML model objects. |
 | `sweep-orphans` | `python -m scale_forecasting.registry.ops sweep-orphans [--yes]` | Delete GCS artifact prefixes under this registry with no `run_registry` header row. |
 | `reap-clusters` | `python -m scale_forecasting.registry.ops reap-clusters [--yes]` | Delete orphaned Vertex AI Ray clusters whose owning run is already terminal. |
-| `snapshot` | `python -m scale_forecasting.registry.ops snapshot --suffix <tag> [--yes]` | Create expirable BigQuery table snapshots of all 5 registry tables. |
-| `export` | `python -m scale_forecasting.registry.ops export --Dest gs://... [--format PARQUET\|JSON] [--yes]` | Export registry tables to Cloud Storage in Parquet or newline-delimited JSON. |
+| `snapshot` | `python -m scale_forecasting.registry.ops snapshot <tag> [--into <dataset>] [--expiration-days <days>]` | Create expirable BigQuery table snapshots of all 5 registry tables. |
+| `export` | `python -m scale_forecasting.registry.ops export gs://... [--format PARQUET\|JSON]` | Export registry tables to Cloud Storage in Parquet or newline-delimited JSON. |
