@@ -22,6 +22,7 @@ Skipped unless ``SF_PROJECT_ID`` (+ ADC) is set (see ``tests/conftest.py``). Run
 
 from __future__ import annotations
 
+import contextlib
 import json
 from typing import TYPE_CHECKING
 
@@ -117,35 +118,88 @@ def test_multi_turn_stateful_ask_and_historical_run_pinning_live(
     settings: Settings, reg: Registry
 ) -> None:
     """Stateful multi-turn `reg.ask`, historical `Forecaster.from_run_id().ask`, and MCP probe."""
-    turn1 = reg.ask("Which model won on the latest completed run and what was its pooled WAPE?")
-    assert turn1.answer.strip()
-    assert turn1.conversation_id is not None
-    assert turn1.run_id is not None
-
-    turn2 = reg.ask(
-        "Show the FVA waterfall stages for that same run.",
-        conversation_id=turn1.conversation_id,
+    from scale_forecasting.bq_agent.rest import (
+        GEMINI_ANALYTICS_BASE_URL,
+        build_authorized_session,
+        close_session,
+        request_json,
     )
-    assert turn2.answer.strip()
-    assert turn2.conversation_id == turn1.conversation_id
 
-    completed = reg.runs_df(limit=10, status="COMPLETED")
-    if len(completed) >= 2:
-        older_id = str(completed.iloc[1]["run_id"])
-        fc_hist = Forecaster.from_run_id(older_id, settings=settings)
-        hist_resp = fc_hist.ask("Which model had the lowest pooled WAPE on this run?")
-        assert hist_resp.run_id == older_id
-        assert hist_resp.answer.strip()
+    conv_parent = f"{GEMINI_ANALYTICS_BASE_URL}/projects/{settings.project_id}/locations/global"
+    created_conversation_ids: list[str] = []
+    sess = build_authorized_session(settings.project_id)
+    try:
+        opening_question = (
+            "Which model won on the latest completed run and what was its pooled WAPE?"
+        )
+        turn1 = reg.ask(opening_question)
+        assert turn1.answer.strip()
+        assert turn1.conversation_id is not None
+        created_conversation_ids.append(turn1.conversation_id)
+        assert turn1.run_id is not None
 
-    mcp_srv = McpServer()
-    envelope = mcp_srv.call_tool(
-        "ask_forecast_registry",
-        {
-            "mode": "probe",
-            "project_id": settings.project_id,
-            "dataset_id": settings.registry_dataset_id,
-        },
-    )
-    assert envelope["isError"] is False
-    parsed = json.loads(envelope["content"][0]["text"])
-    assert parsed["ready"] is True
+        # Verify live Conversation.title is persisted on Google Cloud for stateful reg.ask(...).
+        conv_url = (
+            f"{GEMINI_ANALYTICS_BASE_URL}/{turn1.conversation_id}"
+            if turn1.conversation_id.startswith("projects/")
+            else f"{conv_parent}/conversations/{turn1.conversation_id}"
+        )
+        conv_doc = request_json(
+            sess,
+            "GET",
+            conv_url,
+            service_label="BigQuery Conversational Analytics",
+        )
+        assert isinstance(conv_doc, dict)
+        assert str(conv_doc.get("title", "")).strip() == opening_question
+
+        turn2 = reg.ask(
+            "Show the FVA waterfall stages for that same run.",
+            conversation_id=turn1.conversation_id,
+        )
+        assert turn2.answer.strip()
+        assert turn2.conversation_id == turn1.conversation_id
+
+        completed = reg.runs_df(limit=10, status="COMPLETED")
+        if len(completed) >= 2:
+            older_id = str(completed.iloc[1]["run_id"])
+            fc_hist = Forecaster.from_run_id(older_id, settings=settings)
+            hist_resp = fc_hist.ask("Which model had the lowest pooled WAPE on this run?")
+            if hist_resp.conversation_id:
+                created_conversation_ids.append(hist_resp.conversation_id)
+            assert hist_resp.run_id == older_id
+            assert hist_resp.answer.strip()
+
+        mcp_srv = McpServer()
+        envelope = mcp_srv.call_tool(
+            "ask_forecast_registry",
+            {
+                "mode": "probe",
+                "project_id": settings.project_id,
+                "dataset_id": settings.registry_dataset_id,
+            },
+        )
+        assert envelope["isError"] is False
+        parsed = json.loads(envelope["content"][0]["text"])
+        assert parsed["ready"] is True
+    finally:
+        try:
+            for conv_id in dict.fromkeys(created_conversation_ids):
+                short_id = conv_id.rsplit("/", 1)[-1]
+                if not short_id.startswith("sf-conv-"):
+                    continue
+                delete_url = (
+                    f"{GEMINI_ANALYTICS_BASE_URL}/{conv_id}"
+                    if conv_id.startswith("projects/")
+                    else f"{conv_parent}/conversations/{conv_id}"
+                )
+                with contextlib.suppress(Exception):
+                    request_json(
+                        sess,
+                        "DELETE",
+                        delete_url,
+                        allow_not_found=True,
+                        service_label="BigQuery Conversational Analytics",
+                    )
+        finally:
+            close_session(sess)

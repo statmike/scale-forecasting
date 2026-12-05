@@ -39,7 +39,7 @@ _REGISTRY_VIEW_SPECS: tuple[tuple[str, str], ...] = (
     ),
     (
         "v_model_leaderboard_comparable",
-        "Apples-to-apples pooled holdout WAPE & MASE model leaderboard",
+        "Apples-to-apples holdout-fold pooled_wape & pooled_mae model leaderboard",
     ),
     (
         "v_fva_waterfall",

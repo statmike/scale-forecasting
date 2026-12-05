@@ -152,11 +152,12 @@ def build_offline_sop_summary_df(
         "model_type" if "model_type" in lb.columns else ("model" if "model" in lb.columns else None)
     )
     champ_model = str(lb.iloc[0][model_col]) if not lb.empty and model_col is not None else None
-    champ_wape = (
-        float(lb.iloc[0]["wape"])
-        if not lb.empty and "wape" in lb.columns and pd.notna(lb.iloc[0]["wape"])
-        else None
-    )
+    champ_wape: float | None = None
+    if not lb.empty:
+        for wcol in ("wape", "pooled_wape", "mean_wape"):
+            if wcol in lb.columns and pd.notna(lb.iloc[0][wcol]):
+                champ_wape = float(lb.iloc[0][wcol])
+                break
     champ_mase = (
         float(lb.iloc[0]["mase"])
         if not lb.empty and "mase" in lb.columns and pd.notna(lb.iloc[0]["mase"])
@@ -190,13 +191,17 @@ def build_offline_sop_summary_df(
     n_bias = 0
     with contextlib.suppress(Exception):
         bias_df = _safe_extract_df(target, "bias_report_df", "bias_df")
-        if not bias_df.empty and "bias_alert" in bias_df.columns:
+        if not bias_df.empty:
             bsub = (
                 bias_df[bias_df["model_type"].astype(str) == champ_model]
                 if champ_model is not None and "model_type" in bias_df.columns
                 else bias_df
             )
-            n_bias = int(bsub["bias_alert"].fillna(False).astype(bool).sum())
+            if "bias_status" in bsub.columns:
+                statuses = bsub["bias_status"].fillna("").astype(str).str.strip().str.lower()
+                n_bias = int(statuses.isin({"over_forecasting", "under_forecasting"}).sum())
+            elif "bias_alert" in bsub.columns:
+                n_bias = int(bsub["bias_alert"].fillna(False).astype(bool).sum())
     return pd.DataFrame.from_records(
         [
             {

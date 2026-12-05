@@ -363,6 +363,7 @@ def test_ensure_registry_agent_and_stateful_ask_with_fake_session() -> None:
         scope, include_documentation_scan=True, session=fake_sess
     )
     assert len(s_res["scans_ensured"]) == 12
+    assert len(s_res["jobs_triggered"]) == 12
 
     recent_runs_fixture = [
         {"run_id": "broken-run-999999999999", "status": "FAILED"},
@@ -1512,6 +1513,18 @@ def test_chat_session_response_plot_and_cli_repl(
 
     monkeypatch.setattr("scale_forecasting.bq_agent.client.ask_registry", _fake_ask_registry)
     monkeypatch.setattr(bq_agent_cli, "ask_registry", _fake_ask_registry)
+    monkeypatch.setattr(
+        "scale_forecasting.bq_agent.client.build_authorized_session",
+        lambda _proj: _FakeAuthorizedSession(),
+    )
+    monkeypatch.setattr(
+        bq_agent_cli,
+        "resolve_registry_run_id",
+        lambda run_id, **_kw: (
+            None if run_id in (None, "all") else "forecaster-showcase-f67fec77de66"
+        ),
+    )
+    monkeypatch.setattr("scale_forecasting.registry.jobs.read_run_jobs", lambda *_a, **_kw: [])
 
     s = Settings(
         project_id=_PROJECT,
@@ -1566,3 +1579,621 @@ def test_chat_session_response_plot_and_cli_repl(
     assert "Starter questions" in repl_out
     assert "Last Generated SQL" in repl_out
     assert "Switched default run scope" in repl_out
+
+
+def test_glossary_views_enum_parity_and_console_url_accuracy() -> None:
+    from scale_forecasting.bq_agent.console_urls import _REGISTRY_VIEW_SPECS
+    from scale_forecasting.registry.views import _VIEW_BODIES, view_output_columns
+
+    by_id = {term.term_id: term for term in GLOSSARY_TERMS}
+
+    # 1. exception-status matches v_bias_and_exceptions SQL literals exactly
+    bias_sql = _VIEW_BODIES["v_bias_and_exceptions"]
+    exc_desc = by_id["exception-status"].description
+    for label in (
+        "OK",
+        "CHRONIC_OVER_FORECAST",
+        "CHRONIC_UNDER_FORECAST",
+        "WORSE_THAN_NAIVE",
+        "STALE_REFIT_DRIFT",
+        "CELL_FIT_ERROR",
+    ):
+        assert f"'{label}'" in bias_sql
+        assert label in exc_desc
+    assert "STALE_MODEL_DRIFT" not in exc_desc
+    assert "HIGH_ERROR" not in exc_desc
+
+    # 2. structural-break matches v_anomalies.anomaly_type & ML.DETECT_CHANGE_POINTS
+    anom_sql = _VIEW_BODIES["v_anomalies"]
+    sb_desc = by_id["structural-break"].description
+    for label in ("POSITIVE_SPIKE", "NEGATIVE_DIP"):
+        assert f"'{label}'" in anom_sql
+        assert f"'{label}'" in sb_desc
+    assert "ML.DETECT_CHANGE_POINTS" in sb_desc
+    assert "detection_kind" not in sb_desc
+    assert "STRUCTURAL_BREAK" not in sb_desc
+
+    # 3. feature-attribution matches v_feature_attributions lowercase scopes
+    attr_sql = _VIEW_BODIES["v_feature_attributions"]
+    fa_desc = by_id["feature-attribution"].description
+    for scope_lit in ("global_fit", "horizon_local"):
+        assert f"'{scope_lit}'" in attr_sql
+        assert f"'{scope_lit}'" in fa_desc
+    assert "GLOBAL_FIT" not in fa_desc
+    assert "LOCAL_HORIZON" not in fa_desc
+
+    # 4. executive-sop-scorecard & pooled-error match actual view columns
+    sop_cols = set(view_output_columns("v_executive_sop_summary"))
+    sop_desc = by_id["executive-sop-scorecard"].description
+    assert "mean_interval_width" in sop_cols
+    assert "mean_interval_width" in sop_desc
+    assert "P10-P90" not in sop_desc
+
+    comp_cols = set(view_output_columns("v_model_leaderboard_comparable"))
+    pooled_desc = by_id["pooled-error"].description
+    assert {"pooled_wape", "pooled_mae"} <= comp_cols
+    assert "pooled_wape" in pooled_desc and "pooled_mae" in pooled_desc
+    assert "pooled_rmse" not in pooled_desc
+
+    # 5. Console URL spec for v_model_leaderboard_comparable matches pooled_wape & pooled_mae
+    view_specs = dict(_REGISTRY_VIEW_SPECS)
+    comp_spec = view_specs["v_model_leaderboard_comparable"]
+    assert "pooled_wape" in comp_spec and "pooled_mae" in comp_spec
+    assert "MASE" not in comp_spec
+
+
+def test_glossary_slug_collision_resistance_and_eu_entrylink_fallback() -> None:
+    import re
+
+    from scale_forecasting.bq_agent.glossary import _slug_id, table_term_links
+
+    long_dataset = "scale_forecasting_benchmarks"
+    links_by_table = table_term_links(GLOSSARY_TERMS)
+    seen: dict[str, tuple[str, str]] = {}
+    for table_id, specs in links_by_table.items():
+        for spec in specs:
+            raw = f"sf-{long_dataset}-{table_id}-{spec.term_id}"
+            slug = _slug_id(raw)
+            assert len(slug) <= 60
+            assert re.fullmatch(r"[a-z][a-z0-9-]*[a-z0-9]", slug), slug
+            assert slug == _slug_id(raw)
+            assert slug not in seen, (
+                f"Collision on {slug}: {seen[slug]} vs {(table_id, spec.term_id)}"
+            )
+            seen[slug] = (table_id, spec.term_id)
+
+    slug_a = _slug_id(f"sf-{long_dataset}-v_model_leaderboard_comparable-comparable-leaderboard")
+    slug_b = _slug_id(f"sf-{long_dataset}-v_model_leaderboard_comparable-pooled-error")
+    assert slug_a != slug_b
+    assert len(slug_a) == 60 and len(slug_b) == 60
+
+    # Multi-region EntryLink fallback: europe-* tries 'eu' (never 'us'); us-* tries 'us'
+    existing = {f"{_PROJECT}.{_DATASET}.v_fva_waterfall"}
+    fake_bq = _FakeBQClient(existing_fqns=existing, raw_sources=[])
+    scope = discover_registry_scope(_PROJECT, _DATASET, include_sources="none", client=fake_bq)
+
+    class _FallbackTrackingSession(_FakeAuthorizedSession):
+        def __init__(self, fail_loc: str) -> None:
+            super().__init__()
+            self.fail_loc = fail_loc
+            self.entry_locations_tried: list[str] = []
+
+        def request(
+            self,
+            *,
+            method: str,
+            url: str,
+            params: dict[str, Any] | None = None,
+            json: Any = None,
+            timeout: float = 60.0,
+        ) -> _FakeHTTPResponse:
+            if method == "POST" and url.endswith("/entryLinks") and isinstance(json, dict):
+                src_name = str(json["entryReferences"][0]["name"])
+                loc_part = src_name.split("/locations/", 1)[1].split("/", 1)[0]
+                self.entry_locations_tried.append(loc_part)
+                if loc_part == self.fail_loc:
+                    return _FakeHTTPResponse(status_code=404, payload={"error": "entry not found"})
+            return super().request(
+                method=method, url=url, params=params, json=json, timeout=timeout
+            )
+
+    eu_sess = _FallbackTrackingSession(fail_loc="europe-west1")
+    eu_res = sync_knowledge_catalog_glossary(scope, bq_location="europe-west1", session=eu_sess)
+    assert eu_res["entry_links_synced"] > 0
+    assert "europe-west1" in eu_sess.entry_locations_tried
+    assert "eu" in eu_sess.entry_locations_tried
+    assert "us" not in eu_sess.entry_locations_tried
+
+    us_sess = _FallbackTrackingSession(fail_loc="us-central1")
+    us_res = sync_knowledge_catalog_glossary(scope, bq_location="us-central1", session=us_sess)
+    assert us_res["entry_links_synced"] > 0
+    assert "us-central1" in us_sess.entry_locations_tried
+    assert "us" in us_sess.entry_locations_tried
+
+
+def test_golden_queries_17_23_32_and_context_validation_and_relationships() -> None:
+    from scale_forecasting.bq_agent.context import (
+        ScopedTableRef,
+        build_schema_relationships,
+        parse_table_fqn,
+    )
+    from scale_forecasting.errors import ConfigError
+
+    queries = build_golden_queries(_PROJECT, _DATASET)
+    assert len(queries) == 32
+
+    # Query #17 (index 16): deduplicates forecast_metadata via QUALIFY before filtering errors
+    q17 = queries[16].sql
+    assert "QUALIFY ROW_NUMBER()" in q17
+    assert q17.index("QUALIFY ROW_NUMBER()") < q17.index("cell_status = 'error'")
+
+    # Query #23 (index 22): joins v_run_summary and orders by created_at DESC LIMIT 1
+    q23 = queries[22].sql
+    assert "v_run_summary" in q23
+    assert "created_at DESC" in q23
+    assert "LIMIT 1" in q23
+
+    # Query #32 (index 31): reads latest COMPLETED run from v_run_summary & filters s.y IS NOT NULL
+    q32 = queries[31].sql
+    assert f"`{_PROJECT}.{_DATASET}.v_run_summary`" in q32
+    assert "status = 'COMPLETED'" in q32
+    assert "WHERE s.y IS NOT NULL" in q32
+
+    # Identifier validation rejects backticks, whitespace, control characters
+    for bad in ("bad`name", "bad name", "bad\nname", "bad\x00name", "bad;drop"):
+        with pytest.raises(ConfigError):
+            discover_registry_scope(bad, _DATASET, client=object())
+        with pytest.raises(ConfigError):
+            discover_registry_scope(_PROJECT, bad, client=object())
+        with pytest.raises(ConfigError):
+            discover_registry_scope(
+                _PROJECT, _DATASET, additional_registries=[bad], client=object()
+            )
+        with pytest.raises(ConfigError):
+            ScopedTableRef(_PROJECT, _DATASET, bad, "source_table")
+        assert (
+            parse_table_fqn(bad, default_project_id=_PROJECT, default_dataset_id=_DATASET) is None
+        )
+
+    assert parse_table_fqn("a..c", default_project_id=_PROJECT, default_dataset_id=_DATASET) is None
+
+    # build_schema_relationships includes v_backtest_coverage
+    existing = {
+        *(f"{_PROJECT}.{_DATASET}.{t}" for t in REGISTRY_TABLE_NAMES),
+        *(f"{_PROJECT}.{_DATASET}.{v}" for v in VIEW_NAMES),
+    }
+    scope = discover_registry_scope(
+        _PROJECT,
+        _DATASET,
+        include_sources="none",
+        client=_FakeBQClient(existing_fqns=existing, raw_sources=[]),
+    )
+    rels = build_schema_relationships(scope)
+    right_tables = {r["rightSchemaPaths"]["tableFqn"] for r in rels}
+    assert f"{_PROJECT}.{_DATASET}.v_backtest_coverage" in right_tables
+
+
+def test_resolve_target_coordinates_region_split_dataset_and_prefix_tiebreak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scale_forecasting.bq_agent.client import (
+        resolve_registry_run_id,
+        resolve_target_coordinates,
+    )
+    from scale_forecasting.settings import Settings
+
+    s_eu = Settings(
+        project_id="my-eu-proj",
+        dataset_id="raw_sources",
+        registry_dataset_id_override="sf_registry",
+        region="europe-west1",
+        connection="my-eu-proj.europe-west1.sf-iceberg",
+        warehouse_uri="gs://my-eu-proj-warehouse/warehouse",
+    )
+    # Explicit project_id + dataset_id matching registry preserves settings.region & source ds
+    assert resolve_target_coordinates(
+        project_id="my-eu-proj",
+        dataset_id="sf_registry",
+        settings=s_eu,
+    ) == ("my-eu-proj", "sf_registry", "raw_sources", "europe-west1")
+
+    # Explicit region override wins while preserving source_dataset_id
+    assert resolve_target_coordinates(
+        project_id="my-eu-proj",
+        dataset_id="sf_registry",
+        region="europe-west4",
+        settings=s_eu,
+    ) == ("my-eu-proj", "sf_registry", "raw_sources", "europe-west4")
+
+    # Explicit different dataset_id targets that dataset while preserving settings.region
+    assert resolve_target_coordinates(
+        project_id="my-eu-proj",
+        dataset_id="other_registry",
+        settings=s_eu,
+    ) == ("my-eu-proj", "other_registry", "other_registry", "europe-west1")
+
+    # Without settings, explicit project_id + dataset_id avoids SF_* env lookup
+    for key in ("SF_PROJECT_ID", "SF_CONNECTION", "SF_WAREHOUSE_URI"):
+        monkeypatch.delenv(key, raising=False)
+    assert resolve_target_coordinates(project_id="p1", dataset_id="d1") == (
+        "p1",
+        "d1",
+        "d1",
+        "us-central1",
+    )
+
+    # ask_registry forwards eff_region from settings into ensure_registry_agent
+    ensured_regions: list[str | None] = []
+    fake_sess = _FakeAuthorizedSession()
+    fake_bq = _FakeBQClient(
+        existing_fqns={
+            *(f"my-eu-proj.sf_registry.{t}" for t in REGISTRY_TABLE_NAMES),
+            *(f"my-eu-proj.sf_registry.{v}" for v in VIEW_NAMES),
+        },
+        raw_sources=[],
+    )
+    orig_ensure = ensure_registry_agent
+
+    def _spy_ensure(**kw: Any) -> BQAgentRegistration:
+        ensured_regions.append(kw.get("region"))
+        return orig_ensure(**kw)
+
+    monkeypatch.setattr("scale_forecasting.bq_agent.client.ensure_registry_agent", _spy_ensure)
+    monkeypatch.setattr("scale_forecasting.bq_agent.client.read_recent_runs", lambda **_kw: [])
+    ask_registry(
+        "Which model won?",
+        settings=s_eu,
+        bq_client=fake_bq,
+        session=fake_sess,
+    )
+    assert ensured_regions == ["europe-west1"]
+
+    # resolve_registry_run_id prefers COMPLETED over FAILED on prefix ties
+    with patch(
+        "scale_forecasting.bq_agent.client.read_recent_runs",
+        return_value=[
+            {"run_id": "promo-run-999", "status": "FAILED"},
+            {"run_id": "promo-run-888", "status": "COMPLETED"},
+            {"run_id": "promo-run-777", "status": "COMPLETED"},
+        ],
+    ):
+        assert (
+            resolve_registry_run_id("promo-run", project_id=_PROJECT, dataset_id=_DATASET)
+            == "promo-run-888"
+        )
+
+
+def test_session_reuse_closing_and_transport_error_wrapping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import requests
+
+    from scale_forecasting.bq_agent import BQChatSession, default_agent_id
+    from scale_forecasting.bq_agent.probe import probe_bq_agent_access
+    from scale_forecasting.bq_agent.rest import request_json, wait_for_lro
+    from scale_forecasting.errors import RegistryError
+
+    class _TrackableSession(_FakeAuthorizedSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    # 1. BQChatSession lazily creates ONE session, reuses across turns, closes on context exit
+    created_sessions: list[_TrackableSession] = []
+
+    def _make_sess(_proj: str) -> _TrackableSession:
+        s = _TrackableSession()
+        created_sessions.append(s)
+        return s
+
+    seen_sessions: list[Any] = []
+
+    def _fake_ask(question: str, **kw: Any) -> BQAgentResponse:
+        seen_sessions.append(kw.get("session"))
+        return BQAgentResponse(
+            question=question,
+            answer="ok",
+            sql="",
+            df=pd.DataFrame(),
+            conversation_id="sf-conv-reuse",
+        )
+
+    monkeypatch.setattr("scale_forecasting.bq_agent.client.build_authorized_session", _make_sess)
+    monkeypatch.setattr("scale_forecasting.bq_agent.client.ask_registry", _fake_ask)
+    with BQChatSession(project_id=_PROJECT, dataset_id=_DATASET) as chat:
+        chat("Turn 1")
+        chat("Turn 2")
+        assert len(created_sessions) == 1
+        assert created_sessions[0].closed is False
+    assert created_sessions[0].closed is True
+    assert seen_sessions[0] is seen_sessions[1] is created_sessions[0]
+
+    # Caller-provided session is NOT closed by BQChatSession.close()
+    caller_sess = _TrackableSession()
+    with BQChatSession(project_id=_PROJECT, dataset_id=_DATASET, session=caller_sess) as chat_ext:
+        chat_ext("Turn 1")
+    assert caller_sess.closed is False
+    monkeypatch.undo()
+
+    # 2. One-shot helpers close internally created sessions via try/finally (external stays open)
+    one_shot_created: list[_TrackableSession] = []
+
+    def _make_one_shot(_proj: str) -> _TrackableSession:
+        s = _TrackableSession()
+        one_shot_created.append(s)
+        return s
+
+    monkeypatch.setattr(
+        "scale_forecasting.bq_agent.client.build_authorized_session", _make_one_shot
+    )
+    monkeypatch.setattr(
+        "scale_forecasting.bq_agent.glossary.build_authorized_session", _make_one_shot
+    )
+    monkeypatch.setattr("scale_forecasting.bq_agent.scans.build_authorized_session", _make_one_shot)
+    monkeypatch.setattr("scale_forecasting.bq_agent.probe.build_authorized_session", _make_one_shot)
+
+    get_registry_agent(project_id=_PROJECT, dataset_id=_DATASET)
+    delete_registry_agent(project_id=_PROJECT, dataset_id=_DATASET)
+    probe_bq_agent_access(project_id=_PROJECT, dataset_id=_DATASET)
+    existing = {f"{_PROJECT}.{_DATASET}.run_registry"}
+    mini_bq = _FakeBQClient(existing_fqns=existing, raw_sources=[])
+    mini_scope = discover_registry_scope(
+        _PROJECT,
+        _DATASET,
+        include_sources="none",
+        client=mini_bq,
+    )
+    ensure_registry_agent(
+        project_id=_PROJECT,
+        dataset_id=_DATASET,
+        sync_descriptions=False,
+        sync_glossary=False,
+        bq_client=mini_bq,
+    )
+    with pytest.raises(RegistryError, match="not registered yet"):
+        ask_registry(
+            "Which model won?",
+            auto_ensure_agent=False,
+            project_id=_PROJECT,
+            dataset_id=_DATASET,
+        )
+    sync_knowledge_catalog_glossary(mini_scope)
+    ensure_knowledge_catalog_scans(mini_scope)
+    assert len(one_shot_created) == 7
+    assert all(s.closed for s in one_shot_created)
+
+    ext_sess = _TrackableSession()
+    get_registry_agent(project_id=_PROJECT, dataset_id=_DATASET, session=ext_sess)
+    assert ext_sess.closed is False
+    monkeypatch.undo()
+
+    # 3. request_json wraps RequestException & invalid JSON ValueError into RegistryError
+    class _NetFailSession:
+        def request(self, **_: Any) -> Any:
+            raise requests.ConnectionError("dns failed")
+
+    with pytest.raises(RegistryError, match="network/transport error"):
+        request_json(_NetFailSession(), "GET", "https://example.com/v1/test")
+
+    class _BadJsonResp:
+        status_code = 200
+        text = "<html>not json</html>"
+
+        def json(self) -> Any:
+            raise ValueError("Expecting value")
+
+    class _BadJsonSession:
+        def request(self, **_: Any) -> Any:
+            return _BadJsonResp()
+
+    with pytest.raises(RegistryError, match="invalid JSON"):
+        request_json(_BadJsonSession(), "GET", "https://example.com/v1/test")
+
+    # 4. wait_for_lro checks current.get("error") consistently (error=None succeeds; truthy raises)
+    monkeypatch.setattr("scale_forecasting.bq_agent.rest._LRO_POLL_INTERVAL_SECONDS", 0.001)
+
+    class _LroSeqSession:
+        def __init__(self, resps: list[_FakeHTTPResponse]) -> None:
+            self._resps = list(resps)
+
+        def request(self, **_: Any) -> _FakeHTTPResponse:
+            return self._resps.pop(0)
+
+    ok_lro = wait_for_lro(
+        _LroSeqSession(
+            [_FakeHTTPResponse(200, {"done": True, "error": None, "response": {"ok": 42}})]
+        ),
+        {"name": "projects/p/locations/global/operations/op-ok", "done": False},
+        base_url="https://dataplex.googleapis.com/v1",
+        service_label="Knowledge Catalog",
+    )
+    assert ok_lro == {"ok": 42}
+
+    with pytest.raises(RegistryError, match=r"operation .* failed"):
+        wait_for_lro(
+            _LroSeqSession(
+                [_FakeHTTPResponse(200, {"done": True, "error": {"code": 7, "message": "denied"}})]
+            ),
+            {"name": "projects/p/locations/global/operations/op-err", "done": False},
+            base_url="https://dataplex.googleapis.com/v1",
+            service_label="Knowledge Catalog",
+        )
+
+    # 5. ask_registry :chat wraps RequestException and includes 403 SERVICE_DISABLED hint
+    class _ChatErrorSession(_FakeAuthorizedSession):
+        def __init__(self, mode: str) -> None:
+            super().__init__()
+            self.mode = mode
+
+        def request(
+            self,
+            *,
+            method: str,
+            url: str,
+            params: dict[str, Any] | None = None,
+            json: Any = None,
+            timeout: float = 60.0,
+        ) -> _FakeHTTPResponse:
+            if url.endswith(":chat"):
+                if self.mode == "timeout":
+                    raise requests.Timeout("read timed out")
+                return _FakeHTTPResponse(status_code=403, payload={"error": "SERVICE_DISABLED"})
+            return super().request(
+                method=method, url=url, params=params, json=json, timeout=timeout
+            )
+
+    agent_url = (
+        f"https://geminidataanalytics.googleapis.com/v1/projects/{_PROJECT}"
+        f"/locations/global/dataAgents/{default_agent_id(_DATASET)}"
+    )
+    with patch("scale_forecasting.bq_agent.client.read_recent_runs", return_value=[]):
+        s_timeout = _ChatErrorSession("timeout")
+        s_timeout.resources[agent_url] = {"name": "agent"}
+        with pytest.raises(RegistryError, match="network/transport error"):
+            ask_registry(
+                "Which model won?",
+                stateful=False,
+                auto_ensure_agent=False,
+                project_id=_PROJECT,
+                dataset_id=_DATASET,
+                session=s_timeout,
+            )
+
+        s_disabled = _ChatErrorSession("disabled")
+        s_disabled.resources[agent_url] = {"name": "agent"}
+        with pytest.raises(RegistryError, match=r"geminidataanalytics\.googleapis\.com"):
+            ask_registry(
+                "Which model won?",
+                stateful=False,
+                auto_ensure_agent=False,
+                project_id=_PROJECT,
+                dataset_id=_DATASET,
+                session=s_disabled,
+            )
+
+
+def test_offline_sop_summary_bias_status_and_pooled_wape_fallback() -> None:
+    from scale_forecasting.bq_agent.offline import build_offline_sop_summary_df
+
+    class _PooledBiasStatusTarget:
+        run_id = "offline-pooled-test"
+
+        def leaderboard_df(self) -> pd.DataFrame:
+            return pd.DataFrame(
+                [
+                    {"model_type": "lightgbm", "pooled_wape": 0.072, "mase": 0.85},
+                    {"model_type": "theta", "pooled_wape": 0.095, "mase": 1.05},
+                ]
+            )
+
+        def predictions_df(self) -> pd.DataFrame:
+            return pd.DataFrame(
+                [
+                    {
+                        "ts_id": "s1",
+                        "model_type": "lightgbm",
+                        "forecast_date": "2026-01-01",
+                        "yhat": 100.0,
+                        "yhat_lower": 80.0,
+                        "yhat_upper": 120.0,
+                    },
+                    {
+                        "ts_id": "s2",
+                        "model_type": "lightgbm",
+                        "forecast_date": "2026-01-01",
+                        "yhat": 50.0,
+                        "yhat_lower": 40.0,
+                        "yhat_upper": 60.0,
+                    },
+                ]
+            )
+
+        def bias_report_df(self) -> pd.DataFrame:
+            return pd.DataFrame(
+                [
+                    {"ts_id": "s1", "model_type": "lightgbm", "bias_status": "over_forecasting"},
+                    {"ts_id": "s2", "model_type": "lightgbm", "bias_status": "under_forecasting"},
+                    {"ts_id": "s3", "model_type": "lightgbm", "bias_status": "unbiased"},
+                    # Non-champion model row must NOT be counted in champion alerts
+                    {"ts_id": "s4", "model_type": "theta", "bias_status": "over_forecasting"},
+                ]
+            )
+
+    sop = build_offline_sop_summary_df(_PooledBiasStatusTarget())
+    assert len(sop) == 1
+    assert sop.iloc[0]["champion_model"] == "lightgbm"
+    assert sop.iloc[0]["champion_wape"] == pytest.approx(0.072)
+    assert int(sop.iloc[0]["n_bias_alert_skus"]) == 2
+
+    class _LegacyAlertMeanWapeTarget:
+        run_id = "offline-legacy-test"
+
+        def leaderboard_df(self) -> pd.DataFrame:
+            return pd.DataFrame([{"model_type": "theta", "mean_wape": 0.091}])
+
+        def bias_report_df(self) -> pd.DataFrame:
+            return pd.DataFrame(
+                [
+                    {"ts_id": "s1", "model_type": "theta", "bias_alert": True},
+                    {"ts_id": "s2", "model_type": "theta", "bias_alert": False},
+                ]
+            )
+
+    sop_legacy = build_offline_sop_summary_df(_LegacyAlertMeanWapeTarget())
+    assert sop_legacy.iloc[0]["champion_wape"] == pytest.approx(0.091)
+    assert int(sop_legacy.iloc[0]["n_bias_alert_skus"]) == 1
+
+
+def test_chat_repl_survives_single_turn_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scale_forecasting.bq_agent import BQChatSession
+    from scale_forecasting.bq_agent.console_urls import build_registry_console_urls
+    from scale_forecasting.errors import ConfigError, RegistryError
+
+    monkeypatch.setattr(
+        bq_agent_cli,
+        "_resolve_cli_links",
+        lambda **_kw: build_registry_console_urls(project_id=_PROJECT, dataset_id=_DATASET),
+    )
+
+    attempts = 0
+
+    def _flaky_ask(question: str, **_kw: Any) -> BQAgentResponse:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RegistryError("HTTP 503 transient backend failure")
+        if attempts == 2:
+            raise ConfigError("invalid prompt setting")
+        if attempts == 3:
+            raise RuntimeError("unexpected decode glitch")
+        return BQAgentResponse(
+            question=question,
+            answer="Recovered cleanly on turn 4.",
+            sql="SELECT 1",
+            df=pd.DataFrame([{"ok": 1}]),
+            conversation_id="sf-conv-repl-ok",
+            run_id="demo-run-1",
+        )
+
+    monkeypatch.setattr("scale_forecasting.bq_agent.client.ask_registry", _flaky_ask)
+    repl_session = BQChatSession(
+        project_id=_PROJECT,
+        dataset_id=_DATASET,
+        run_id="latest",
+        session=_FakeAuthorizedSession(),
+    )
+    inputs = iter(["turn 1", "turn 2", "turn 3", "turn 4", "/quit"])
+    rc = bq_agent_cli._run_chat_repl(repl_session, input_fn=lambda _p: next(inputs))
+    assert rc == 0
+    assert attempts == 4
+    out = capsys.readouterr().out
+    assert "HTTP 503 transient backend failure" in out
+    assert "invalid prompt setting" in out
+    assert "unexpected decode glitch" in out
+    assert "Recovered cleanly on turn 4." in out

@@ -288,13 +288,22 @@ def build_golden_queries(
                 "Were there any cell fit errors on the latest run and what error classes occurred?"
             ),
             sql=(
-                f"{latest_run_cte}"
-                "SELECT m.model_type, m.error_class, COUNT(*) AS n_failed_cells, "
-                "ANY_VALUE(m.error_detail) AS sample_error\n"
-                f"FROM `{ds}.forecast_metadata` AS m\n"
-                "JOIN latest_run USING (run_id)\n"
-                "WHERE m.fold_id IS NULL AND m.cell_status = 'error'\n"
-                "GROUP BY m.model_type, m.error_class\n"
+                f"{latest_run_cte.rstrip()},\n"
+                "deduped AS (\n"
+                "  SELECT m.model_type, m.cell_status, m.error_class, m.error_detail\n"
+                f"  FROM `{ds}.forecast_metadata` AS m\n"
+                "  JOIN latest_run USING (run_id)\n"
+                "  WHERE m.fold_id IS NULL\n"
+                "  QUALIFY ROW_NUMBER() OVER (\n"
+                "    PARTITION BY m.run_id, m.ts_id, m.model_type, m.fold_id, m.ensemble_id\n"
+                "    ORDER BY m.created_at DESC NULLS LAST\n"
+                "  ) = 1\n"
+                ")\n"
+                "SELECT model_type, error_class, COUNT(*) AS n_failed_cells, "
+                "ANY_VALUE(error_detail) AS sample_error\n"
+                "FROM deduped\n"
+                "WHERE cell_status = 'error'\n"
+                "GROUP BY model_type, error_class\n"
                 "ORDER BY n_failed_cells DESC;"
             ),
         ),
@@ -439,8 +448,11 @@ def build_golden_queries(
             ),
             sql=(
                 "WITH latest_explainable AS (\n"
-                f"  SELECT run_id FROM `{ds}.v_feature_attributions`\n"
-                "  WHERE attribution_scope = 'horizon_local'\n"
+                "  SELECT r.run_id\n"
+                f"  FROM `{ds}.v_feature_attributions` AS a\n"
+                f"  JOIN `{ds}.v_run_summary` AS r ON a.run_id = r.run_id\n"
+                "  WHERE a.attribution_scope = 'horizon_local'\n"
+                "  ORDER BY IF(r.status = 'COMPLETED', 0, 1), r.created_at DESC\n"
                 "  LIMIT 1\n"
                 ")\n"
                 "SELECT a.run_id, a.ts_id, a.model_type, a.feature_name, "
@@ -611,10 +623,9 @@ def build_golden_queries(
             ),
             sql=(
                 "WITH target_run AS (\n"
-                "  SELECT run_id, snapshot_millis\n"
-                f"  FROM `{ds}.run_registry`\n"
+                "  SELECT run_id\n"
+                f"  FROM `{ds}.v_run_summary`\n"
                 "  WHERE status = 'COMPLETED'\n"
-                "  QUALIFY ROW_NUMBER() OVER (PARTITION BY run_id ORDER BY created_at DESC) = 1\n"
                 "  ORDER BY created_at DESC LIMIT 1\n"
                 "), preds AS (\n"
                 "  SELECT p.run_id, p.ts_id, p.model_type, p.forecast_date, p.yhat\n"
@@ -630,6 +641,7 @@ def build_golden_queries(
                 "AVG(ABS(s.y - p.yhat)) AS realized_mae\n"
                 "FROM preds AS p\n"
                 f"JOIN `{src}` AS s ON p.ts_id = s.ts_id AND p.forecast_date = s.ds\n"
+                "WHERE s.y IS NOT NULL\n"
                 "GROUP BY p.model_type\n"
                 "ORDER BY realized_wape ASC NULLS LAST;"
             ),

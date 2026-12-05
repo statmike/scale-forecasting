@@ -13,6 +13,7 @@ Conversational Analytics Agent (`DataAgent`), enforcing strict object-level scop
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -30,6 +31,22 @@ logger = logging.getLogger(__name__)
 
 IncludeSourcesMode = Literal["auto", "none", "explicit"]
 
+_INVALID_BQ_IDENTIFIER_RE = re.compile(r"[`\s\x00-\x1f\x7f;\"'\\/]")
+
+
+def _validate_bq_identifier_part(value: str, label: str) -> str:
+    """Reject empty strings, backticks, whitespace, control chars, or SQL delimiters."""
+    if (
+        not value
+        or _INVALID_BQ_IDENTIFIER_RE.search(value)
+        or (label != "project_id" and "." in value)
+    ):
+        raise ConfigError(
+            f"Invalid BigQuery {label} {value!r}: must be non-empty and must not contain "
+            "backticks, whitespace, control characters, or SQL delimiters."
+        )
+    return value
+
 
 @dataclass(frozen=True)
 class ScopedTableRef:
@@ -39,6 +56,11 @@ class ScopedTableRef:
     dataset_id: str
     table_id: str
     role: Literal["registry_table", "registry_view", "source_table"]
+
+    def __post_init__(self) -> None:
+        _validate_bq_identifier_part(self.project_id, "project_id")
+        _validate_bq_identifier_part(self.dataset_id, "dataset_id")
+        _validate_bq_identifier_part(self.table_id, "table_id")
 
     @property
     def fqn(self) -> str:
@@ -62,6 +84,10 @@ class BQAgentScope:
     registry_views: tuple[ScopedTableRef, ...]
     source_tables: tuple[ScopedTableRef, ...]
 
+    def __post_init__(self) -> None:
+        _validate_bq_identifier_part(self.project_id, "project_id")
+        _validate_bq_identifier_part(self.dataset_id, "dataset_id")
+
     @property
     def all_objects(self) -> tuple[ScopedTableRef, ...]:
         return (*self.registry_tables, *self.registry_views, *self.source_tables)
@@ -79,17 +105,27 @@ def parse_table_fqn(
     default_dataset_id: str,
 ) -> tuple[str, str, str] | None:
     """Parse ``table``, ``dataset.table``, or ``project.dataset.table`` into a 3-tuple."""
-    cleaned = raw_ref.strip().strip("`")
-    if not cleaned or cleaned.startswith("<") or "/" in cleaned:
+    cleaned = raw_ref.strip()
+    if not cleaned or cleaned.startswith("<") or _INVALID_BQ_IDENTIFIER_RE.search(cleaned):
         return None
-    parts = [p.strip() for p in cleaned.split(".") if p.strip()]
+    parts = cleaned.split(".")
+    if any(not p for p in parts):
+        return None
     if len(parts) == 1:
-        return (default_project_id, default_dataset_id, parts[0])
-    if len(parts) == 2:
-        return (default_project_id, parts[0], parts[1])
-    if len(parts) == 3:
-        return (parts[0], parts[1], parts[2])
-    return None
+        res = (default_project_id, default_dataset_id, parts[0])
+    elif len(parts) == 2:
+        res = (default_project_id, parts[0], parts[1])
+    elif len(parts) == 3:
+        res = (parts[0], parts[1], parts[2])
+    else:
+        return None
+    try:
+        _validate_bq_identifier_part(res[0], "project_id")
+        _validate_bq_identifier_part(res[1], "dataset_id")
+        _validate_bq_identifier_part(res[2], "table_id")
+    except ConfigError:
+        return None
+    return res
 
 
 def _table_exists(client: Any, fqn: str) -> bool:
@@ -126,25 +162,37 @@ def discover_registry_scope(
             f"include_sources must be 'auto', 'none', or 'explicit'; got {include_sources!r}"
         )
 
-    bq = client if client is not None else bigquery_client(project_id)
-    src_default_ds = default_source_dataset_id or dataset_id
+    _validate_bq_identifier_part(project_id, "project_id")
+    _validate_bq_identifier_part(dataset_id, "dataset_id")
+    src_default_ds = (
+        _validate_bq_identifier_part(default_source_dataset_id, "default_source_dataset_id")
+        if default_source_dataset_id is not None
+        else dataset_id
+    )
 
     registry_targets: list[tuple[str, str]] = [(project_id, dataset_id)]
     for extra in additional_registries:
-        cleaned = extra.strip().strip("`")
+        cleaned = extra.strip()
         if not cleaned:
             continue
+        if _INVALID_BQ_IDENTIFIER_RE.search(cleaned):
+            raise ConfigError(f"additional_registries entry contains invalid characters: {extra!r}")
         parts = cleaned.split(".")
         if len(parts) == 1:
-            pair = (project_id, parts[0])
+            pair = (project_id, _validate_bq_identifier_part(parts[0], "dataset_id"))
         elif len(parts) == 2:
-            pair = (parts[0], parts[1])
+            pair = (
+                _validate_bq_identifier_part(parts[0], "project_id"),
+                _validate_bq_identifier_part(parts[1], "dataset_id"),
+            )
         else:
             raise ConfigError(
                 f"additional_registries entry must be 'dataset' or 'project.dataset'; got {extra!r}"
             )
         if pair not in registry_targets:
             registry_targets.append(pair)
+
+    bq = client if client is not None else bigquery_client(project_id)
 
     reg_tables: list[ScopedTableRef] = []
     reg_views: list[ScopedTableRef] = []
@@ -248,6 +296,7 @@ def build_schema_relationships(scope: BQAgentScope) -> list[dict[str, Any]]:
         "v_run_summary",
         "v_run_jobs",
         "v_model_leaderboard",
+        "v_backtest_coverage",
         "v_model_leaderboard_comparable",
         "v_fva_waterfall",
         "v_horizon_decay",

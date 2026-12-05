@@ -15,7 +15,12 @@ from typing import TYPE_CHECKING, Any
 from ..errors import is_importable
 from .client import default_agent_id, resolve_target_coordinates
 from .glossary import default_glossary_id
-from .rest import GEMINI_ANALYTICS_BASE_URL, KNOWLEDGE_CATALOG_BASE_URL, build_authorized_session
+from .rest import (
+    GEMINI_ANALYTICS_BASE_URL,
+    KNOWLEDGE_CATALOG_BASE_URL,
+    build_authorized_session,
+    close_session,
+)
 
 if TYPE_CHECKING:
     from ..settings import Settings
@@ -152,6 +157,7 @@ def probe_bq_agent_access(
     eff_agent_id = agent_id or default_agent_id(eff_ds)
     expected_name = f"projects/{eff_proj}/locations/{location}/dataAgents/{eff_agent_id}"
 
+    owns_session = session is None
     try:
         sess = session if session is not None else build_authorized_session(eff_proj)
     except Exception as exc:  # noqa: BLE001 - non-raising ADC check
@@ -168,94 +174,103 @@ def probe_bq_agent_access(
             setup_hint="Authenticate locally via `gcloud auth application-default login`.",
         )
 
-    missing_apis: list[str] = []
-    iam_denied = False
-    conv_ready = False
-    agent_registered = False
-    resolved_agent_name: str | None = None
-    conv_error_detail = ""
-
-    agent_url = f"{GEMINI_ANALYTICS_BASE_URL}/{expected_name}"
     try:
-        resp = sess.request(method="GET", url=agent_url, timeout=timeout)
-        code = int(resp.status_code)
-        if code == 200:
-            conv_ready = True
-            agent_registered = True
-            body = resp.json() if resp.text.strip() else {}
-            resolved_agent_name = str(body.get("name") or expected_name)
-        elif code == 404:
-            conv_ready = True
-            agent_registered = False
-        else:
-            conv_error_detail = resp.text.strip()
-            if "SERVICE_DISABLED" in conv_error_detail or "has not been used" in conv_error_detail:
-                missing_apis.extend(
-                    ["geminidataanalytics.googleapis.com", "cloudaicompanion.googleapis.com"]
-                )
-            elif code in (401, 403):
-                iam_denied = True
-    except Exception as exc:  # noqa: BLE001 - network / transport probe guard
-        conv_error_detail = str(exc)
+        missing_apis: list[str] = []
+        iam_denied = False
+        conv_ready = False
+        agent_registered = False
+        resolved_agent_name: str | None = None
+        conv_error_detail = ""
 
-    kc_ready = False
-    glossary_id = default_glossary_id(eff_ds)
-    glossary_url = (
-        f"{KNOWLEDGE_CATALOG_BASE_URL}/projects/{eff_proj}/locations/global/"
-        f"glossaries/{glossary_id}"
-    )
-    try:
-        kc_resp = sess.request(method="GET", url=glossary_url, timeout=timeout)
-        kc_code = int(kc_resp.status_code)
-        if kc_code in (200, 404):
-            kc_ready = True
-        else:
-            kc_text = kc_resp.text.strip()
-            if "SERVICE_DISABLED" in kc_text or "has not been used" in kc_text:
-                missing_apis.append("dataplex.googleapis.com")
-    except Exception:  # noqa: BLE001 - optional catalog probe guard
+        agent_url = f"{GEMINI_ANALYTICS_BASE_URL}/{expected_name}"
+        try:
+            resp = sess.request(method="GET", url=agent_url, timeout=timeout)
+            code = int(resp.status_code)
+            if code == 200:
+                conv_ready = True
+                agent_registered = True
+                body = resp.json() if resp.text.strip() else {}
+                resolved_agent_name = str(body.get("name") or expected_name)
+            elif code == 404:
+                conv_ready = True
+                agent_registered = False
+            else:
+                conv_error_detail = resp.text.strip()
+                if (
+                    "SERVICE_DISABLED" in conv_error_detail
+                    or "has not been used" in conv_error_detail
+                ):
+                    missing_apis.extend(
+                        ["geminidataanalytics.googleapis.com", "cloudaicompanion.googleapis.com"]
+                    )
+                elif code in (401, 403):
+                    iam_denied = True
+        except Exception as exc:  # noqa: BLE001 - network / transport probe guard
+            conv_error_detail = str(exc)
+
         kc_ready = False
-
-    if conv_ready:
-        status_note = "registered" if agent_registered else "not yet created (ready to provision)"
-        kc_note = (
-            "Knowledge Catalog API ready"
-            if kc_ready
-            else "Knowledge Catalog API unavailable (glossary sync will be skipped)"
+        glossary_id = default_glossary_id(eff_ds)
+        glossary_url = (
+            f"{KNOWLEDGE_CATALOG_BASE_URL}/projects/{eff_proj}/locations/global/"
+            f"glossaries/{glossary_id}"
         )
+        try:
+            kc_resp = sess.request(method="GET", url=glossary_url, timeout=timeout)
+            kc_code = int(kc_resp.status_code)
+            if kc_code in (200, 404):
+                kc_ready = True
+            else:
+                kc_text = kc_resp.text.strip()
+                if "SERVICE_DISABLED" in kc_text or "has not been used" in kc_text:
+                    missing_apis.append("dataplex.googleapis.com")
+        except Exception:  # noqa: BLE001 - optional catalog probe guard
+            kc_ready = False
+
+        if conv_ready:
+            status_note = (
+                "registered" if agent_registered else "not yet created (ready to provision)"
+            )
+            kc_note = (
+                "Knowledge Catalog API ready"
+                if kc_ready
+                else "Knowledge Catalog API unavailable (glossary sync will be skipped)"
+            )
+            return BQAgentProbeResult(
+                ready=True,
+                conversational_api_ready=True,
+                knowledge_catalog_ready=kc_ready,
+                agent_registered=agent_registered,
+                project_id=eff_proj,
+                dataset_id=eff_ds,
+                location=location,
+                agent_id=eff_agent_id,
+                agent_name=resolved_agent_name,
+                missing_apis=tuple(missing_apis),
+                reason=f"BigQuery Conversational Analytics API ready ({status_note}); {kc_note}.",
+                setup_hint=(
+                    _build_enablement_hint(eff_proj, missing_apis, iam_denied=False)
+                    if missing_apis
+                    else ""
+                ),
+            )
+
+        hint = _build_enablement_hint(eff_proj, missing_apis, iam_denied=iam_denied)
         return BQAgentProbeResult(
-            ready=True,
-            conversational_api_ready=True,
+            ready=False,
+            conversational_api_ready=False,
             knowledge_catalog_ready=kc_ready,
-            agent_registered=agent_registered,
+            agent_registered=False,
             project_id=eff_proj,
             dataset_id=eff_ds,
             location=location,
             agent_id=eff_agent_id,
-            agent_name=resolved_agent_name,
             missing_apis=tuple(missing_apis),
-            reason=f"BigQuery Conversational Analytics API ready ({status_note}); {kc_note}.",
-            setup_hint=(
-                _build_enablement_hint(eff_proj, missing_apis, iam_denied=False)
-                if missing_apis
-                else ""
+            reason=(
+                f"BigQuery Conversational Analytics API is not ready on `{eff_proj}`: "
+                f"{conv_error_detail[:240] or 'unreachable'}"
             ),
+            setup_hint=hint,
         )
-
-    hint = _build_enablement_hint(eff_proj, missing_apis, iam_denied=iam_denied)
-    return BQAgentProbeResult(
-        ready=False,
-        conversational_api_ready=False,
-        knowledge_catalog_ready=kc_ready,
-        agent_registered=False,
-        project_id=eff_proj,
-        dataset_id=eff_ds,
-        location=location,
-        agent_id=eff_agent_id,
-        missing_apis=tuple(missing_apis),
-        reason=(
-            f"BigQuery Conversational Analytics API is not ready on `{eff_proj}`: "
-            f"{conv_error_detail[:240] or 'unreachable'}"
-        ),
-        setup_hint=hint,
-    )
+    finally:
+        if owns_session:
+            close_session(sess)

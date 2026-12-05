@@ -36,7 +36,10 @@ from .glossary import sync_knowledge_catalog_glossary
 from .rest import (
     GEMINI_ANALYTICS_BASE_URL,
     build_authorized_session,
+    close_session,
+    request_exception_types,
     request_json,
+    service_disabled_hint,
     wait_for_lro,
 )
 from .scans import ensure_knowledge_catalog_scans
@@ -302,12 +305,17 @@ def resolve_target_coordinates(
     settings: Settings | None = None,
 ) -> tuple[str, str, str, str]:
     """Resolve ``(project_id, registry_dataset_id, source_dataset_id, region)``."""
-    if project_id and dataset_id:
+    if settings is None and project_id and dataset_id:
         return (project_id, dataset_id, dataset_id, region or "us-central1")
     resolved = resolve_settings(settings)
     eff_proj = project_id or resolved.project_id
     eff_reg_ds = dataset_id or resolved.registry_dataset_id
-    eff_src_ds = dataset_id or resolved.dataset_id
+    if dataset_id is None or (
+        dataset_id == resolved.registry_dataset_id and eff_proj == resolved.project_id
+    ):
+        eff_src_ds = resolved.dataset_id
+    else:
+        eff_src_ds = dataset_id
     eff_region = region or resolved.region
     return (eff_proj, eff_reg_ds, eff_src_ds, eff_region)
 
@@ -365,11 +373,12 @@ def resolve_registry_run_id(
     for row in recent:
         if str(row.get("run_id")) == hint:
             return hint
-    prefix_matches = [str(r["run_id"]) for r in recent if str(r.get("run_id", "")).startswith(hint)]
-    if len(prefix_matches) == 1:
-        return prefix_matches[0]
-    if len(prefix_matches) > 1:
-        return prefix_matches[0]
+    prefix_rows = [r for r in recent if str(r.get("run_id", "")).startswith(hint)]
+    if prefix_rows:
+        for row in prefix_rows:
+            if str(row.get("status", "")).upper() == "COMPLETED":
+                return str(row["run_id"])
+        return str(prefix_rows[0]["run_id"])
     return hint
 
 
@@ -451,14 +460,33 @@ def ensure_registry_agent(
     if sync_descriptions:
         from ..settings import Settings as _Settings
 
-        view_settings = settings or _Settings(
-            project_id=eff_proj,
-            dataset_id=eff_src_ds,
-            registry_dataset_id_override=eff_reg_ds if eff_reg_ds != eff_src_ds else "",
-            region=eff_region,
-            connection=f"{eff_proj}.{eff_region}.sf-iceberg",
-            warehouse_uri=f"gs://{eff_proj}-warehouse/warehouse",
-        )
+        if (
+            settings is not None
+            and settings.project_id == eff_proj
+            and settings.registry_dataset_id == eff_reg_ds
+            and settings.dataset_id == eff_src_ds
+            and settings.region == eff_region
+        ):
+            view_settings = settings
+        else:
+            view_settings = _Settings(
+                project_id=eff_proj,
+                dataset_id=eff_src_ds,
+                registry_dataset_id_override=eff_reg_ds if eff_reg_ds != eff_src_ds else "",
+                region=eff_region,
+                connection=(
+                    settings.connection
+                    if settings is not None
+                    and settings.project_id == eff_proj
+                    and settings.region == eff_region
+                    else f"{eff_proj}.{eff_region}.sf-iceberg"
+                ),
+                warehouse_uri=(
+                    settings.warehouse_uri
+                    if settings is not None and settings.project_id == eff_proj
+                    else f"gs://{eff_proj}-warehouse/warehouse"
+                ),
+            )
         if bq_client is None:
             ensure_views(settings=view_settings)
         patched_descriptions.extend(
@@ -505,104 +533,109 @@ def ensure_registry_agent(
                 if patched not in patched_descriptions:
                     patched_descriptions.append(patched)
 
-    sess = session or build_authorized_session(eff_proj)
+    owns_session = session is None
+    sess = session if session is not None else build_authorized_session(eff_proj)
 
-    glossary_name: str | None = None
-    if sync_glossary:
-        try:
-            g_res = sync_knowledge_catalog_glossary(
-                scope,
-                bq_location=eff_region,
-                session=sess,
-            )
-            glossary_name = str(g_res["glossary_name"])
-        except Exception as exc:  # noqa: BLE001 - optional catalog permission degradation
-            logger.warning("Knowledge Catalog glossary sync skipped: %s", exc)
-
-    scan_names: list[str] = []
-    if run_scans:
-        try:
-            s_res = ensure_knowledge_catalog_scans(scope, region=eff_region, session=sess)
-            scan_names = list(s_res.get("scans_ensured", ()))
-        except Exception as exc:  # noqa: BLE001 - optional DataScan permission degradation
-            logger.warning("Knowledge Catalog DataScan provisioning skipped: %s", exc)
-
-    published_ctx = build_published_context(scope)
-    parent = f"projects/{eff_proj}/locations/{location}"
-    agent_name = f"{parent}/dataAgents/{eff_agent_id}"
-    agent_url = f"{GEMINI_ANALYTICS_BASE_URL}/{agent_name}"
-    agent_payload: dict[str, Any] = {
-        "displayName": display_name or f"scale-forecasting Registry Agent ({eff_reg_ds})",
-        "description": (
-            f"Stateful BigQuery Conversational Analytics Agent over `{eff_proj}.{eff_reg_ds}` "
-            f"({len(scope.registry_tables)} registry tables, {len(scope.registry_views)} "
-            f"analytical views, and {len(scope.source_tables)} discovered source table(s))."
-        ),
-        "dataAnalyticsAgent": {
-            "publishedContext": published_ctx,
-            "stagingContext": published_ctx,
-        },
-    }
-
-    existing_agent = request_json(
-        sess,
-        "GET",
-        agent_url,
-        allow_not_found=True,
-        service_label="BigQuery Conversational Analytics",
-    )
-    created = existing_agent is None
-    if created:
-        resp = request_json(
-            sess,
-            "POST",
-            f"{GEMINI_ANALYTICS_BASE_URL}/{parent}/dataAgents:createSync",
-            params={"dataAgentId": eff_agent_id},
-            json_body=agent_payload,
-            service_label="BigQuery Conversational Analytics",
-        )
-        wait_for_lro(
-            sess,
-            resp,
-            base_url=GEMINI_ANALYTICS_BASE_URL,
-            service_label="BigQuery Conversational Analytics",
-        )
-    else:
-        resp = request_json(
-            sess,
-            "PATCH",
-            f"{agent_url}:updateSync",
-            params={
-                "updateMask": (
-                    "displayName,description,"
-                    "dataAnalyticsAgent.publishedContext,"
-                    "dataAnalyticsAgent.stagingContext"
+    try:
+        glossary_name: str | None = None
+        if sync_glossary:
+            try:
+                g_res = sync_knowledge_catalog_glossary(
+                    scope,
+                    bq_location=eff_region,
+                    session=sess,
                 )
-            },
-            json_body=agent_payload,
-            service_label="BigQuery Conversational Analytics",
-        )
-        wait_for_lro(
-            sess,
-            resp,
-            base_url=GEMINI_ANALYTICS_BASE_URL,
-            service_label="BigQuery Conversational Analytics",
-        )
+                glossary_name = str(g_res["glossary_name"])
+            except Exception as exc:  # noqa: BLE001 - optional catalog permission degradation
+                logger.warning("Knowledge Catalog glossary sync skipped: %s", exc)
 
-    return BQAgentRegistration(
-        agent_name=agent_name,
-        agent_id=eff_agent_id,
-        project_id=eff_proj,
-        dataset_id=eff_reg_ds,
-        location=location,
-        created=created,
-        scoped_tables=tuple(r.fqn for r in scope.registry_tables),
-        scoped_views=tuple(r.fqn for r in scope.registry_views),
-        scoped_sources=tuple(r.fqn for r in scope.source_tables),
-        descriptions_synced=tuple(patched_descriptions),
-        glossary_name=glossary_name,
-        data_scans=tuple(scan_names),
-    )
+        scan_names: list[str] = []
+        if run_scans:
+            try:
+                s_res = ensure_knowledge_catalog_scans(scope, region=eff_region, session=sess)
+                scan_names = list(s_res.get("scans_ensured", ()))
+            except Exception as exc:  # noqa: BLE001 - optional DataScan permission degradation
+                logger.warning("Knowledge Catalog DataScan provisioning skipped: %s", exc)
+
+        published_ctx = build_published_context(scope)
+        parent = f"projects/{eff_proj}/locations/{location}"
+        agent_name = f"{parent}/dataAgents/{eff_agent_id}"
+        agent_url = f"{GEMINI_ANALYTICS_BASE_URL}/{agent_name}"
+        agent_payload: dict[str, Any] = {
+            "displayName": display_name or f"scale-forecasting Registry Agent ({eff_reg_ds})",
+            "description": (
+                f"Stateful BigQuery Conversational Analytics Agent over `{eff_proj}.{eff_reg_ds}` "
+                f"({len(scope.registry_tables)} registry tables, {len(scope.registry_views)} "
+                f"analytical views, and {len(scope.source_tables)} discovered source table(s))."
+            ),
+            "dataAnalyticsAgent": {
+                "publishedContext": published_ctx,
+                "stagingContext": published_ctx,
+            },
+        }
+
+        existing_agent = request_json(
+            sess,
+            "GET",
+            agent_url,
+            allow_not_found=True,
+            service_label="BigQuery Conversational Analytics",
+        )
+        created = existing_agent is None
+        if created:
+            resp = request_json(
+                sess,
+                "POST",
+                f"{GEMINI_ANALYTICS_BASE_URL}/{parent}/dataAgents:createSync",
+                params={"dataAgentId": eff_agent_id},
+                json_body=agent_payload,
+                service_label="BigQuery Conversational Analytics",
+            )
+            wait_for_lro(
+                sess,
+                resp,
+                base_url=GEMINI_ANALYTICS_BASE_URL,
+                service_label="BigQuery Conversational Analytics",
+            )
+        else:
+            resp = request_json(
+                sess,
+                "PATCH",
+                f"{agent_url}:updateSync",
+                params={
+                    "updateMask": (
+                        "displayName,description,"
+                        "dataAnalyticsAgent.publishedContext,"
+                        "dataAnalyticsAgent.stagingContext"
+                    )
+                },
+                json_body=agent_payload,
+                service_label="BigQuery Conversational Analytics",
+            )
+            wait_for_lro(
+                sess,
+                resp,
+                base_url=GEMINI_ANALYTICS_BASE_URL,
+                service_label="BigQuery Conversational Analytics",
+            )
+
+        return BQAgentRegistration(
+            agent_name=agent_name,
+            agent_id=eff_agent_id,
+            project_id=eff_proj,
+            dataset_id=eff_reg_ds,
+            location=location,
+            created=created,
+            scoped_tables=tuple(r.fqn for r in scope.registry_tables),
+            scoped_views=tuple(r.fqn for r in scope.registry_views),
+            scoped_sources=tuple(r.fqn for r in scope.source_tables),
+            descriptions_synced=tuple(patched_descriptions),
+            glossary_name=glossary_name,
+            data_scans=tuple(scan_names),
+        )
+    finally:
+        if owns_session:
+            close_session(sess)
 
 
 def get_registry_agent(
@@ -621,19 +654,24 @@ def get_registry_agent(
         settings=settings,
     )
     eff_agent_id = agent_id or default_agent_id(eff_reg_ds)
-    sess = session or build_authorized_session(eff_proj)
-    url = (
-        f"{GEMINI_ANALYTICS_BASE_URL}/projects/{eff_proj}"
-        f"/locations/{location}/dataAgents/{eff_agent_id}"
-    )
-    res = request_json(
-        sess,
-        "GET",
-        url,
-        allow_not_found=True,
-        service_label="BigQuery Conversational Analytics",
-    )
-    return dict(res) if isinstance(res, dict) else None
+    owns_session = session is None
+    sess = session if session is not None else build_authorized_session(eff_proj)
+    try:
+        url = (
+            f"{GEMINI_ANALYTICS_BASE_URL}/projects/{eff_proj}"
+            f"/locations/{location}/dataAgents/{eff_agent_id}"
+        )
+        res = request_json(
+            sess,
+            "GET",
+            url,
+            allow_not_found=True,
+            service_label="BigQuery Conversational Analytics",
+        )
+        return dict(res) if isinstance(res, dict) else None
+    finally:
+        if owns_session:
+            close_session(sess)
 
 
 def delete_registry_agent(
@@ -652,34 +690,39 @@ def delete_registry_agent(
         settings=settings,
     )
     eff_agent_id = agent_id or default_agent_id(eff_reg_ds)
-    sess = session or build_authorized_session(eff_proj)
-    url = (
-        f"{GEMINI_ANALYTICS_BASE_URL}/projects/{eff_proj}"
-        f"/locations/{location}/dataAgents/{eff_agent_id}"
-    )
-    existing = request_json(
-        sess,
-        "GET",
-        url,
-        allow_not_found=True,
-        service_label="BigQuery Conversational Analytics",
-    )
-    if existing is None:
-        return False
-    resp = request_json(
-        sess,
-        "DELETE",
-        f"{url}:deleteSync",
-        service_label="BigQuery Conversational Analytics",
-    )
-    if isinstance(resp, dict):
-        wait_for_lro(
+    owns_session = session is None
+    sess = session if session is not None else build_authorized_session(eff_proj)
+    try:
+        url = (
+            f"{GEMINI_ANALYTICS_BASE_URL}/projects/{eff_proj}"
+            f"/locations/{location}/dataAgents/{eff_agent_id}"
+        )
+        existing = request_json(
             sess,
-            resp,
-            base_url=GEMINI_ANALYTICS_BASE_URL,
+            "GET",
+            url,
+            allow_not_found=True,
             service_label="BigQuery Conversational Analytics",
         )
-    return True
+        if existing is None:
+            return False
+        resp = request_json(
+            sess,
+            "DELETE",
+            f"{url}:deleteSync",
+            service_label="BigQuery Conversational Analytics",
+        )
+        if isinstance(resp, dict):
+            wait_for_lro(
+                sess,
+                resp,
+                base_url=GEMINI_ANALYTICS_BASE_URL,
+                service_label="BigQuery Conversational Analytics",
+            )
+        return True
+    finally:
+        if owns_session:
+            close_session(sess)
 
 
 def parse_chat_messages(raw_payload: Any) -> list[dict[str, Any]]:
@@ -789,6 +832,7 @@ def ask_registry(
     dataset_id: str | None = None,
     agent_id: str | None = None,
     location: str = "global",
+    region: str | None = None,
     settings: Settings | None = None,
     bq_client: Any = None,
     session: Any = None,
@@ -807,140 +851,160 @@ def ask_registry(
     if not question or not question.strip():
         raise ConfigError("question must be a non-empty string")
 
-    eff_proj, eff_reg_ds, eff_src_ds, _ = resolve_target_coordinates(
+    eff_proj, eff_reg_ds, eff_src_ds, eff_region = resolve_target_coordinates(
         project_id=project_id,
         dataset_id=dataset_id,
+        region=region,
         settings=settings,
     )
     eff_agent_id = agent_id or default_agent_id(eff_reg_ds)
     parent = f"projects/{eff_proj}/locations/{location}"
     agent_name = f"{parent}/dataAgents/{eff_agent_id}"
-    sess = session or build_authorized_session(eff_proj)
+    owns_session = session is None
+    sess = session if session is not None else build_authorized_session(eff_proj)
 
-    existing = get_registry_agent(
-        project_id=eff_proj,
-        dataset_id=eff_reg_ds,
-        agent_id=eff_agent_id,
-        location=location,
-        settings=settings,
-        session=sess,
-    )
-    if existing is None:
-        if not auto_ensure_agent:
-            raise RegistryError(
-                f"BigQuery DataAgent `{agent_name}` is not registered yet. "
-                "Call `ensure_bq_agent()` first or pass `auto_ensure_agent=True`."
-            )
-        ensure_registry_agent(
+    try:
+        existing = get_registry_agent(
             project_id=eff_proj,
             dataset_id=eff_reg_ds,
             agent_id=eff_agent_id,
             location=location,
             settings=settings,
-            bq_client=bq_client,
             session=sess,
         )
-    elif auto_ensure_agent and (bq_client is not None or session is None):
-        current_fqns = _existing_agent_table_fqns(existing)
-        if current_fqns:
-            try:
-                scope_now = discover_registry_scope(
-                    eff_proj,
-                    eff_reg_ds,
-                    default_source_dataset_id=eff_src_ds,
-                    client=bq_client,
+        if existing is None:
+            if not auto_ensure_agent:
+                raise RegistryError(
+                    f"BigQuery DataAgent `{agent_name}` is not registered yet. "
+                    "Call `ensure_bq_agent()` first or pass `auto_ensure_agent=True`."
                 )
-                desired_fqns = {ref.fqn for ref in scope_now.all_objects}
-            except Exception as exc:  # noqa: BLE001 - keep chat non-blocking when scope discovery is restricted
-                logger.debug("Skipping scope refresh check on %s: %s", agent_name, exc)
-                desired_fqns = set()
-            if desired_fqns - current_fqns:
-                ensure_registry_agent(
-                    project_id=eff_proj,
-                    dataset_id=eff_reg_ds,
-                    agent_id=eff_agent_id,
-                    location=location,
-                    settings=settings,
-                    bq_client=bq_client,
-                    session=sess,
-                )
-
-    resolved_run_id = resolve_registry_run_id(
-        run_id,
-        question=question,
-        project_id=eff_proj,
-        dataset_id=eff_reg_ds,
-        settings=settings,
-    )
-    effective_prompt = question.strip()
-    if resolved_run_id:
-        effective_prompt = (
-            f"[Context: Scope queries to run_id='{resolved_run_id}' unless this question "
-            f"explicitly asks to compare multiple runs.]\n{effective_prompt}"
-        )
-
-    eff_conv_id = conversation_id
-    chat_body: dict[str, Any] = {
-        "parent": parent,
-        "messages": [{"userMessage": {"text": effective_prompt}}],
-    }
-
-    if stateful:
-        if not eff_conv_id:
-            eff_conv_id = f"sf-conv-{uuid.uuid4().hex[:12]}"
-            raw_title = (
-                conversation_title.strip()
-                if conversation_title and conversation_title.strip()
-                else question.strip()
+            ensure_registry_agent(
+                project_id=eff_proj,
+                dataset_id=eff_reg_ds,
+                agent_id=eff_agent_id,
+                location=location,
+                region=eff_region,
+                settings=settings,
+                bq_client=bq_client,
+                session=sess,
             )
-            eff_title = " ".join(raw_title.split())[:120]
-            request_json(
-                sess,
-                "POST",
-                f"{GEMINI_ANALYTICS_BASE_URL}/{parent}/conversations",
-                params={"conversationId": eff_conv_id},
-                json_body={"agents": [agent_name], "title": eff_title},
-                service_label="BigQuery Conversational Analytics",
-            )
-        conv_name = (
-            eff_conv_id
-            if eff_conv_id.startswith("projects/")
-            else f"{parent}/conversations/{eff_conv_id}"
+        elif auto_ensure_agent and (
+            bq_client is not None
+            or session is None
+            or getattr(session, "_sf_managed_session", False)
+        ):
+            current_fqns = _existing_agent_table_fqns(existing)
+            if current_fqns:
+                try:
+                    scope_now = discover_registry_scope(
+                        eff_proj,
+                        eff_reg_ds,
+                        default_source_dataset_id=eff_src_ds,
+                        client=bq_client,
+                    )
+                    desired_fqns = {ref.fqn for ref in scope_now.all_objects}
+                except Exception as exc:  # noqa: BLE001 - keep chat non-blocking when scope discovery is restricted
+                    logger.debug("Skipping scope refresh check on %s: %s", agent_name, exc)
+                    desired_fqns = set()
+                if desired_fqns - current_fqns:
+                    ensure_registry_agent(
+                        project_id=eff_proj,
+                        dataset_id=eff_reg_ds,
+                        agent_id=eff_agent_id,
+                        location=location,
+                        region=eff_region,
+                        settings=settings,
+                        bq_client=bq_client,
+                        session=sess,
+                    )
+
+        resolved_run_id = resolve_registry_run_id(
+            run_id,
+            question=question,
+            project_id=eff_proj,
+            dataset_id=eff_reg_ds,
+            settings=settings,
         )
-        chat_body["conversationReference"] = {
-            "conversation": conv_name,
-            "dataAgentContext": {"dataAgent": agent_name},
+        effective_prompt = question.strip()
+        if resolved_run_id:
+            effective_prompt = (
+                f"[Context: Scope queries to run_id='{resolved_run_id}' unless this question "
+                f"explicitly asks to compare multiple runs.]\n{effective_prompt}"
+            )
+
+        eff_conv_id = conversation_id
+        chat_body: dict[str, Any] = {
+            "parent": parent,
+            "messages": [{"userMessage": {"text": effective_prompt}}],
         }
-    else:
-        chat_body["dataAgentContext"] = {"dataAgent": agent_name}
 
-    raw_resp = sess.request(
-        method="POST",
-        url=f"{GEMINI_ANALYTICS_BASE_URL}/{parent}:chat",
-        json=chat_body,
-        timeout=180.0,
-    )
-    if raw_resp.status_code >= 400:
-        raise RegistryError(
-            f"BigQuery Conversational Analytics chat failed (HTTP {raw_resp.status_code}): "
-            f"{raw_resp.text.strip()}"
+        if stateful:
+            if not eff_conv_id:
+                eff_conv_id = f"sf-conv-{uuid.uuid4().hex[:12]}"
+                raw_title = (
+                    conversation_title.strip()
+                    if conversation_title and conversation_title.strip()
+                    else question.strip()
+                )
+                eff_title = " ".join(raw_title.split())[:120]
+                request_json(
+                    sess,
+                    "POST",
+                    f"{GEMINI_ANALYTICS_BASE_URL}/{parent}/conversations",
+                    params={"conversationId": eff_conv_id},
+                    json_body={"agents": [agent_name], "title": eff_title},
+                    service_label="BigQuery Conversational Analytics",
+                )
+            conv_name = (
+                eff_conv_id
+                if eff_conv_id.startswith("projects/")
+                else f"{parent}/conversations/{eff_conv_id}"
+            )
+            chat_body["conversationReference"] = {
+                "conversation": conv_name,
+                "dataAgentContext": {"dataAgent": agent_name},
+            }
+        else:
+            chat_body["dataAgentContext"] = {"dataAgent": agent_name}
+
+        chat_url = f"{GEMINI_ANALYTICS_BASE_URL}/{parent}:chat"
+        try:
+            raw_resp = sess.request(
+                method="POST",
+                url=chat_url,
+                json=chat_body,
+                timeout=180.0,
+            )
+        except request_exception_types() as exc:
+            raise RegistryError(
+                f"BigQuery Conversational Analytics POST {chat_url} network/transport error: {exc}"
+            ) from exc
+        if raw_resp.status_code >= 400:
+            detail = raw_resp.text.strip()
+            hint = service_disabled_hint(raw_resp.status_code, detail)
+            raise RegistryError(
+                f"BigQuery Conversational Analytics chat failed (HTTP {raw_resp.status_code}): "
+                f"{detail}{hint}"
+            )
+
+        messages = parse_chat_messages(raw_resp.text)
+        answer, sql, df, chart_spec = extract_response_artifacts(messages)
+
+        return BQAgentResponse(
+            question=question.strip(),
+            answer=answer,
+            sql=sql,
+            df=df,
+            chart_spec=chart_spec,
+            conversation_id=eff_conv_id,
+            agent_name=agent_name,
+            run_id=resolved_run_id,
+            mode="bigquery_agent",
+            raw_messages=tuple(messages),
         )
-
-    messages = parse_chat_messages(raw_resp.text)
-    answer, sql, df, chart_spec = extract_response_artifacts(messages)
-
-    return BQAgentResponse(
-        question=question.strip(),
-        answer=answer,
-        sql=sql,
-        df=df,
-        chart_spec=chart_spec,
-        conversation_id=eff_conv_id,
-        agent_name=agent_name,
-        run_id=resolved_run_id,
-        mode="bigquery_agent",
-        raw_messages=tuple(messages),
-    )
+    finally:
+        if owns_session:
+            close_session(sess)
 
 
 class BQChatSession:
@@ -965,6 +1029,7 @@ class BQChatSession:
         dataset_id: str | None = None,
         agent_id: str | None = None,
         location: str = "global",
+        region: str | None = None,
         settings: Settings | None = None,
         bq_client: Any = None,
         session: Any = None,
@@ -979,12 +1044,40 @@ class BQChatSession:
         self.dataset_id = dataset_id
         self.agent_id = agent_id
         self.location = location
+        self.region = region
         self._settings = settings
         self._bq_client = bq_client
         self._session = session
+        self._owns_session: bool = False
         self._offline_target = offline_target
         self._history: list[BQAgentResponse] = []
         self._agent_verified: bool = False
+
+    def close(self) -> None:
+        """Close the internally cached HTTP session, if this chat session created one."""
+        if self._owns_session and self._session is not None:
+            close_session(self._session)
+            self._session = None
+            self._owns_session = False
+
+    def __enter__(self) -> BQChatSession:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _ensure_session(self) -> Any:
+        """Lazily allocate and cache an `AuthorizedSession` for reuse across turns."""
+        if self._session is None:
+            eff_proj, _, _, _ = resolve_target_coordinates(
+                project_id=self.project_id,
+                dataset_id=self.dataset_id,
+                region=self.region,
+                settings=self._settings,
+            )
+            self._session = build_authorized_session(eff_proj)
+            self._owns_session = True
+        return self._session
 
     @property
     def history(self) -> tuple[BQAgentResponse, ...]:
@@ -1035,8 +1128,14 @@ class BQChatSession:
                 conversation_id=self.conversation_id,
             )
         else:
+            if not question or not question.strip():
+                raise ConfigError("question must be a non-empty string")
             ensure_now = self.auto_ensure_agent and not self._agent_verified
             eff_title = kwargs.pop("conversation_title", self.title)
+            eff_region = kwargs.pop("region", self.region)
+            eff_session = kwargs.pop("session", None)
+            if eff_session is None:
+                eff_session = self._ensure_session()
             resp = ask_registry(
                 question,
                 run_id=effective_run_id,
@@ -1048,9 +1147,10 @@ class BQChatSession:
                 dataset_id=self.dataset_id,
                 agent_id=self.agent_id,
                 location=self.location,
+                region=eff_region,
                 settings=self._settings,
                 bq_client=self._bq_client,
-                session=self._session,
+                session=eff_session,
                 **kwargs,
             )
             self._agent_verified = True

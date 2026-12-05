@@ -37,14 +37,43 @@ def build_authorized_session(project_id: str) -> Any:  # pragma: no cover - GCP 
     from google.auth.transport.requests import AuthorizedSession
 
     credentials, _ = google.auth.default(scopes=[CLOUD_PLATFORM_SCOPE])
-    session = AuthorizedSession(credentials)
+    session: Any = AuthorizedSession(credentials)
     session.headers.update(
         {
             "Content-Type": "application/json",
             "x-goog-user-project": project_id,
         }
     )
+    session._sf_managed_session = True
     return session
+
+
+def close_session(session: Any) -> None:
+    """Close an HTTP session if it exposes a callable ``close()`` method."""
+    close_fn = getattr(session, "close", None)
+    if callable(close_fn):
+        close_fn()
+
+
+def request_exception_types() -> tuple[type[BaseException], ...]:
+    """Return ``(requests.RequestException,)`` when `requests` is installed, else ``()``."""
+    try:
+        import requests
+
+        return (requests.RequestException,)
+    except ImportError:
+        return ()
+
+
+def service_disabled_hint(status_code: int, detail: str) -> str:
+    """Return an API-enablement hint when Google Cloud responds with HTTP 403 SERVICE_DISABLED."""
+    if status_code == 403 and ("SERVICE_DISABLED" in detail or "has not been used" in detail):
+        return (
+            " Ensure geminidataanalytics.googleapis.com, cloudaicompanion.googleapis.com, "
+            "and dataplex.googleapis.com are enabled on the target project (or apply the "
+            "updated terraform/main module with enable_bq_agent = true)."
+        )
+    return ""
 
 
 def request_json(
@@ -59,30 +88,35 @@ def request_json(
     service_label: str = "Google Cloud API",
 ) -> Any:
     """Execute an authenticated JSON HTTP request and raise `RegistryError` on error."""
-    response = session.request(
-        method=method,
-        url=url,
-        params=params,
-        json=json_body,
-        timeout=timeout,
-    )
+    try:
+        response = session.request(
+            method=method,
+            url=url,
+            params=params,
+            json=json_body,
+            timeout=timeout,
+        )
+    except request_exception_types() as exc:
+        raise RegistryError(
+            f"{service_label} {method} {url} network/transport error: {exc}"
+        ) from exc
     if allow_not_found and response.status_code == 404:
         return None
     if response.status_code >= 400:
         detail = response.text.strip()
-        hint = ""
-        if response.status_code == 403 and "SERVICE_DISABLED" in detail:
-            hint = (
-                " Ensure geminidataanalytics.googleapis.com, cloudaicompanion.googleapis.com, "
-                "and dataplex.googleapis.com are enabled on the target project (or apply the "
-                "updated terraform/main module)."
-            )
+        hint = service_disabled_hint(response.status_code, detail)
         raise RegistryError(
             f"{service_label} {method} {url} failed (HTTP {response.status_code}): {detail}{hint}"
         )
     if not response.text.strip():
         return {}
-    return response.json()
+    try:
+        return response.json()
+    except ValueError as exc:
+        preview = response.text.strip()[:240]
+        raise RegistryError(
+            f"{service_label} {method} {url} returned invalid JSON: {exc} (body={preview!r})"
+        ) from exc
 
 
 def wait_for_lro(
@@ -96,7 +130,7 @@ def wait_for_lro(
     """Poll a Google Cloud Long-Running Operation (LRO) until ``done=True``."""
     raw_name = str(operation.get("name", ""))
     if operation.get("done") or "/operations/" not in raw_name:
-        if "error" in operation and isinstance(operation["error"], dict):
+        if operation.get("error"):
             raise RegistryError(f"{service_label} operation failed: {operation['error']}")
         return dict(operation.get("response", operation))
 
@@ -111,7 +145,7 @@ def wait_for_lro(
             )
         time.sleep(_LRO_POLL_INTERVAL_SECONDS)
         current = request_json(session, "GET", op_url, service_label=service_label)
-    if "error" in current:
+    if current.get("error"):
         raise RegistryError(f"{service_label} operation {op_name} failed: {current['error']}")
     return dict(current.get("response", current))
 

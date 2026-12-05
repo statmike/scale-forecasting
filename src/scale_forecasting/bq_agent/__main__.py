@@ -30,7 +30,7 @@ import sys
 from collections.abc import Callable
 from typing import Any
 
-from ..errors import configure_cli_logging
+from ..errors import ConfigError, RegistryError, configure_cli_logging
 from .client import (
     STARTER_QUESTIONS,
     BQChatSession,
@@ -313,7 +313,14 @@ def _run_chat_repl(
                 text = STARTER_QUESTIONS[choice - 1]
                 print(f"Asking [{choice}]: {text}")
 
-        resp = session.ask(text)
+        try:
+            resp = session.ask(text)
+        except (ConfigError, RegistryError) as exc:
+            print(f"\nError: {exc}")
+            continue
+        except Exception as exc:  # noqa: BLE001 - keep interactive REPL alive on single-turn error
+            print(f"\nUnexpected error: {exc}")
+            continue
         print(
             f"\nAgent (conversation={resp.conversation_id}, run_id={resp.run_id or 'cross-run'}):"
         )
@@ -397,7 +404,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(reg.to_dict(), indent=2))
 
     if args.chat:
-        chat_session = BQChatSession(
+        with BQChatSession(
             run_id=args.run_id,
             conversation_id=args.conversation_id,
             stateful=not args.stateless,
@@ -405,8 +412,9 @@ def main(argv: list[str] | None = None) -> int:
             dataset_id=args.dataset,
             agent_id=args.agent_id,
             location=args.location,
-        )
-        return _run_chat_repl(chat_session, region=args.region)
+            region=args.region,
+        ) as chat_session:
+            return _run_chat_repl(chat_session, region=args.region)
 
     if args.ask:
         resp = ask_registry(
@@ -418,6 +426,7 @@ def main(argv: list[str] | None = None) -> int:
             dataset_id=args.dataset,
             agent_id=args.agent_id,
             location=args.location,
+            region=args.region,
         )
         if args.json:
             print(json.dumps(resp.to_dict(), indent=2, default=str))
