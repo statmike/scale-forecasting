@@ -58,7 +58,7 @@ click==8.5.1 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (pl
     #   huggingface-hub
     #   kfp
     #   ray
-click-option-group==0.5.7 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
+click-option-group==0.5.10 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via kfp
 cloudpickle==3.1.3 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via
@@ -78,11 +78,11 @@ coreforecast==0.0.20 ; (platform_machine == 'arm64' and sys_platform == 'darwin'
     #   statsforecast
 cryptography==51.0.1 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via google-auth
-cuda-bindings==12.9.11 ; platform_machine == 'x86_64' and sys_platform == 'linux'
+cuda-bindings==13.5.0 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via torch
 cuda-pathfinder==1.9.1 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via cuda-bindings
-cuda-toolkit==12.6.3 ; platform_machine == 'x86_64' and sys_platform == 'linux'
+cuda-toolkit==13.5.0 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via torch
 cycler==0.12.1 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via matplotlib
@@ -179,7 +179,7 @@ google-crc32c==1.9.1 ; (platform_machine == 'arm64' and sys_platform == 'darwin'
     # via
     #   google-cloud-storage
     #   google-resumable-media
-google-genai==2.34.0 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
+google-genai==3.7.0 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via google-cloud-aiplatform
 google-resumable-media==2.11.0 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via
@@ -256,7 +256,7 @@ jsonschema==4.26.0 ; (platform_machine == 'arm64' and sys_platform == 'darwin') 
     # via ray
 jsonschema-specifications==2025.9.1 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via jsonschema
-kaleido==0.2.1 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
+kaleido==1.5.2 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via neuralprophet
 kernels==0.19.1 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via transformers
@@ -268,7 +268,7 @@ kfp-server-api==2.18.3 ; (platform_machine == 'arm64' and sys_platform == 'darwi
     # via kfp
 kiwisolver==1.5.1 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via matplotlib
-kubernetes==30.1.0 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
+kubernetes==37.0.3 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via kfp
 lightgbm==4.7.0 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via scale-forecasting
@@ -295,7 +295,7 @@ matplotlib==3.11.2 ; (platform_machine == 'arm64' and sys_platform == 'darwin') 
     #   prophet
 mdurl==0.1.2 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via markdown-it-py
-mpmath==1.3.0 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
+mpmath==1.4.1 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via sympy
 msgpack==1.2.4 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via ray
@@ -351,48 +351,48 @@ numpy==1.26.4 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (p
     #   triad
     #   utilsforecast
     #   xgboost
-nvidia-cublas-cu12==12.6.4.1 ; platform_machine == 'x86_64' and sys_platform == 'linux'
+nvidia-cublas-cu12==12.9.3.13 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via
     #   cuda-toolkit
     #   nvidia-cudnn-cu12
     #   nvidia-cusolver-cu12
-nvidia-cuda-cupti-cu12==12.6.80 ; platform_machine == 'x86_64' and sys_platform == 'linux'
+nvidia-cuda-cupti-cu12==12.9.79 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via cuda-toolkit
-nvidia-cuda-nvrtc-cu12==12.6.85 ; platform_machine == 'x86_64' and sys_platform == 'linux'
+nvidia-cuda-nvrtc-cu12==12.9.86 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via cuda-toolkit
-nvidia-cuda-runtime-cu12==12.6.77 ; platform_machine == 'x86_64' and sys_platform == 'linux'
+nvidia-cuda-runtime-cu12==12.9.79 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via cuda-toolkit
-nvidia-cudnn-cu12==9.10.2.21 ; platform_machine == 'x86_64' and sys_platform == 'linux'
+nvidia-cudnn-cu12==9.29.0.40 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via torch
-nvidia-cufft-cu12==11.3.0.4 ; platform_machine == 'x86_64' and sys_platform == 'linux'
+nvidia-cufft-cu12==11.4.1.4 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via cuda-toolkit
-nvidia-cufile-cu12==1.11.1.6 ; platform_machine == 'x86_64' and sys_platform == 'linux'
+nvidia-cufile-cu12==1.14.1.1 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via cuda-toolkit
-nvidia-curand-cu12==10.3.7.77 ; platform_machine == 'x86_64' and sys_platform == 'linux'
+nvidia-curand-cu12==10.3.10.19 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via cuda-toolkit
-nvidia-cusolver-cu12==11.7.1.2 ; platform_machine == 'x86_64' and sys_platform == 'linux'
+nvidia-cusolver-cu12==11.7.5.82 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via cuda-toolkit
-nvidia-cusparse-cu12==12.5.4.2 ; platform_machine == 'x86_64' and sys_platform == 'linux'
+nvidia-cusparse-cu12==12.5.10.65 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via
     #   cuda-toolkit
     #   nvidia-cusolver-cu12
-nvidia-cusparselt-cu12==0.7.1 ; platform_machine == 'x86_64' and sys_platform == 'linux'
+nvidia-cusparselt-cu12==0.8.1 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via torch
-nvidia-nccl-cu12==2.29.3 ; platform_machine == 'x86_64' and sys_platform == 'linux'
+nvidia-nccl-cu12==2.32.7 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via
     #   torch
     #   xgboost
 nvidia-nccl-cu13==2.32.7 ; python_full_version >= '3.12' and platform_machine == 'x86_64' and sys_platform == 'linux'
     # via xgboost
-nvidia-nvjitlink-cu12==12.6.85 ; platform_machine == 'x86_64' and sys_platform == 'linux'
+nvidia-nvjitlink-cu12==12.9.86 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via
     #   cuda-toolkit
     #   nvidia-cufft-cu12
     #   nvidia-cusolver-cu12
     #   nvidia-cusparse-cu12
-nvidia-nvshmem-cu12==3.4.5 ; platform_machine == 'x86_64' and sys_platform == 'linux'
+nvidia-nvshmem-cu12==3.8.0 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via torch
-nvidia-nvtx-cu12==12.6.77 ; platform_machine == 'x86_64' and sys_platform == 'linux'
+nvidia-nvtx-cu12==12.9.79 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via cuda-toolkit
 oauthlib==4.0.1 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via
@@ -654,7 +654,7 @@ sympy==1.14.0 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (p
     # via torch
 tabulate==0.10.0 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via kfp
-tenacity==9.1.4 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
+tenacity==9.2.1 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via google-genai
 tensorboard==2.22.0 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via neuralprophet
@@ -717,7 +717,7 @@ triad==1.0.4 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (pl
     # via
     #   adagio
     #   fugue
-triton==3.7.1 ; platform_machine == 'x86_64' and sys_platform == 'linux'
+triton==3.9.0 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via torch
 truststore==0.10.5 ; (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via
