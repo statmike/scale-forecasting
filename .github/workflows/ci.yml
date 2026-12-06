@@ -137,13 +137,14 @@ jobs:
       - run: uv sync --frozen
       # Match Composer 3's Airflow (composer-3-airflow-2.10.5); the constraints file pins Airflow's
       # own transitive stack for Python 3.11 so the install is reproducible. That file pins
-      # typing_extensions OLDER than our pydantic_core needs (it imports Sentinel), so restore a
-      # compatible version afterward — Airflow tolerates the newer one.
+      # typing_extensions OLDER than our pydantic_core needs (it imports Sentinel) and protobuf 4.x
+      # OLDER than grpc-google-iam-v1>=0.14.6 needs (it imports google.protobuf.runtime_version),
+      # so restore compatible versions afterward — Airflow tolerates the newer ones.
       - name: install Airflow (isolated, constraints-pinned) into the synced venv
         run: |
           uv pip install "apache-airflow==2.10.5" \
             --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-2.10.5/constraints-3.11.txt"
-          uv pip install -U typing_extensions
+          uv pip install -U typing_extensions protobuf
       # Call the venv's pytest directly — `uv run` would re-sync the env to uv.lock and drop Airflow
       # (which is intentionally not in the lock).
       - name: parse the emitted DAG under Airflow
