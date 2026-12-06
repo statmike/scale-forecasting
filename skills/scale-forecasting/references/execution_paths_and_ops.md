@@ -14,7 +14,7 @@ All cloud execution paths resolve their Google Cloud infrastructure target from 
 | `SF_CONNECTION` | **Yes** | `—` | BigLake connection reference (`project.region.connection_name`). |
 | `SF_WAREHOUSE_URI` | **Yes** | `—` | Cloud Storage warehouse root (`gs://<bucket>/warehouse`). |
 | `SF_DATASET_ID` | No | `scale_forecasting` | BigQuery dataset containing source series tables (and registry unless overridden). |
-| `SF_REGISTRY_DATASET_ID` | No | `<SF_DATASET_ID>` | Optional separate BigQuery dataset for the 5 registry tables and 5 views. |
+| `SF_REGISTRY_DATASET_ID` | No | `<SF_DATASET_ID>` | Optional separate BigQuery dataset for the 5 registry tables and 11 views. |
 | `SF_REGION` | No | `us-central1` | Default Google Cloud region for BigQuery, Dataproc, Vertex AI, and GKE. |
 | `SF_SERVICE_ACCOUNT` | No | `ADC / default SA` | Least-privilege runner service account email attached to cloud worker jobs. |
 | `SF_CONTAINER_IMAGE` | No | `Derived from project/region` | Artifact Registry container URI for Ray, Vertex CustomJob, GCE, and GKE. |
@@ -47,7 +47,7 @@ python -m scale_forecasting.playground --catalog
 # Run any installed Python model on synthetic panel data with 3-fold backtesting
 python -m scale_forecasting.playground --model holtwinters --horizon 14 --backtest
 
-# Validate a RunConfig, compute deterministic run_id, and estimate workload offline
+# Validate RunConfig, compute deterministic run_id, and estimate workload/cost
 python -m scale_forecasting.main --config configs/ensemble_demo.json --dry-run
 ```
 
@@ -57,7 +57,8 @@ Python SDK equivalent:
 from scale_forecasting import Forecaster
 
 f = Forecaster.from_file("configs/ensemble_demo.json")
-dry = f.dry_run()          # DryRunResult(run_id, fanout, python_models, bq_models)
+dry = f.dry_run()          # DryRunResult(run_id, fanout, duration_estimate, ...)
+est = f.predict_duration() # DurationEstimate(total_p50_minutes, estimated_usd, ...)
 dag_nodes = f.dag()        # Planned per-family DagNode tuple
 ```
 
@@ -88,7 +89,7 @@ python -m scale_forecasting.main --config configs/ensemble_demo.json
 python -m scale_forecasting.main --config configs/ensemble_demo.json --force
 
 # Filter config to models whose optional Python packages are installed locally
-python -m scale_forecasting.main --config configs/all_models.json --ignore-unavailable-models --dry-run
+python -m scale_forecasting.main --config configs/smokes/21_full_catalogue.json --ignore-unavailable-models --dry-run
 ```
 
 Python SDK equivalent:
@@ -105,12 +106,12 @@ result = f.run(n_series=100)   # RunResult(run_id, dataset_ref, views, status, r
 Submit a single family or runtime directly when driving jobs from an external scheduler:
 
 ```bash
-python -m scale_forecasting.submit --config configs/example_config.json --family statistical
+python -m scale_forecasting.submit --config configs/smokes/01_serverless_cpu.json --family statistical
 python -m scale_forecasting.ray_submit --config configs/ray_gpu_demo.json --family deep_learning
-python -m scale_forecasting.vertex_submit --config configs/vertex_demo.json --family ml
-python -m scale_forecasting.gce_submit --config configs/gce_demo.json --family statistical
+python -m scale_forecasting.vertex_submit --config configs/smokes/38_vertex_custom_job.json --family ml
+python -m scale_forecasting.gce_submit --config configs/smokes/39_gce_single_vm.json --family statistical
 python -m scale_forecasting.gke_submit --config configs/gke_demo.json --family statistical
-python -m scale_forecasting.automl_submit --config configs/automl_demo.json --family automl
+python -m scale_forecasting.automl_submit --config configs/smokes/42_vertex_automl_tabular_workflow.json --family automl
 python -m scale_forecasting.ensemble_run --config configs/ensemble_demo.json
 ```
 
@@ -146,6 +147,7 @@ make composer-sync   # syncs src/scale_forecasting to Composer plugins bucket wh
 | **7-Question Practitioner Assessment & Model Comparison** | `python -m scale_forecasting.main --auto --benchmark dgp_04_true_vs_decoy_covs --autofocus` | `f.practitioner_assessment_df()` / `f.assess()` / `f.compare_models()` / `f.baseline_value_df()` / `f.hierarchy_value_df()` |
 | **Auto-Forecaster Composer 3 / Airflow DAG Emission** | `python -m scale_forecasting.main --auto --table source_series_native --tier wide_field --autofocus --emit-out /tmp/dag_autofocus.py` | `bp.emit_airflow_dag(autofocus=True)` / `f.emit_airflow_dag()` |
 | **Opt-In AlphaEvolve Code Evolution (`evolve`)** | `python -m scale_forecasting.evolve --target features --backend alphaevolve --model-name gemini-3.8-flash --dry-run` / `--from-run-ids <r1>,<r2>` | `Forecaster.evolve(panel, target='features', model_name='gemini-3.8-flash')` / `f.evolve(target='ensemble')` / `f.evolve(target='similarity_kernel')` / `Forecaster.evolve(from_run_ids=[...], target='ensemble')` |
+| **Knowledge Catalog & Stateful BigQuery `DataAgent` (`bq_agent`)** | `python -m scale_forecasting.bq_agent --dataset scale_forecasting --ensure` / `--ask "Which model won on WAPE and why?"` | `Forecaster.ensure_bq_agent()` / `f.ask("...")` / `res.ask("...")` / `f.sop_summary_df()` / `Registry.ask("...")` |
 
 ---
 
@@ -155,11 +157,11 @@ All mutating verbs default to **preview mode** and require `--yes` (CLI) or `yes
 
 | Verb | CLI Invocation | What It Does |
 | :--- | :--- | :--- |
-| `init` | `python -m scale_forecasting.registry.ops init` | Idempotently create the 5 registry tables and 5 analytical SQL views. |
+| `init` | `python -m scale_forecasting.registry.ops init` | Idempotently create the 5 registry tables and 11 analytical SQL views, and sync missing column/table descriptions. |
 | `doctor` | `python -m scale_forecasting.registry.ops doctor` | Read-only health report: table row counts, stuck `RUNNING` runs, orphaned GCS artifacts. |
 | `close-runs` | `python -m scale_forecasting.registry.ops close-runs [--yes]` | Finalize abandoned `RUNNING` headers whose `run_jobs` rows are all terminal. |
 | `drop-run` | `python -m scale_forecasting.registry.ops drop-run <run_id> [--yes]` | Delete named run(s) across GCS artifacts, BigQuery rows, and BQML model objects. |
 | `sweep-orphans` | `python -m scale_forecasting.registry.ops sweep-orphans [--yes]` | Delete GCS artifact prefixes under this registry with no `run_registry` header row. |
 | `reap-clusters` | `python -m scale_forecasting.registry.ops reap-clusters [--yes]` | Delete orphaned Vertex AI Ray clusters whose owning run is already terminal. |
-| `snapshot` | `python -m scale_forecasting.registry.ops snapshot --suffix <tag> [--yes]` | Create expirable BigQuery table snapshots of all 5 registry tables. |
-| `export` | `python -m scale_forecasting.registry.ops export --Dest gs://... [--format PARQUET\|JSON] [--yes]` | Export registry tables to Cloud Storage in Parquet or newline-delimited JSON. |
+| `snapshot` | `python -m scale_forecasting.registry.ops snapshot <tag> [--into <dataset>] [--expiration-days <days>]` | Create expirable BigQuery table snapshots of all 5 registry tables. |
+| `export` | `python -m scale_forecasting.registry.ops export gs://... [--format PARQUET\|JSON]` | Export registry tables to Cloud Storage in Parquet or newline-delimited JSON. |

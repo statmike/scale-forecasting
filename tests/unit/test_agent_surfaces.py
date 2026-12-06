@@ -90,7 +90,7 @@ def test_all_shipped_configs_validate_with_schema_key_and_preserve_run_id() -> N
     ]
     smoke_paths = sorted((REPO_ROOT / "configs" / "smokes").glob("*.json"))
     config_paths = demo_paths + smoke_paths
-    assert len(config_paths) == 62
+    assert len(config_paths) == 63
 
     schema_props = set(schema["properties"].keys())
     for path in config_paths:
@@ -320,3 +320,57 @@ def test_variant_tags_and_track_l_enums_have_zero_drift() -> None:
     assert "optimize_contract_volume_df" in norm_text
     for cop_t in COPULA_TYPES:
         assert f'"{cop_t}"' in norm_text
+
+
+def test_visual_architecture_sync_and_drift_detection(tmp_path: Path) -> None:
+    """Verify check_agent_surfaces detects stale counts in docs/visual_architecture.md and
+    write_agent_surfaces heals them back to zero drift.
+    """
+    shutil.copy2(REPO_ROOT / "mkdocs.yml", tmp_path / "mkdocs.yml")
+    configs_dir = tmp_path / "configs" / "smokes"
+    configs_dir.mkdir(parents=True)
+    shutil.copy2(
+        REPO_ROOT / "configs" / "mixed_demo.json",
+        tmp_path / "configs" / "mixed_demo.json",
+    )
+    shutil.copy2(
+        REPO_ROOT / "configs" / "smokes" / "01_serverless_cpu.json",
+        configs_dir / "01_serverless_cpu.json",
+    )
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    visual_dst = docs_dir / "visual_architecture.md"
+    shutil.copy2(REPO_ROOT / "docs" / "visual_architecture.md", visual_dst)
+
+    written = agent_surfaces.write_agent_surfaces(tmp_path)
+    assert len(written) == 6
+    assert agent_surfaces.check_agent_surfaces(tmp_path) == []
+
+    # Simulate adding/removing a model or glossary term so Mermaid & inventory counts drift.
+    stale_text = visual_dst.read_text(encoding="utf-8").replace(
+        "(37 Models Total)", "(99 Models Total)"
+    )
+    visual_dst.write_text(stale_text, encoding="utf-8")
+
+    drifted = agent_surfaces.check_agent_surfaces(tmp_path)
+    assert any(msg.startswith("docs/visual_architecture.md:") for msg in drifted)
+
+    agent_surfaces.write_agent_surfaces(tmp_path)
+    assert agent_surfaces.check_agent_surfaces(tmp_path) == []
+    assert "(37 Models Total)" in visual_dst.read_text(encoding="utf-8")
+
+
+def test_render_release_notes_falls_back_to_cwd_and_rc_base_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Installed wheel without adjacent CHANGELOG.md resolves cwd CHANGELOG.md and RC tags."""
+    monkeypatch.setattr(agent_surfaces, "_default_repo_root", lambda: tmp_path / "site_packages")
+    monkeypatch.chdir(REPO_ROOT)
+
+    notes_final = agent_surfaces.render_release_notes("1.10.0")
+    assert "Release `v1.10.0` of `scale-forecasting`." not in notes_final
+    assert "Knowledge Catalog" in notes_final
+
+    notes_rc = agent_surfaces.render_release_notes("1.10.0rc1")
+    assert "# `scale-forecasting` v1.10.0rc1" in notes_rc
+    assert "Knowledge Catalog" in notes_rc

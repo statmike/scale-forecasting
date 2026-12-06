@@ -17,6 +17,43 @@ everything else in the product that has an opinion — hyperparameter search, le
 `inverse_error` weighting, the comparable leaderboard — depends on it, and says so when it is
 missing.
 
+```mermaid
+flowchart TD
+    subgraph FOLDS["1. Fold Geometry (make_folds)"]
+        F_SCH["4 Walk-Forward Schemes<br/>expanding · sliding<br/>expanding_frozen · expanding_stale"]
+        F_GRID["Cutoff Layout & Lag<br/>n_folds · horizon · step<br/>gap · min_train · control_arm"]
+        F_SHORT["Short-Series Policy (5)<br/>adapt · overlap · shrink_train<br/>skip · error -> 4 Statuses"]
+        F_SCH --> F_GRID --> F_SHORT
+    end
+
+    subgraph EXEC["2. Leak-Free CV, HPO & Refit"]
+        E_HPO["Optuna TPE Search (hpo.py)<br/>fleetwide OR per_series<br/>Minimizes decision_metric"]
+        E_OOF["Per-Fold Fit & Scoring<br/>Fold-safe hygiene (<= cutoff)<br/>All 21 Metrics per Fold"]
+        E_SHIP["Separate 100%-History Fit<br/>Shipped Horizon Forecast<br/>Always Written (1..H)"]
+        E_HPO --> E_OOF --> E_SHIP
+    end
+
+    subgraph CAL["3. Calibration & Bounds"]
+        C_INT["Empirical Intervals (3)<br/>conformal · aci · aci_normalized<br/>+ Monotone Quantiles"]
+        C_POL["Bounds & Newsvendor Target<br/>floor / cap · cumulative_round<br/>underage / overage q*"]
+        C_INT --> C_POL
+    end
+
+    C_OUT["BigQuery Registry & Views<br/>backtest_oof · forecast_metadata · forecast_predictions<br/>v_backtest_coverage · v_model_leaderboard_comparable"]
+
+    F_SHORT --> E_OOF
+    E_SHIP & C_POL --> C_OUT
+
+    classDef data fill:#E8F0FE,stroke:#4285F4,stroke-width:2px,color:#174EA6
+    classDef config fill:#FEF7E0,stroke:#F9AB00,stroke-width:2px,color:#7A5A00
+    classDef compute fill:#E6F4EA,stroke:#34A853,stroke-width:2px,color:#0D652D
+    classDef decision fill:#E4F7FB,stroke:#12B5CB,stroke-width:2px,color:#005A66
+    class F_SCH,F_GRID,F_SHORT config
+    class E_HPO,E_OOF,E_SHIP compute
+    class C_INT,C_POL decision
+    class C_OUT data
+```
+
 ---
 
 ## 1. What a backtest produces, and what it costs

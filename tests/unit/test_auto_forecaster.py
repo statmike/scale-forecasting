@@ -145,7 +145,7 @@ def test_predict_run_duration_all_7_runtimes_and_calibration() -> None:
     cal = calibrate_duration_from_frames(jobs_df, cells_df, project_id="demo-proj")
     assert cal.n_jobs_analyzed == 3
     assert cal.n_cells_analyzed == 3
-    assert "vertex" in cal.provisioning_priors
+    assert ("vertex", "custom_job", "cpu") in cal.provisioning_priors
     assert "theta" in cal.model_fit_priors
 
 

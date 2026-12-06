@@ -19,7 +19,7 @@ from __future__ import annotations
 import contextlib
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .config import Fanout, RunConfig, Workload, estimate_workload, load_config
@@ -80,8 +80,9 @@ class DryRunResult:
     ``run_id`` is the deterministic config hash (identical to what an actual run lands under);
     ``workload`` is the estimated work (cells always; fits and fold cohorts only once a caller has
     supplied per-series lengths, which this offline path has not); ``python_models``/``bq_models``
-    are the runtime split. ``fanout`` is the same estimate narrowed to its four count fields, kept
-    because it is the older name and is in the public ``__init__``.
+    are the runtime split; ``duration_estimate`` carries the parametric wall-clock (`p50`/`p90`)
+    and approximate cloud cost estimate (not a quote). ``fanout`` is the same estimate narrowed to
+    its four count fields, kept because it is the older name and is in the public ``__init__``.
     """
 
     run_id: str
@@ -89,6 +90,14 @@ class DryRunResult:
     python_models: list[str]
     bq_models: list[str]
     workload: Workload | None = None
+    duration_estimate: Any = None
+
+    @property
+    def estimated_usd(self) -> float | None:
+        """Approximate cloud compute cost in USD (planning estimate, not a quote)."""
+        if self.duration_estimate is None:
+            return None
+        return float(self.duration_estimate.estimated_usd)
 
 
 @dataclass(frozen=True)
@@ -107,6 +116,91 @@ class RunResult:
     views: tuple[str, ...]
     status: str | None = None
     runtime_seconds: float | None = None
+    _settings: Settings | None = field(default=None, repr=False, compare=False)
+
+    def _dataset_coords(self) -> tuple[str | None, str | None]:
+        """Split ``dataset_ref`` (``'project.dataset'``) into ``(project_id, dataset_id)``."""
+        if self.dataset_ref and "." in self.dataset_ref:
+            proj, ds = self.dataset_ref.split(".", 1)
+            return (proj.strip() or None, ds.strip() or None)
+        return (None, None)
+
+    def sop_summary_df(self, *, limit: int = 25) -> pd.DataFrame:
+        """Read ``v_executive_sop_summary`` scoped to ``self.run_id``."""
+        proj, ds = self._dataset_coords()
+        reg = Registry(settings=self._settings, project_id=proj, dataset_id=ds)
+        return reg.sop_summary_df(run_id=self.run_id, limit=limit)
+
+    def ask(
+        self,
+        question: str,
+        *,
+        conversation_id: str | None = None,
+        stateful: bool = True,
+        agent_id: str | None = None,
+        auto_ensure_agent: bool = True,
+        **kwargs: Any,
+    ) -> Any:
+        """Ask a natural-language question against this run via the stateful BigQuery
+        Conversational Analytics `DataAgent` (`bq_agent.client.ask_registry`).
+
+        Automatically pins ``run_id=self.run_id`` (unless explicitly overridden via ``run_id=...``)
+        and auto-provisions/refreshes ``sf-registry-{dataset}`` when ``auto_ensure_agent=True``.
+        """
+        from .bq_agent.client import ask_registry
+
+        proj, ds = self._dataset_coords()
+        eff_run_id = kwargs.pop("run_id", self.run_id)
+        return ask_registry(
+            question,
+            run_id=eff_run_id,
+            conversation_id=conversation_id,
+            stateful=stateful,
+            auto_ensure_agent=auto_ensure_agent,
+            agent_id=agent_id,
+            project_id=kwargs.pop("project_id", proj),
+            dataset_id=kwargs.pop("dataset_id", ds),
+            settings=self._settings,
+            **kwargs,
+        )
+
+    def chat(
+        self,
+        *,
+        conversation_id: str | None = None,
+        stateful: bool = True,
+        agent_id: str | None = None,
+        auto_ensure_agent: bool = True,
+        **kwargs: Any,
+    ) -> Any:
+        """Open a stateful multi-turn :class:`~scale_forecasting.bq_agent.BQChatSession` pinned to
+        ``self.run_id``.
+        """
+        from .bq_agent.client import BQChatSession
+
+        proj, ds = self._dataset_coords()
+        return BQChatSession(
+            run_id=kwargs.pop("run_id", self.run_id),
+            conversation_id=conversation_id,
+            stateful=stateful,
+            auto_ensure_agent=auto_ensure_agent,
+            agent_id=agent_id,
+            project_id=kwargs.pop("project_id", proj),
+            dataset_id=kwargs.pop("dataset_id", ds),
+            settings=self._settings,
+            **kwargs,
+        )
+
+    def console_urls(self, *, region: str | None = None) -> Any:
+        """Return clickable Google Cloud Console & BigQuery Studio Agent deep links for this run."""
+        proj, ds = self._dataset_coords()
+        reg = Registry(
+            settings=self._settings,
+            project_id=proj,
+            dataset_id=ds,
+            region=region,
+        )
+        return reg.console_urls(run_id=self.run_id, region=region)
 
 
 @dataclass(frozen=True)
@@ -152,6 +246,25 @@ class JobTrace:
     gpu_type: str | None
     spark_mode: str | None
     runtime_seconds: float | None
+    probe_handle: str | dict[str, Any] | None = field(default=None, repr=False, compare=False)
+
+    def console_url(
+        self,
+        *,
+        project_id: str | None = None,
+        region: str | None = None,
+    ) -> str:
+        """Return the Google Cloud Console URL for this family's runtime job."""
+        from .bq_agent.console_urls import build_job_console_url
+
+        return build_job_console_url(
+            self.runtime,
+            system_job_id=self.system_job_id,
+            project_id=project_id,
+            region=region,
+            spark_mode=self.spark_mode,
+            probe_handle=self.probe_handle,
+        )
 
 
 class _class_or_instance_method:
@@ -605,6 +718,8 @@ class Forecaster(WorkbenchMixin):
         median_n_obs: float | None = None,
         where: str | None = None,
         borrowed_models: Sequence[str] | None = None,
+        calibration: Any = None,
+        bq_dry_run_bytes: int | None = None,
     ) -> Any:
         """Predict end-to-end wall-clock duration (`p50`/`p90`) and cloud cost for this config."""
         from .profiling.duration import predict_run_duration
@@ -615,6 +730,8 @@ class Forecaster(WorkbenchMixin):
             median_n_obs=median_n_obs,
             where=where,
             borrowed_models=borrowed_models,
+            calibration=calibration,
+            bq_dry_run_bytes=bq_dry_run_bytes,
         )
 
     def autofocus_ledger_df(self) -> pd.DataFrame:
@@ -789,7 +906,8 @@ class Forecaster(WorkbenchMixin):
         """Validate the config and report the planned fan-out + runtime split — touches no GCP.
 
         Delegates the run_id to `main.run` (``dry_run=True``) so it is the single source of
-        truth, then adds the estimated fanout and the python/BigQuery model split.
+        truth, then adds the estimated fanout, python/BigQuery model split, and parametric
+        duration/cost estimate.
         """
         from . import main
 
@@ -802,6 +920,7 @@ class Forecaster(WorkbenchMixin):
             python_models=python_models,
             bq_models=bq_models,
             workload=workload,
+            duration_estimate=self.predict_duration(),
         )
 
     def emit_airflow_dag(
@@ -897,7 +1016,12 @@ class Forecaster(WorkbenchMixin):
             n_series=n_series,
             max_executors=max_executors,
         )
-        return RunResult(run_id=run_id, dataset_ref=self._resolved_dataset_ref(), views=VIEW_NAMES)
+        return RunResult(
+            run_id=run_id,
+            dataset_ref=self._resolved_dataset_ref(),
+            views=VIEW_NAMES,
+            _settings=self._settings,
+        )
 
     def review(self) -> RunResult:
         """Return a pointer to this config's results **without** running anything (offline).
@@ -908,7 +1032,10 @@ class Forecaster(WorkbenchMixin):
         caller can construct the query once infra is known.
         """
         return RunResult(
-            run_id=self.run_id, dataset_ref=self._resolved_dataset_ref(), views=VIEW_NAMES
+            run_id=self.run_id,
+            dataset_ref=self._resolved_dataset_ref(),
+            views=VIEW_NAMES,
+            _settings=self._settings,
         )
 
     def monitor(self, run_id: str | None = None, *, probe: bool = False) -> Any:
@@ -1079,6 +1206,7 @@ class Forecaster(WorkbenchMixin):
                 gpu_type=r.get("gpu_type"),
                 spark_mode=r.get("spark_mode"),
                 runtime_seconds=r.get("runtime_seconds"),
+                probe_handle=r.get("probe_handle"),
             )
             for r in rows
         ]
@@ -1271,6 +1399,7 @@ class Forecaster(WorkbenchMixin):
                 views=res.views,
                 status=res.status or "COMPLETED",
                 runtime_seconds=res.runtime_seconds or elapsed,
+                _settings=self._settings,
             )
 
         effective_cfg = (
@@ -1334,6 +1463,7 @@ class Forecaster(WorkbenchMixin):
             views=res.views,
             status=final_status,
             runtime_seconds=res.runtime_seconds or elapsed,
+            _settings=self._settings,
         )
 
     def leaderboard_df(
@@ -1666,7 +1796,7 @@ class Forecaster(WorkbenchMixin):
 
     def jobs_df(self, run_id: str | None = None) -> pd.DataFrame:
         """Return a tidy ``DataFrame`` of per-family job execution traces from ``v_run_jobs`` for
-        ``run_id`` (default: this config's id).
+        ``run_id`` (default: this config's id), including direct Google Cloud Console URLs.
         """
         from dataclasses import asdict
 
@@ -1683,11 +1813,24 @@ class Forecaster(WorkbenchMixin):
             "gpu_type",
             "spark_mode",
             "runtime_seconds",
+            "console_url",
         ]
         traces = self.jobs(run_id)
         if not traces:
             return pd.DataFrame(columns=cols)
-        return pd.DataFrame.from_records([asdict(t) for t in traces], columns=cols)
+        ds_ref = self._resolved_dataset_ref()
+        eff_proj = ds_ref.split(".", 1)[0] if ds_ref and "." in ds_ref else None
+        eff_reg = self._settings.region if self._settings is not None else None
+        records: list[dict[str, Any]] = []
+        for trace in traces:
+            rec = asdict(trace)
+            rec["console_url"] = trace.console_url(project_id=eff_proj, region=eff_reg)
+            records.append(rec)
+        return pd.DataFrame.from_records(records, columns=cols)
+
+    def console_urls(self, run_id: str | None = None, *, region: str | None = None) -> Any:
+        """Return clickable Google Cloud Console & BigQuery Studio Agent deep links for this run."""
+        return self.registry().console_urls(run_id=run_id or self.run_id, region=region)
 
     def cohorts_df(self, run_id: str | None = None) -> pd.DataFrame:
         """Return a ``DataFrame`` of backtest cohort coverage, achieved fold histograms, refit
@@ -2011,7 +2154,111 @@ class Registry:
     There is deliberately no wipe-everything method: a full teardown is ``bq rm -r -f <dataset>``.
     """
 
-    def __init__(self, *, settings: Settings | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        settings: Settings | None = None,
+        project_id: str | None = None,
+        dataset_id: str | None = None,
+        region: str | None = None,
+    ) -> None:
+        self._dataset_id_override = dataset_id
+        self._region_override = region
+        if settings is not None:
+            if project_id is not None or dataset_id is not None or region is not None:
+                import os
+                from dataclasses import replace
+
+                eff_proj = project_id or settings.project_id
+                eff_reg = region or settings.region
+                eff_ds = dataset_id or settings.dataset_id
+                updates: dict[str, Any] = {
+                    "project_id": eff_proj,
+                    "dataset_id": eff_ds,
+                    "region": eff_reg,
+                }
+                if dataset_id is not None:
+                    updates["registry_dataset_id_override"] = ""
+                if project_id is not None and project_id != settings.project_id:
+                    same_env = project_id == os.environ.get("SF_PROJECT_ID")
+                    updates["connection"] = (
+                        os.environ.get("SF_CONNECTION") if same_env else None
+                    ) or f"{eff_proj}.{eff_reg}.sf-iceberg"
+                    updates["warehouse_uri"] = (
+                        os.environ.get("SF_WAREHOUSE_URI") if same_env else None
+                    ) or f"gs://{eff_proj}-warehouse/warehouse"
+                settings = replace(settings, **updates)
+        elif project_id is not None or dataset_id is not None or region is not None:
+            import os
+            from dataclasses import replace
+
+            from .errors import ConfigError
+            from .settings import Settings as _Settings
+
+            if project_id is None:
+                try:
+                    base = _Settings.resolve()
+                    updates = {}
+                    if dataset_id is not None:
+                        updates["dataset_id"] = dataset_id
+                        updates["registry_dataset_id_override"] = ""
+                    if region is not None:
+                        updates["region"] = region
+                    settings = replace(base, **updates)
+                except ConfigError:
+                    env_proj = os.environ.get("SF_PROJECT_ID") or os.environ.get(
+                        "GOOGLE_CLOUD_PROJECT"
+                    )
+                    if env_proj:
+                        eff_ds = (
+                            dataset_id or os.environ.get("SF_DATASET_ID") or "scale_forecasting"
+                        )
+                        eff_reg = region or os.environ.get("SF_REGION") or "us-central1"
+                        same_env = env_proj == os.environ.get("SF_PROJECT_ID")
+                        settings = _Settings(
+                            project_id=env_proj,
+                            dataset_id=eff_ds,
+                            region=eff_reg,
+                            connection=(
+                                (os.environ.get("SF_CONNECTION") if same_env else None)
+                                or f"{env_proj}.{eff_reg}.sf-iceberg"
+                            ),
+                            warehouse_uri=(
+                                (os.environ.get("SF_WAREHOUSE_URI") if same_env else None)
+                                or f"gs://{env_proj}-warehouse/warehouse"
+                            ),
+                            registry_dataset_id_override=(
+                                ""
+                                if dataset_id is not None
+                                else (os.environ.get("SF_REGISTRY_DATASET_ID") or "")
+                                if same_env
+                                else ""
+                            ),
+                        )
+            else:
+                eff_ds = dataset_id or os.environ.get("SF_DATASET_ID") or "scale_forecasting"
+                eff_reg = region or os.environ.get("SF_REGION") or "us-central1"
+                same_env = project_id == os.environ.get("SF_PROJECT_ID")
+                settings = _Settings(
+                    project_id=project_id,
+                    dataset_id=eff_ds,
+                    region=eff_reg,
+                    connection=(
+                        (os.environ.get("SF_CONNECTION") if same_env else None)
+                        or f"{project_id}.{eff_reg}.sf-iceberg"
+                    ),
+                    warehouse_uri=(
+                        (os.environ.get("SF_WAREHOUSE_URI") if same_env else None)
+                        or f"gs://{project_id}-warehouse/warehouse"
+                    ),
+                    registry_dataset_id_override=(
+                        ""
+                        if dataset_id is not None
+                        else (os.environ.get("SF_REGISTRY_DATASET_ID") or "")
+                        if same_env
+                        else ""
+                    ),
+                )
         self._settings = settings
 
     def __repr__(self) -> str:
@@ -2022,6 +2269,8 @@ class Registry:
         """``project.dataset`` for this registry, or ``None`` when ``SF_*`` can't be resolved."""
         settings = self._settings
         if settings is None:
+            from dataclasses import replace
+
             from .errors import ConfigError
             from .settings import Settings
 
@@ -2029,6 +2278,14 @@ class Registry:
                 settings = Settings.resolve()
             except ConfigError:
                 return None
+            if self._dataset_id_override is not None or self._region_override is not None:
+                updates: dict[str, Any] = {}
+                if self._dataset_id_override is not None:
+                    updates["dataset_id"] = self._dataset_id_override
+                    updates["registry_dataset_id_override"] = ""
+                if self._region_override is not None:
+                    updates["region"] = self._region_override
+                settings = replace(settings, **updates)
         return settings.registry_dataset_ref
 
     def init(self, *, create_dataset: bool = False) -> str:
@@ -2286,6 +2543,176 @@ class Registry:
             sigma_threshold=sigma_threshold,
             engine=engine,
             limit=limit,
+        )
+
+    def sop_summary_df(
+        self,
+        run_id: str | None = None,
+        *,
+        limit: int = 25,
+    ) -> pd.DataFrame:
+        """Read ``v_executive_sop_summary`` for this registry (champion WAPE/MASE/coverage, FVA
+        lift, total forecast units, and Trigg bias alert counts per run).
+        """
+        import pandas as pd
+
+        from .registry.reads import read_executive_sop_summary
+
+        rows = read_executive_sop_summary(run_id=run_id, limit=limit, settings=self._settings)
+        return pd.DataFrame.from_records(rows) if rows else pd.DataFrame()
+
+    def probe_bq_agent(
+        self,
+        *,
+        agent_id: str | None = None,
+        location: str = "global",
+    ) -> Any:
+        """Check whether BigQuery Conversational Analytics & **Knowledge Catalog** APIs are
+        enabled and authorized for this registry without raising
+        (`bq_agent.probe.probe_bq_agent_access`).
+        """
+        from .bq_agent.probe import probe_bq_agent_access
+
+        return probe_bq_agent_access(
+            agent_id=agent_id,
+            location=location,
+            settings=self._settings,
+        )
+
+    def ensure_bq_agent(self, **kwargs: Any) -> Any:
+        """Idempotently provision or update the stateful BigQuery Conversational Analytics
+        `DataAgent` and **Knowledge Catalog** glossary/scans for this registry
+        (`bq_agent.client.ensure_registry_agent`).
+        """
+        from .bq_agent.client import ensure_registry_agent
+
+        return ensure_registry_agent(settings=self._settings, **kwargs)
+
+    def get_bq_agent(self, *, agent_id: str | None = None, location: str = "global") -> Any:
+        """Return the registered BigQuery `DataAgent` metadata dict, or ``None`` if not yet
+        registered (`bq_agent.client.get_registry_agent`).
+        """
+        from .bq_agent.client import get_registry_agent
+
+        return get_registry_agent(
+            agent_id=agent_id,
+            location=location,
+            settings=self._settings,
+        )
+
+    def delete_bq_agent(self, *, agent_id: str | None = None, location: str = "global") -> bool:
+        """Delete the registered BigQuery `DataAgent` if it exists; returns ``True`` when deleted
+        (`bq_agent.client.delete_registry_agent`).
+        """
+        from .bq_agent.client import delete_registry_agent
+
+        return delete_registry_agent(
+            agent_id=agent_id,
+            location=location,
+            settings=self._settings,
+        )
+
+    def ask(
+        self,
+        question: str,
+        *,
+        run_id: str | None = "latest",
+        conversation_id: str | None = None,
+        stateful: bool = True,
+        agent_id: str | None = None,
+        auto_ensure_agent: bool = True,
+        **kwargs: Any,
+    ) -> Any:
+        """Ask a natural-language question against this registry's stateful BigQuery
+        Conversational Analytics `DataAgent` (`bq_agent.client.ask_registry`).
+
+        Defaults ``run_id='latest'`` to the newest ``COMPLETED`` run in ``v_run_summary`` unless
+        the question explicitly asks a cross-run comparison (or ``run_id='all'`` is passed); also
+        accepts short ``run_name`` prefixes (e.g. ``run_id='ensemble-demo'``). Pass back
+        ``resp.conversation_id`` to ask stateful multi-turn follow-up questions.
+        """
+        from .bq_agent.client import ask_registry
+
+        return ask_registry(
+            question,
+            run_id=run_id,
+            conversation_id=conversation_id,
+            stateful=stateful,
+            auto_ensure_agent=auto_ensure_agent,
+            agent_id=agent_id,
+            settings=self._settings,
+            **kwargs,
+        )
+
+    def chat(
+        self,
+        *,
+        run_id: str | None = "latest",
+        conversation_id: str | None = None,
+        stateful: bool = True,
+        agent_id: str | None = None,
+        auto_ensure_agent: bool = True,
+        **kwargs: Any,
+    ) -> Any:
+        """Open a stateful multi-turn :class:`~scale_forecasting.bq_agent.BQChatSession` over this
+        registry.
+        """
+        from .bq_agent.client import BQChatSession
+
+        return BQChatSession(
+            run_id=run_id,
+            conversation_id=conversation_id,
+            stateful=stateful,
+            auto_ensure_agent=auto_ensure_agent,
+            agent_id=agent_id,
+            settings=self._settings,
+            **kwargs,
+        )
+
+    def console_urls(
+        self,
+        run_id: str | None = None,
+        *,
+        region: str | None = None,
+        agent_id: str | None = None,
+    ) -> Any:
+        """Return clickable Google Cloud Console & BigQuery Studio Agent deep links for this
+        registry (and ``run_id`` job traces when supplied).
+        """
+        from .bq_agent.console_urls import build_registry_console_urls
+
+        ds_ref = self.dataset_ref
+        proj = ds_ref.split(".", 1)[0] if ds_ref and "." in ds_ref else None
+        ds = ds_ref.split(".", 1)[1] if ds_ref and "." in ds_ref else "scale_forecasting"
+        eff_region = region or (
+            self._settings.region if self._settings is not None else "us-central1"
+        )
+        warehouse = self._settings.warehouse_uri if self._settings is not None else None
+        if warehouse is None and proj:
+            from .errors import ConfigError
+            from .settings import Settings
+
+            with contextlib.suppress(ConfigError):
+                warehouse = Settings.resolve().warehouse_uri
+
+        job_rows: list[dict[str, Any]] = []
+        if run_id and proj:
+            from .registry.jobs import read_run_jobs
+
+            with contextlib.suppress(Exception):
+                job_rows = read_run_jobs(run_id, settings=self._settings)
+
+        from .bq_agent.rest import resolve_project_number
+
+        return build_registry_console_urls(
+            project_id=proj,
+            project_number=resolve_project_number(proj, warehouse_uri=warehouse),
+            dataset_id=ds,
+            region=eff_region,
+            run_id=run_id,
+            agent_id=agent_id,
+            warehouse_uri=warehouse,
+            job_rows=job_rows,
         )
 
 

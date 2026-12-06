@@ -13,6 +13,39 @@ When you sit down to forecast a new dataset, you usually face an uncomfortable t
 2. **You can leave everything on autopilot—or pin any rule you care about:** Start with two simple dials (**`where`** to run and which exposure **`tier`** to use), or pin specific model families, exact model lists, your business metric (`wape`, `mase`, `pinball`, `crps`), backtest folds, hyperparameter tuning (`hpo`), ensembles, or hard time and cost limits (`max_minutes`, `max_usd`).
 3. **Multi-pass `autofocus` learns across passes without re-fitting finished models:** When `autofocus=True`, the controller runs an initial pass, checks the backtest errors to see what is still missing, tests targeted improvements in parallel **"what-if" branches (`2A`, `2B`, `2C`)**, **reuses ("borrows") models that already finished in Pass 1** so you never pay to train them twice, and uses a **Champion Ratchet** so your final result is guaranteed never to be worse than an earlier pass.
 
+```mermaid
+flowchart TD
+    subgraph S0["1. Step 0 Profile & Dials"]
+        PROF["8-Dimension Profiler (profile_data)<br/>5 Scale Regimes · SBC · Seasonality<br/>Gaps · Covariates · Simplex"]
+        DIALS["2 Dials + [PINNED] Locks<br/>tier: first_light -> deep_field<br/>where: local or 7 GCP Runtimes"]
+        PROF --> DIALS
+    end
+
+    subgraph COMP["2. Policy & Multi-Branch autofocus"]
+        POL["Pure-Python Compiler (auto_policy.py)<br/>0 Runtime LLM Calls · 29 Benchmarks"]
+        P1["Pass 1 · 4-Anchor Ladder<br/>naive_seasonal · theta · foundation"]
+        P2["Branches 2A / 2B / 2C + Borrowing<br/>reuse_prior_runs -> Champion Ratchet"]
+        POL --> P1 --> P2
+    end
+
+    subgraph TRUST["3. Glass-Box Artifacts & Trust"]
+        BLUE["Editable RunConfig + Rationale<br/>bp.explain() · bp.to_file() · run_id"]
+        ASSESS["7-Question Assessment<br/>practitioner_assessment_df()<br/>+ Optional Forecaster.evolve()"]
+    end
+
+    DIALS --> POL
+    P2 --> BLUE & ASSESS
+
+    classDef config fill:#FEF7E0,stroke:#F9AB00,stroke-width:2px,color:#7A5A00
+    classDef route fill:#FCE8E6,stroke:#EA4335,stroke-width:2px,color:#A50E0E
+    classDef compute fill:#E6F4EA,stroke:#34A853,stroke-width:2px,color:#0D652D
+    classDef decision fill:#E4F7FB,stroke:#12B5CB,stroke-width:2px,color:#005A66
+    class PROF,DIALS,BLUE config
+    class POL,P2 route
+    class P1 compute
+    class ASSESS decision
+```
+
 > [!IMPORTANT]
 > **Evolved with AlphaEvolve on Gemini Enterprise — Zero LLM Calls at Runtime**
 >
@@ -434,19 +467,19 @@ To give you practical ballparks out of the box, [`predict_run_duration()`](api/p
 
 | Runtime (`where` / `runtime`) | Typical Startup / Provisioning (P50 / P90) $\downarrow$ | Typical Setup & I/O Overhead (P50) $\downarrow$ | Observed Reference Job Totals (P50 / P90) $\downarrow$ | Approximate Compute Rate Used for Guardrails* $\downarrow$ |
 | :--- | :---: | :---: | :---: | :---: |
-| **`local` (In-Memory Python)** | `~0.2s / 0.5s` | `~0s` | `~15s – 12m` | `\$0.00/hr` *(runs on your machine)* |
-| **`bigquery` (Native SQL)** | `~3.5s / 8.0s` | `~42s` | `~55s / 4.5m` | `~\$0.12/hr` *(query-equivalent estimate)* |
-| **`spark:serverless` (Dataproc Serverless)** | `~65s / 110s` | `~3.5m` | `~5.3m / 15.3m` | `~\$0.42/hr` *(per worker-equivalent)* |
-| **`spark:cluster` (Dataproc Ephemeral Cluster)** | `~95s / 165s` | `~5.3m` | `~15.2m / 24.3m` | `~\$0.38/hr` *(per node)* |
-| **`vertex:cpu` (Vertex AI CustomJob CPU)** | `~2.5m / 6.8m` | `~2.3m` | `~8.5m / 22.9m` | `~\$0.38/hr` *(per VM)* |
-| **`vertex:gpu` (Vertex AI CustomJob L4/T4 GPU)** | `~5.1m / 12.0m` | `~2.3m` | `~6.4m / 19.7m` | `~\$1.15/hr` *(per GPU VM)* |
-| **`gce:cpu` (Self-Deleting Single VM CPU)** | `~3.6m / 4.3m` | `~1.6m` | `~5.6m / 9.4m` | `~\$0.19/hr` *(per VM)* |
-| **`gce:gpu` (Self-Deleting Single VM GPU)** | `~4.0m / 4.8m` | `~1.6m` | `~8.3m / 10.3m` | `~\$0.85/hr` *(per GPU VM)* |
-| **`gke:job:cpu` (GKE Indexed Job CPU)** | `~3.0m / 7.0m` | `~4.0m` | `~12.4m / 17.1m` | `~\$0.34/hr` *(per pod node)* |
-| **`gke:job:gpu` (GKE Indexed Job GPU)** | `~3.7m / 7.5m` | `~4.0m` | `~15.9m / 19.2m` | `~\$1.05/hr` *(per GPU pod)* |
-| **`ray:vertex` (Vertex AI Ray)** | `~4.0m / 7.0m` | `~8.0m` | `~19.4m / 62.0m` | `~\$0.56/hr` *(per Ray node)* |
-| **`ray:gke` (Ray on GKE)** | `~45s / 110s` | `~4.3m` | `~9.7m / 15.8m` | `~\$0.34/hr` *(per Ray pod)* |
-| **`vertex_automl` (Managed AutoML)** | `~15m – 30m` | `~90m – 108m` | `~105m – 150m` | `~\$3.46/hr` *(managed pipeline)* |
+| **`local` (In-Memory Python)** | `~0.2s / 0.5s` | `~0s` | `~15s – 12m` | `$0.00/hr` *(runs on your machine)* |
+| **`bigquery` (Native SQL)** | `~3.5s / 8.0s` | `~42s` | `~55s / 4.5m` | `~$0.12/hr` *(query-equivalent estimate)* |
+| **`spark:serverless` (Dataproc Serverless)** | `~65s / 110s` | `~3.5m` | `~5.3m / 15.3m` | `~$0.42/hr` *(per worker-equivalent)* |
+| **`spark:cluster` (Dataproc Ephemeral Cluster)** | `~95s / 165s` | `~5.3m` | `~15.2m / 24.3m` | `~$0.38/hr` *(per node)* |
+| **`vertex:cpu` (Vertex AI CustomJob CPU)** | `~2.5m / 6.8m` | `~2.3m` | `~8.5m / 22.9m` | `~$0.38/hr` *(per VM)* |
+| **`vertex:gpu` (Vertex AI CustomJob L4/T4 GPU)** | `~5.1m / 12.0m` | `~2.3m` | `~6.4m / 19.7m` | `~$1.15/hr` *(per GPU VM)* |
+| **`gce:cpu` (Self-Deleting Single VM CPU)** | `~3.6m / 4.3m` | `~1.6m` | `~5.6m / 9.4m` | `~$0.19/hr` *(per VM)* |
+| **`gce:gpu` (Self-Deleting Single VM GPU)** | `~4.0m / 4.8m` | `~1.6m` | `~8.3m / 10.3m` | `~$0.85/hr` *(per GPU VM)* |
+| **`gke:job:cpu` (GKE Indexed Job CPU)** | `~3.0m / 7.0m` | `~4.0m` | `~12.4m / 17.1m` | `~$0.34/hr` *(per pod node)* |
+| **`gke:job:gpu` (GKE Indexed Job GPU)** | `~3.7m / 7.5m` | `~4.0m` | `~15.9m / 19.2m` | `~$1.05/hr` *(per GPU pod)* |
+| **`ray:vertex` (Vertex AI Ray)** | `~4.0m / 7.0m` | `~8.0m` | `~19.4m / 62.0m` | `~$0.56/hr` *(per Ray node)* |
+| **`ray:gke` (Ray on GKE)** | `~45s / 110s` | `~4.3m` | `~9.7m / 15.8m` | `~$0.34/hr` *(per Ray pod)* |
+| **`vertex_automl` (Managed AutoML)** | `~15m – 30m` | `~90m – 108m` | `~105m – 150m` | `~$3.46/hr` *(managed pipeline)* |
 
 *\*Approximate reference rates for `us-central1` default machine shapes; varies by region, machine type, and over time.*
 

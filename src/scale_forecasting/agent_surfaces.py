@@ -8,7 +8,7 @@ the canonical Python declarations (`RunConfig`, `list_models`, `METRIC_NAMES`, `
 2. ``skills/scale-forecasting/references/config_reference.md`` — complete field-by-field reference
    for `RunConfig` and every nested Pydantic model, cross-field rules, and ``run_id`` exclusions.
 3. ``skills/scale-forecasting/references/catalog_reference.md`` — all 37 models, 21 metrics,
-   7 compute runtimes, 4 GPU types, 13 dependency extras, BigQuery tables/views, and 62 configs.
+   7 compute runtimes, 4 GPU types, 13 dependency extras, BigQuery tables/views, and 63 configs.
 4. ``skills/scale-forecasting/references/execution_paths_and_ops.md`` — all 5 execution paths,
    environment variables, monitoring/review/calibration, surgical repair, and registry operations.
 5. ``docs/llms.txt`` — concise LLM index following the ``llms.txt`` convention.
@@ -64,12 +64,13 @@ from .config import (
     ProfileConfig,
     RetryResources,
     RunConfig,
+    Strategy,
 )
 from .errors import EXTRA_MODULES, configure_cli_logging, is_importable
 from .metrics import METRIC_NAMES, get_metric
 from .models import get_model, list_models
 from .registry.ddl import REGISTRY_TABLE_NAMES, SOURCE_TABLE_NAMES
-from .registry.views import VIEW_NAMES
+from .registry.views import CORE_VIEW_NAMES, DIAGNOSTIC_VIEW_NAMES, VIEW_NAMES
 
 __all__ = [
     "ALL_EXTRA_MODULES",
@@ -89,6 +90,8 @@ __all__ = [
     "render_skill_catalog_reference",
     "render_skill_config_reference",
     "render_skill_execution_paths_reference",
+    "render_visual_architecture_inventory",
+    "sync_visual_architecture_text",
     "write_agent_surfaces",
 ]
 
@@ -146,7 +149,7 @@ EXTRA_DESCRIPTIONS: dict[str, str] = {
     "spark": "PySpark runtime client plus [gcp]",
     "ray": "Ray cluster/job submission client plus [gcp]",
     "submit": "Alias for [ray] (thin launch-host client for all cloud runtimes)",
-    "models-stats": "Nixtla statsforecast and pmdarima statistical models (5 models)",
+    "models-stats": "Nixtla statsforecast statistical models (4 models)",
     "models-trees": "Gradient-boosted tree models: XGBoost, LightGBM, CatBoost (3 models)",
     "models-prophet": "Prophet additive/multiplicative decomposable model (1 model)",
     "models-dl": "PyTorch, NeuralProphet, and NeuralForecast deep-learning models (5 models)",
@@ -220,7 +223,10 @@ RUNTIME_CATALOG: tuple[dict[str, Any], ...] = (
         "gpu_types": (),
         "scaling": "Managed BigQuery slots (no VM provisioning)",
         "submitter": "scale_forecasting.engines.bigquery_engine",
-        "summary": "Zero-copy in-warehouse SQL execution for arima_plus and timesfm.",
+        "summary": (
+            "Zero-copy in-warehouse SQL execution for arima_plus "
+            "(ARIMA_PLUS / ARIMA_PLUS_XREG) and timesfm (AI.FORECAST)."
+        ),
     },
 )
 
@@ -291,7 +297,7 @@ _ENV_VARS_DOC: tuple[tuple[str, bool, str, str], ...] = (
         "SF_REGISTRY_DATASET_ID",
         False,
         "<SF_DATASET_ID>",
-        "Optional separate BigQuery dataset for the 5 registry tables and 5 views.",
+        "Optional separate BigQuery dataset for the 5 registry tables and 11 views.",
     ),
     (
         "SF_REGION",
@@ -487,6 +493,15 @@ _VARIANT_SYNTAX_ROWS: tuple[tuple[str, str], ...] = (
             "Enable similarity-clustered global pooling (`@similarity_global`, injecting "
             "`__similarity_cluster_id__`) or similarity-driven cold-start donor transfer "
             "(`@similarity_cold_start`, `cold_start_matching = 'similarity'`)."
+        ),
+    ),
+    (
+        "`arima_plus_xreg` / `arima_plus@xreg` · `bq_timesfm`",
+        (
+            "Explicit BigQuery ML `ARIMA_PLUS_XREG` covariate alias (pins `arima_plus` to "
+            "univariate `ARIMA_PLUS` when both are listed together; `arima_plus` alone also "
+            "upgrades automatically to `ARIMA_PLUS_XREG` when `future_covariates` are configured) "
+            "and explicit BigQuery `AI.FORECAST` alias (`bq_timesfm` -> `timesfm`)."
         ),
     ),
 )
@@ -1093,7 +1108,7 @@ def render_skill_catalog_reference(repo_root: Path | None = None) -> str:
             "| :--- | :--- | :--- | :--- |",
             (
                 "| `core` (base) | `pip install scale-forecasting` | `pydantic`, `pandas`, "
-                "`statsmodels`, `sklearn`, `optuna` | Pure offline layer: 14 core models, "
+                "`statsmodels`, `sklearn`, `optuna` | Pure offline layer: 15 core models, "
                 "21 metrics, backtesting, ensembling, reconciliation, playground, dry-run, "
                 "MCP server |"
             ),
@@ -1122,8 +1137,9 @@ def render_skill_catalog_reference(repo_root: Path | None = None) -> str:
             "| Surface | Canonical Names | Description |",
             "| :--- | :--- | :--- |",
             (
-                f"| **Source Tables (4)** | {src_tables_inline}, `source_series_wide_native`, "
-                "`source_series_hierarchical_native` | Input time-series panels (Apache Iceberg "
+                f"| **Source Tables (4)** | {src_tables_inline}, "
+                "`source_series_covariates_iceberg`, `source_series_covariates_native` | "
+                "Input time-series panels (Apache Iceberg "
                 "on GCS via BigLake + native BigQuery tables). |"
             ),
             (
@@ -1133,8 +1149,9 @@ def render_skill_catalog_reference(repo_root: Path | None = None) -> str:
             ),
             (
                 f"| **Analytical SQL Views ({len(VIEW_NAMES)})** | {views_inline} | "
-                "Deduplicated leaderboards, comparable cohort rankings, backtest fold coverage, "
-                "run time ledger (`overhead_seconds >= 0`), and current job state. |"
+                "Self-documenting leaderboards, comparable cohort rankings, backtest fold "
+                "coverage, run time & job ledgers, FVA waterfall, horizon decay, Trigg bias & "
+                "exceptions, anomaly flags, feature attributions, and executive S&OP summary. |"
             ),
             "",
             "---",
@@ -1340,7 +1357,7 @@ def render_skill_execution_paths_reference() -> str:
             "# Run any installed Python model on synthetic panel data with 3-fold backtesting",
             "python -m scale_forecasting.playground --model holtwinters --horizon 14 --backtest",
             "",
-            "# Validate a RunConfig, compute deterministic run_id, and estimate workload offline",
+            "# Validate RunConfig, compute deterministic run_id, and estimate workload/cost",
             "python -m scale_forecasting.main --config configs/ensemble_demo.json --dry-run",
             "```",
             "",
@@ -1350,7 +1367,8 @@ def render_skill_execution_paths_reference() -> str:
             "from scale_forecasting import Forecaster",
             "",
             'f = Forecaster.from_file("configs/ensemble_demo.json")',
-            "dry = f.dry_run()          # DryRunResult(run_id, fanout, python_models, bq_models)",
+            "dry = f.dry_run()          # DryRunResult(run_id, fanout, duration_estimate, ...)",
+            "est = f.predict_duration() # DurationEstimate(total_p50_minutes, estimated_usd, ...)",
             "dag_nodes = f.dag()        # Planned per-family DagNode tuple",
             "```",
             "",
@@ -1393,7 +1411,8 @@ def render_skill_execution_paths_reference() -> str:
             "# Filter config to models whose optional Python packages are installed locally",
             (
                 "python -m scale_forecasting.main "
-                "--config configs/all_models.json --ignore-unavailable-models --dry-run"
+                "--config configs/smokes/21_full_catalogue.json "
+                "--ignore-unavailable-models --dry-run"
             ),
             "```",
             "",
@@ -1419,7 +1438,7 @@ def render_skill_execution_paths_reference() -> str:
             "```bash",
             (
                 "python -m scale_forecasting.submit "
-                "--config configs/example_config.json --family statistical"
+                "--config configs/smokes/01_serverless_cpu.json --family statistical"
             ),
             (
                 "python -m scale_forecasting.ray_submit "
@@ -1427,11 +1446,11 @@ def render_skill_execution_paths_reference() -> str:
             ),
             (
                 "python -m scale_forecasting.vertex_submit "
-                "--config configs/vertex_demo.json --family ml"
+                "--config configs/smokes/38_vertex_custom_job.json --family ml"
             ),
             (
                 "python -m scale_forecasting.gce_submit "
-                "--config configs/gce_demo.json --family statistical"
+                "--config configs/smokes/39_gce_single_vm.json --family statistical"
             ),
             (
                 "python -m scale_forecasting.gke_submit "
@@ -1439,7 +1458,7 @@ def render_skill_execution_paths_reference() -> str:
             ),
             (
                 "python -m scale_forecasting.automl_submit "
-                "--config configs/automl_demo.json --family automl"
+                "--config configs/smokes/42_vertex_automl_tabular_workflow.json --family automl"
             ),
             "python -m scale_forecasting.ensemble_run --config configs/ensemble_demo.json",
             "```",
@@ -1568,6 +1587,13 @@ def render_skill_execution_paths_reference() -> str:
                 "`f.evolve(target='ensemble')` / `f.evolve(target='similarity_kernel')` / "
                 "`Forecaster.evolve(from_run_ids=[...], target='ensemble')` |"
             ),
+            (
+                "| **Knowledge Catalog & Stateful BigQuery `DataAgent` (`bq_agent`)** | "
+                "`python -m scale_forecasting.bq_agent --dataset scale_forecasting --ensure` / "
+                '`--ask "Which model won on WAPE and why?"` | '
+                '`Forecaster.ensure_bq_agent()` / `f.ask("...")` / `res.ask("...")` / '
+                '`f.sop_summary_df()` / `Registry.ask("...")` |'
+            ),
             "",
             "---",
             "",
@@ -1582,7 +1608,8 @@ def render_skill_execution_paths_reference() -> str:
             "| :--- | :--- | :--- |",
             (
                 "| `init` | `python -m scale_forecasting.registry.ops init` | "
-                "Idempotently create the 5 registry tables and 5 analytical SQL views. |"
+                "Idempotently create the 5 registry tables and 11 analytical SQL views, and "
+                "sync missing column/table descriptions. |"
             ),
             (
                 "| `doctor` | `python -m scale_forecasting.registry.ops doctor` | "
@@ -1612,13 +1639,14 @@ def render_skill_execution_paths_reference() -> str:
             ),
             (
                 "| `snapshot` | "
-                "`python -m scale_forecasting.registry.ops snapshot --suffix <tag> [--yes]` | "
+                "`python -m scale_forecasting.registry.ops snapshot <tag> "
+                "[--into <dataset>] [--expiration-days <days>]` | "
                 "Create expirable BigQuery table snapshots of all 5 registry tables. |"
             ),
             (
                 "| `export` | "
                 "`python -m scale_forecasting.registry.ops export "
-                "--Dest gs://... [--format PARQUET\\|JSON] [--yes]` | "
+                "gs://... [--format PARQUET\\|JSON]` | "
                 "Export registry tables to Cloud Storage in Parquet or newline-delimited JSON. |"
             ),
         ]
@@ -1640,7 +1668,8 @@ def render_llms_txt() -> str:
                 "`vertex_automl`, `bigquery`), rolling-origin backtesting, Optuna HPO, "
                 "conformal/quantile calibration (`conformal`, `aci`, `aci_normalized`), FPP3 "
                 "spatial/temporal/cross-temporal hierarchical reconciliation, and stacked "
-                "ensembling into a 5-table, 5-view BigQuery registry."
+                "ensembling into a self-documenting 5-table, 11-view BigQuery registry with "
+                "Knowledge Catalog and a stateful BigQuery Conversational Analytics `DataAgent`."
             ),
             "",
             "## Agent-First Surfaces (MCP, Skills & Schemas)",
@@ -1675,8 +1704,19 @@ def render_llms_txt() -> str:
                 "capabilities summary, and registry model."
             ),
             (
+                f"- [Visual System Walkthrough]({_SITE_BASE}/visual_architecture/): Progressive "
+                "9-level (Levels 0-8 + Persona Map) color-coded diagram tour mapped directly to "
+                "code, guides, notebooks, and tests."
+            ),
+            (
                 f"- [Getting Started]({_SITE_BASE}/getting_started/): 5-minute offline sandbox "
                 "(`pip install scale-forecasting`) to first cloud run."
+            ),
+            (
+                f"- [Forecaster Showcase]({_SITE_BASE}/showcase/): "
+                "End-to-end practitioner tour (`configs/forecaster_showcase.json`) from 5-second "
+                "local baseline to hybrid Spark + BigQuery `TimesFM`, governed S&OP views, and "
+                "multi-turn BigQuery `DataAgent` Q&A."
             ),
             (
                 f"- [Choosing a Runtime]({_SITE_BASE}/choosing_a_runtime/): Decision flow and fit "
@@ -1728,7 +1768,7 @@ def render_llms_txt() -> str:
             ),
             (
                 f"- [Time-Series Similarity & Merchandising]"
-                f"({_SITE_BASE}/time_series_similarity/): "
+                f"({_SITE_BASE}/api/similarity/): "
                 "7-lens mathematical similarity (`hybrid`, `physics_attractor`, `spectral_phase`, "
                 "`elastic_dtw`, `minirocket`, `structural_signature`, `foundation_latent`), "
                 "multi-modal text/attribute/hierarchy fusion, Day-0 to Day-14 cold-start donor "
@@ -1737,7 +1777,7 @@ def render_llms_txt() -> str:
             ),
             (
                 f"- [Temporal & Cross-Temporal Reconciliation]"
-                f"({_SITE_BASE}/temporal_reconciliation_reference/): Mode 1 spatial (`BottomUp`, "
+                f"({_SITE_BASE}/hierarchical_forecasting/): Mode 1 spatial (`BottomUp`, "
                 "`WLS-Struct`, `MinT-Shrink`, `MinT-NonNeg`), Mode 2 temporal (`THieF`), and Mode "
                 "3 cross-temporal (`cross_temporal_mint`) coherence plus compositional simplex "
                 "(`@transform_clr`, `@transform_ilr`)."
@@ -1792,7 +1832,8 @@ def render_llms_txt() -> str:
             ),
             (
                 f"- [Output Schemas & Views]({_SITE_BASE}/output_schemas/): DDL and query "
-                "recipes for the 5 registry tables and 5 analytical views."
+                "recipes for the 5 registry tables, 11 self-documenting analytical views, and "
+                "Knowledge Catalog / BigQuery DataAgent."
             ),
             (
                 f"- [Operations & Surgical Repair]({_SITE_BASE}/operations/): Probing, settling, "
@@ -1800,7 +1841,7 @@ def render_llms_txt() -> str:
             ),
             (
                 f"- [Live Validation Ledger]({_SITE_BASE}/validation/): Proven `run_id` records "
-                "across 42 smokes, 20 demo configs, and 12 notebooks."
+                "across 42 smokes, 21 demo configs, and 13 notebooks."
             ),
             "",
         ]
@@ -1829,6 +1870,237 @@ def render_llms_full_txt(repo_root: Path | None = None) -> str:
     return "\n".join(parts)
 
 
+_VISUAL_INVENTORY_BEGIN = "<!-- BEGIN AUTO-SYNCED VISUAL INVENTORY -->"
+_VISUAL_INVENTORY_END = "<!-- END AUTO-SYNCED VISUAL INVENTORY -->"
+
+
+def _visual_inventory_counts(repo_root: Path | None = None) -> dict[str, int]:
+    """Collect live repository counts via Python reflection for ``docs/visual_architecture.md``."""
+    from .bq_agent.glossary import GLOSSARY_TERMS
+    from .bq_agent.golden_queries import build_golden_queries
+    from .config import VALID_VARIANT_TAGS
+    from .mcp import McpServer
+    from .registry.metadata import COLUMN_DESCRIPTIONS, TABLE_DESCRIPTIONS, VIEW_DESCRIPTIONS
+    from .similarity import VALID_SIMILARITY_METHODS
+
+    root = repo_root or _default_repo_root()
+    fam_counts: dict[str, int] = dict.fromkeys(
+        ("statistical", "ml", "deep_learning", "automl", "native"), 0
+    )
+    for model_name in list_models():
+        fam = get_model(model_name).family
+        fam_counts[fam] = fam_counts.get(fam, 0) + 1
+
+    n_metrics = len(METRIC_NAMES)
+    n_interval = sum(1 for name in METRIC_NAMES if get_metric(name).needs_intervals)
+    srv = McpServer()
+    notebooks_dir = root / "notebooks"
+    smokes_dir = root / "configs" / "smokes"
+    configs_dir = root / "configs"
+    tf_mods_dir = root / "terraform" / "main" / "modules"
+
+    n_notebooks = len(list(notebooks_dir.glob("*.ipynb"))) if notebooks_dir.is_dir() else 13
+    n_smokes = len(list(smokes_dir.glob("*.json"))) if smokes_dir.is_dir() else 42
+    n_demos = (
+        len([p for p in configs_dir.glob("*.json") if p.name != "compute_fallback.json"])
+        if configs_dir.is_dir()
+        else 21
+    )
+    n_tf_mods = (
+        len([p for p in tf_mods_dir.iterdir() if p.is_dir()]) if tf_mods_dir.is_dir() else 12
+    )
+    return {
+        "n_models": len(list_models()),
+        "n_stat": fam_counts["statistical"],
+        "n_ml": fam_counts["ml"],
+        "n_dl": fam_counts["deep_learning"],
+        "n_automl": fam_counts["automl"],
+        "n_native": fam_counts["native"],
+        "n_metrics": n_metrics,
+        "n_point_metrics": n_metrics - n_interval,
+        "n_interval_metrics": n_interval,
+        "n_runtimes": len(RUNTIME_CATALOG),
+        "n_gpus": len(GPU_CATALOG),
+        "n_run_fields": len(RunConfig.model_fields),
+        "n_tiers": len(EXPOSURE_TIERS),
+        "n_scale_regimes": len(SCALE_REGIMES),
+        "n_dgps": len(BENCHMARK_SPECS),
+        "n_pub_bench": len(PUBLIC_BENCHMARK_SPECS),
+        "n_strategies": len(get_args(Strategy)),
+        "n_reconcile": len(RECONCILIATION_METHODS),
+        "n_variant_tags": len(VALID_VARIANT_TAGS),
+        "n_sim_lenses": len(VALID_SIMILARITY_METHODS),
+        "n_reg_tables": len(REGISTRY_TABLE_NAMES),
+        "n_views": len(VIEW_NAMES),
+        "n_core_views": len(CORE_VIEW_NAMES),
+        "n_diag_views": len(DIAGNOSTIC_VIEW_NAMES),
+        "n_meta_objs": len(TABLE_DESCRIPTIONS) + len(VIEW_DESCRIPTIONS),
+        "n_meta_cols": sum(len(cols) for cols in COLUMN_DESCRIPTIONS.values()),
+        "n_glossary": len(GLOSSARY_TERMS),
+        "n_golden": len(build_golden_queries("proj", "ds")),
+        "n_mcp_res": len(srv.list_resources()),
+        "n_mcp_tools": len(srv.list_tools()),
+        "n_extras": len(ALL_EXTRA_MODULES),
+        "n_notebooks": n_notebooks,
+        "n_smokes": n_smokes,
+        "n_demos": n_demos,
+        "n_tf_mods": n_tf_mods,
+    }
+
+
+def render_visual_architecture_inventory(repo_root: Path | None = None) -> str:
+    """Render the auto-synced inventory table embedded in ``docs/visual_architecture.md``."""
+    c = _visual_inventory_counts(repo_root)
+    src_blob = f"{_REPO_URL}/blob/main/src/scale_forecasting"
+    rows = [
+        _VISUAL_INVENTORY_BEGIN,
+        "| System Surface | Live Code Count & Breakdown | Canonical Source of Truth |",
+        "| :--- | :--- | :--- |",
+        (
+            f"| **Forecasting Models** | **{c['n_models']} models** across **5 families** "
+            f"(`{c['n_stat']}` `statistical`, `{c['n_ml']}` `ml`, `{c['n_dl']}` `deep_learning`, "
+            f"`{c['n_automl']}` `automl`, `{c['n_native']}` `native`) + "
+            f"**{c['n_variant_tags']} `@tag` modifiers** | "
+            f"[`models/__init__.py`]({src_blob}/models/__init__.py), "
+            f"[`config.py`]({src_blob}/config.py) |"
+        ),
+        (
+            f"| **Evaluation Metrics** | **{c['n_metrics']} metrics** (`{c['n_point_metrics']}` "
+            f"point accuracy + `{c['n_interval_metrics']}` prediction interval) | "
+            f"[`metrics/__init__.py`]({src_blob}/metrics/__init__.py) |"
+        ),
+        (
+            f"| **Cloud Runtimes & GPUs** | **{c['n_runtimes']} runtimes** (`spark`, `ray`, "
+            "`vertex`, `gce`, `gke`, `vertex_automl`, `bigquery`) · "
+            f"**{c['n_gpus']} GPU types** (`T4`, `L4`, `A100`, `A100_80GB`) | "
+            f"[`config.py`]({src_blob}/config.py), "
+            f"[`resources/catalog.py`]({src_blob}/resources/catalog.py) |"
+        ),
+        (
+            f"| **Config, Auto-Compiler & Benchmarks** | **{c['n_run_fields']} root `RunConfig` "
+            f"fields** · **{c['n_tiers']} exposure tiers** · **{c['n_scale_regimes']} scale "
+            f"regimes** · **{c['n_dgps']} synthetic DGPs + "
+            f"{c['n_pub_bench']} public benchmarks** | "
+            f"[`auto.py`]({src_blob}/auto.py), "
+            f"[`auto_policy.py`]({src_blob}/auto_policy.py), "
+            f"[`benchmarks.py`]({src_blob}/benchmarks.py) |"
+        ),
+        (
+            "| **Similarity, Ensembles & Coherence** | "
+            f"**{c['n_sim_lenses']} similarity lenses** · "
+            f"**{c['n_strategies']} ensemble strategies** · **{c['n_reconcile']} reconciliation "
+            "methods** (3-mode `THieF` & `cross_temporal_mint` + `clr`/`ilr` simplex) | "
+            f"[`similarity.py`]({src_blob}/similarity.py), "
+            f"[`ensembler.py`]({src_blob}/ensembler.py), "
+            f"[`temporal_reconciliation.py`]({src_blob}/temporal_reconciliation.py) |"
+        ),
+        (
+            f"| **Always-On BigQuery Registry & Views** | **{c['n_reg_tables']} native registry "
+            f"tables** · **{c['n_views']} always-created SQL views** (`{c['n_core_views']}` core + "
+            f"`{c['n_diag_views']}` diagnostic/S&OP) · `{c['n_meta_objs']}` object & "
+            f"`{c['n_meta_cols']}` column descriptions | "
+            f"[`registry/ddl.py`]({src_blob}/registry/ddl.py), "
+            f"[`registry/views.py`]({src_blob}/registry/views.py), "
+            f"[`registry/metadata.py`]({src_blob}/registry/metadata.py) |"
+        ),
+        (
+            "| **Opt-In Knowledge Catalog & `DataAgent`** | "
+            f"**{c['n_glossary']} Business Glossary terms** · `DataProfile` scans · "
+            f"**{c['n_golden']} Golden SQL queries** · **5 chat surfaces** | "
+            f"[`bq_agent/`]({_REPO_URL}/tree/main/src/scale_forecasting/bq_agent) |"
+        ),
+        (
+            "| **Forecaster Workbench & Solvers** | **6 Workbench pillars** · **7-Question "
+            "`assess()`** · **Single-SKU `ROP`/`SS` + 7 SciPy/HiGHS LP & MILP optimizers** · "
+            "**12-tab HTML/JSON report** | "
+            f"[`workbench.py`]({src_blob}/workbench.py), "
+            f"[`inventory_optimizer.py`]({src_blob}/inventory_optimizer.py), "
+            f"[`clearance_optimizer.py`]({src_blob}/clearance_optimizer.py) |"
+        ),
+        (
+            "| **AI Agent & MCP Ecosystem** | **6 generated agent files** · **1 portable "
+            f"`SKILL.md`** · **MCP server (`{c['n_mcp_res']}` resources, `{c['n_mcp_tools']}` "
+            "tools)** across 5 IDE/CLI clients | "
+            f"[`agent_surfaces.py`]({src_blob}/agent_surfaces.py), "
+            f"[`mcp.py`]({src_blob}/mcp.py) |"
+        ),
+        (
+            "| **Infrastructure, Notebooks & Validation** | "
+            f"**{c['n_tf_mods']} Terraform modules** "
+            f"· **{c['n_extras']} packaging extras** · **{c['n_notebooks']} notebooks** · "
+            f"**{c['n_smokes']} smoke + {c['n_demos']} demo configs** | "
+            f"[`terraform/`]({_REPO_URL}/tree/main/terraform), "
+            f"[`notebooks/`]({_REPO_URL}/tree/main/notebooks), "
+            f"[`configs/`]({_REPO_URL}/tree/main/configs) |"
+        ),
+        _VISUAL_INVENTORY_END,
+    ]
+    return "\n".join(rows)
+
+
+def sync_visual_architecture_text(text: str, repo_root: Path | None = None) -> str:
+    """Sync the live inventory table and Mermaid counts in ``docs/visual_architecture.md``."""
+    c = _visual_inventory_counts(repo_root)
+    inv_block = render_visual_architecture_inventory(repo_root)
+    updated = re.sub(
+        rf"{re.escape(_VISUAL_INVENTORY_BEGIN)}[\s\S]*?{re.escape(_VISUAL_INVENTORY_END)}",
+        lambda _: inv_block,
+        text,
+        count=1,
+    )
+    subs: tuple[tuple[str, str], ...] = (
+        (r"\(\d+ Models Total\)", f"({c['n_models']} Models Total)"),
+        (r"statistical \(\d+\)", f"statistical ({c['n_stat']})"),
+        (r"ml \(\d+\)", f"ml ({c['n_ml']})"),
+        (r"deep_learning \(\d+\)", f"deep_learning ({c['n_dl']})"),
+        (r"automl \(\d+\)", f"automl ({c['n_automl']})"),
+        (r"native \(\d+\)", f"native ({c['n_native']})"),
+        (r"Across \d+ Metrics", f"Across {c['n_metrics']} Metrics"),
+        (r"\d+ Ensemble Strategies", f"{c['n_strategies']} Ensemble Strategies"),
+        (
+            r"\(\d+ Strategies in ensembler\.py\)",
+            f"({c['n_strategies']} Strategies in ensembler.py)",
+        ),
+        (r"\d+ Reconciliation Methods", f"{c['n_reconcile']} Reconciliation Methods"),
+        (r"\d+ Composable @tag Modifiers", f"{c['n_variant_tags']} Composable @tag Modifiers"),
+        (r"All \d+ Registered Metrics", f"All {c['n_metrics']} Registered Metrics"),
+        (
+            r"\d+ Core Operational & Leaderboard Views",
+            f"{c['n_core_views']} Core Operational & Leaderboard Views",
+        ),
+        (
+            r"\d+ Diagnostic & Executive S&OP Views",
+            f"{c['n_diag_views']} Diagnostic & Executive S&OP Views",
+        ),
+        (r"\d+ Domain Terms", f"{c['n_glossary']} Domain Terms"),
+        (
+            r"\d+ Parameterized Golden SQL Queries",
+            f"{c['n_golden']} Parameterized Golden SQL Queries",
+        ),
+        (r"MCP Tool #\d+", f"MCP Tool #{c['n_mcp_tools']}"),
+        (
+            r"\d+ Resources, \d+ Tools",
+            f"{c['n_mcp_res']} Resources, {c['n_mcp_tools']} Tools",
+        ),
+        (r"\d+ Terraform Modules", f"{c['n_tf_mods']} Terraform Modules"),
+        (r"\d+ Packaging Extras", f"{c['n_extras']} Packaging Extras"),
+        (r"\d+-Smoke Live Suite", f"{c['n_smokes']}-Smoke Live Suite"),
+        (
+            r"\d+ Models · \d+ Metrics · \d+ Ensembles",
+            f"{c['n_models']} Models · {c['n_metrics']} Metrics · {c['n_strategies']} Ensembles",
+        ),
+        (r"\d+ Glossary Terms", f"{c['n_glossary']} Glossary Terms"),
+        (r"\d+ Golden SQL", f"{c['n_golden']} Golden SQL"),
+        (
+            r"\d+ Registry Tables · \d+ Always-On Views",
+            f"{c['n_reg_tables']} Registry Tables · {c['n_views']} Always-On Views",
+        ),
+    )
+    for pattern, repl in subs:
+        updated = re.sub(pattern, repl, updated)
+    return updated
+
+
 def expected_agent_surface_files(repo_root: Path | None = None) -> dict[Path, str]:
     """Return ``{path: expected_content}`` for all 6 code-generated agent files."""
     root = repo_root or _default_repo_root()
@@ -1844,13 +2116,20 @@ def expected_agent_surface_files(repo_root: Path | None = None) -> dict[Path, st
 
 
 def write_agent_surfaces(repo_root: Path | None = None) -> list[Path]:
-    """Write all generated agent surface files to disk and return their paths."""
-    expected = expected_agent_surface_files(repo_root)
+    """Write all generated agent surface files to disk and sync ``docs/visual_architecture.md``."""
+    root = repo_root or _default_repo_root()
+    expected = expected_agent_surface_files(root)
     written: list[Path] = []
     for path, content in expected.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
         written.append(path)
+    visual_path = root / "docs" / "visual_architecture.md"
+    if visual_path.is_file():
+        raw = visual_path.read_text(encoding="utf-8")
+        synced = sync_visual_architecture_text(raw, root)
+        if synced != raw:
+            visual_path.write_text(synced, encoding="utf-8")
     return written
 
 
@@ -1868,6 +2147,18 @@ def check_agent_surfaces(repo_root: Path | None = None) -> list[str]:
         if actual != content:
             drifted.append(
                 f"{rel}: out of sync with canonical code declarations (run `make agent-surfaces`)"
+            )
+    visual_path = root / "docs" / "visual_architecture.md"
+    if visual_path.is_file():
+        actual_visual = visual_path.read_text(encoding="utf-8")
+        if (
+            _VISUAL_INVENTORY_BEGIN not in actual_visual
+            or _VISUAL_INVENTORY_END not in actual_visual
+            or actual_visual != sync_visual_architecture_text(actual_visual, root)
+        ):
+            drifted.append(
+                "docs/visual_architecture.md: out of sync with canonical code declarations "
+                "(run `make agent-surfaces`)"
             )
     return drifted
 
@@ -2007,17 +2298,24 @@ def bump_version(
 def render_release_notes(version: str, repo_root: Path | None = None) -> str:
     """Render human-first GitHub Release notes for ``version`` from ``CHANGELOG.md``."""
     ver = version.strip().lstrip("v")
+    base_ver = re.sub(r"rc\d+$", "", ver)
     root = repo_root or _default_repo_root()
     changelog_path = root / "CHANGELOG.md"
+    if not changelog_path.is_file() and repo_root is None:
+        cwd_changelog = Path.cwd() / "CHANGELOG.md"
+        if cwd_changelog.is_file():
+            changelog_path = cwd_changelog
     section_body = ""
     if changelog_path.is_file():
         text = changelog_path.read_text(encoding="utf-8")
-        pattern = re.compile(
-            rf"(?ms)^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
-        )
-        m = pattern.search(text)
-        if m:
-            section_body = m.group(1).strip().rstrip("-").strip()
+        for candidate in (ver, base_ver):
+            pattern = re.compile(
+                rf"(?ms)^## \[{re.escape(candidate)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+            )
+            m = pattern.search(text)
+            if m:
+                section_body = m.group(1).strip().rstrip("-").strip()
+                break
 
     if not section_body:
         section_body = f"Release `v{ver}` of `scale-forecasting`."
@@ -2043,7 +2341,7 @@ def render_release_notes(version: str, repo_root: Path | None = None) -> str:
         "",
         "```bash",
         (
-            "# Core offline package (playground, 14 statistical/ML models, "
+            "# Core offline package (playground, 15 statistical/ML models, "
             "21 metrics, Auto-Forecaster, MCP server)"
         ),
         f'pip install --upgrade "scale-forecasting=={ver}"',

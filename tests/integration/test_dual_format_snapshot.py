@@ -31,9 +31,9 @@ It is out of scope for this driver-local test.
 Skipped unless ``SF_PROJECT_ID`` (+ ADC) is set (see ``tests/conftest.py``). The Iceberg variant
 also needs ``SF_CONNECTION`` + ``SF_WAREHOUSE_URI``. Run manually::
 
-    SF_PROJECT_ID=statmike-scale-forecasting \\
-    SF_CONNECTION=statmike-scale-forecasting.us-central1.sf-iceberg \\
-    SF_WAREHOUSE_URI=gs://statmike-scale-forecasting-warehouse/warehouse \\
+    SF_PROJECT_ID=your-gcp-project-id \\
+    SF_CONNECTION=your-gcp-project-id.us-central1.sf-iceberg \\
+    SF_WAREHOUSE_URI=gs://your-gcp-project-id-warehouse/warehouse \\
     SF_DATASET_ID=scale_forecasting \\
         uv run pytest -m gcp tests/integration/test_dual_format_snapshot.py
 

@@ -116,9 +116,10 @@ uv sync                                                          # core + dev gr
 uv run python -m ipykernel install --user --name scale-forecasting --display-name "scale-forecasting (uv)"
 ```
 
-Three notebooks need **no** cluster and run locally or read-only: `00_model_playground.ipynb` (pure
-`worker.run_cell` / `run_panel_model`), `09_custom_models_and_metrics.ipynb` (custom 1-file plugins), and
-`10_registry_operations_and_scale.ipynb` (registry doctor, live probes, and a cross-platform review of every completed run in the registry, needing only the `SF_*` env + ADC). The workflow notebooks `01`–`08` configure, explain, submit, live-monitor (`forecaster.run_live()`), and review runs across BigQuery, GCE, Vertex AI, GKE, Vertex AI AutoML, Spark, and Ray.
+Five notebooks need **no** cluster and run locally or read-only: `00_model_playground.ipynb` (pure
+`worker.run_cell` / `run_panel_model` + offline `.sop_summary_df()` / `.ask()`), `09_custom_models_and_metrics.ipynb` (custom 1-file plugins),
+`11_auto_forecaster_and_autofocus.ipynb` (Glass-Box Auto-Forecaster, `autofocus`, and evolutionary search),
+`10_registry_operations_and_scale.ipynb` (registry doctor, live probes, and a cross-platform review of every completed run in the registry, needing only the `SF_*` env + ADC), and `12_conversational_analytics_and_knowledge_catalog.ipynb` (the 11 self-documenting SQL views, **Knowledge Catalog** Business Glossary & DataProfile scans, and stateful multi-turn BigQuery `DataAgent` Q&A with safe `probe_bq_agent()` check-and-run). The workflow notebooks `01`–`08` configure, explain, submit, live-monitor (`forecaster.run_live()`), and review runs across BigQuery, GCE, Vertex AI, GKE, Vertex AI AutoML, Spark, and Ray.
 
 **Python-version note.** The project pins Python **3.11** on every surface (why: Vertex Ray
 client↔cluster parity and the Dataproc packed-venv — see [version_matrix.md](./version_matrix.md)).
@@ -129,8 +130,9 @@ the runtime template Terraform ships, see [notebook_runtimes.md](./notebook_runt
 
 ## 1. Check the config offline first
 
-`--dry-run` resolves the config, resolves the `run_id`, and estimates the workload without touching
-GCP. Always cheap, always safe:
+`--dry-run` resolves the config, resolves the `run_id`, estimates the workload, and prints an
+approximate wall-clock (`p50`/`p90`) and cloud cost estimate (`not a quote`) without touching GCP.
+Always cheap, always safe:
 
 ```bash
 python -m scale_forecasting.main --config configs/explode_demo.json --dry-run
@@ -163,17 +165,20 @@ feasibility: 1000 series x 4 models = 4000 cells
   30 series get no folds at all: they are still fit and forecast, but they contribute nothing
   to any leaderboard (see v_backtest_coverage)
   min_train=180 is within budget: up to 316 still keeps 90% of series at full folds
+  estimate (approx, not a quote): p50=4.2m p90=6.1m | ~est_cost=$0.38 USD (bottleneck=statistical, median_obs=365)
 ```
 
-Read it as three answers. **Cost:** "3.862 whole-history fits per cell" is the honest multiplier on
+Read it as three answers plus a live-calibrated cost preview. **Cost:** "3.862 whole-history fits per cell" is the honest multiplier on
 your compute bill — a three-fold backtest is not 3× a plain run, it is however much the shrinking
 training windows add up to, and the number is derived from the same `make_folds` the workers use, so
 it cannot drift from what actually runs. **Coverage:** the fold histogram is the population you will
 be able to compare models on; a large `UNSCORED` cohort means a leaderboard built from a fraction of
-the fleet. **The knob:** the last line names the largest `min_train` that still brings 90% of series
+the fleet. **The knob:** the `min_train` line names the largest `min_train` that still brings 90% of series
 to full folds, or tells you that no value of `min_train` can and the fold count itself has to come
 down. Changing `min_train` changes the config digest and therefore the `run_id`, which the line says
-out loud.
+out loud. Finally, the `estimate` line recalibrates `forecaster.predict_duration()` against the
+measured series count, median history length, and a zero-cost BigQuery dry-run byte scan when
+`native` SQL models are included (see [cost_estimates.md](./cost_estimates.md)).
 
 `--feasibility` implies `--dry-run` — a flag whose name promises a report can never be the thing that
 launches a run. If the panel can't be read (no credentials, table missing), it degrades to one line
@@ -491,7 +496,7 @@ reg.drop_run("abc123", yes=True)
 
 | Verb | What it does |
 |------|--------------|
-| `init` | Create this registry's five tables + five views (idempotent). Point `SF_REGISTRY_DATASET_ID` at a fresh dataset and this stands up a second registry. Does **not** touch the source panel. |
+| `init` | Create this registry's five tables + eleven analytical SQL views (idempotent) and backfill any missing or outdated table, view, and column `OPTIONS(description='...')` onto pre-existing registries. Point `SF_REGISTRY_DATASET_ID` at a fresh dataset and this stands up a second registry. Does **not** touch the source panel. |
 | `doctor` | Read-only report: per-table row counts, runs still marked `RUNNING`, and artifact prefixes with no `run_registry` row. Touches nothing. |
 | `close-runs` | Finalize abandoned `RUNNING` headers to the status their own job rows already imply. Deletes nothing. Names no runs = every stuck header. |
 | `drop-run` | Delete named run(s) from every tier — GCS artifacts, BQML `sf_model_*` objects, then registry rows. Takes as many ids as you like. |
@@ -601,3 +606,4 @@ Two things you won't find here:
 | `python -m scale_forecasting.ensemble_run --config C [--run-id R] [--strategies …]` | Re-ensemble a completed run. |
 | `python -m scale_forecasting.playground --model M [--backtest]` | Run one model on sample data, offline (no GCP). |
 | `python -m scale_forecasting.registry.ops <verb>` | Manage the registry — `init` / `doctor` / `close-runs` / `drop-run` / `sweep-orphans` / `reap-clusters` / `snapshot` / `export`. |
+| `python -m scale_forecasting.bq_agent [--probe] [--ensure-agent] [--ask "..."]` | Check readiness (`--probe`), provision/refresh **Knowledge Catalog** Business Glossary terms, DataProfile scans, and the stateful BigQuery Conversational Analytics Agent (`sf-registry-<dataset>`), or ask multi-turn natural-language forecasting questions over the registry. See [Agent, MCP & BigQuery DataAgent guide](./agent_and_mcp_guide.md#51-live-verified-multi-turn--domain-qa-gallery). |

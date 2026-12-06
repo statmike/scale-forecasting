@@ -1,10 +1,11 @@
 """Built-in Model Context Protocol (MCP) server for `scale-forecasting` over `stdio`.
 
 Exposes the platform's configuration schema, canonical catalogs (37 models, 21 metrics, 7 runtimes,
-4 GPU types, 13 extras, 5 views, 62 shipped configs), environment readiness probe, offline model
+4 GPU types, 13 extras, 11 views, 63 shipped configs), environment readiness probe, offline model
 playground, `RunConfig` validator and DAG planner, Airflow DAG emitter, and live BigQuery registry
-inspection/review/repair tools to any MCP-compatible AI coding agent (Google Antigravity `agy` CLI
-& IDE, Claude Code, Cursor, VS Code GitHub Copilot, Windsurf, OpenAI Codex CLI).
+inspection/review/repair/conversational analytics tools to any MCP-compatible AI coding agent
+(Google Antigravity `agy` CLI & IDE, Claude Code, Cursor, VS Code GitHub Copilot, Windsurf, OpenAI
+Codex CLI).
 
 Zero extra dependencies are required: the server runs on a bare ``pip install scale-forecasting``
 core installation using the Python standard library and Pydantic. Tools that query or mutate Google
@@ -56,8 +57,9 @@ from .metrics import METRIC_NAMES, get_metric
 from .models import get_model, list_models
 from .registry.ddl import REGISTRY_TABLE_NAMES, SOURCE_TABLE_NAMES
 from .registry.ids import make_run_id
+from .registry.metadata import TABLE_DESCRIPTIONS, VIEW_DESCRIPTIONS
 from .registry.reads import RECENT_RUNS_COLUMNS
-from .registry.views import VIEW_NAMES
+from .registry.views import CORE_VIEW_NAMES, DIAGNOSTIC_VIEW_NAMES, VIEW_NAMES
 
 __all__ = [
     "MCP_PROTOCOL_VERSION",
@@ -203,6 +205,10 @@ def _build_views_catalog() -> dict[str, Any]:
         ],
         "registry_tables": list(REGISTRY_TABLE_NAMES),
         "analytical_views": list(VIEW_NAMES),
+        "core_views": list(CORE_VIEW_NAMES),
+        "diagnostic_views": list(DIAGNOSTIC_VIEW_NAMES),
+        "table_descriptions": dict(TABLE_DESCRIPTIONS),
+        "view_descriptions": dict(VIEW_DESCRIPTIONS),
         "recent_runs_columns": list(RECENT_RUNS_COLUMNS),
     }
 
@@ -260,9 +266,9 @@ class McpServer:
             },
             {
                 "uri": "forecast://catalog/configs",
-                "name": "Shipped Demo & Smoke Configurations (62 Configs)",
+                "name": "Shipped Demo & Smoke Configurations (63 Configs)",
                 "description": (
-                    "All 20 root demo configs and 42 smoke configs with run_ids and models."
+                    "All 21 root demo configs and 42 smoke configs with run_ids and models."
                 ),
                 "mimeType": "application/json",
             },
@@ -270,7 +276,7 @@ class McpServer:
                 "uri": "forecast://catalog/views",
                 "name": "BigQuery Source Tables, Registry Tables & Views",
                 "description": (
-                    "The 4 source tables, 5 registry tables, and 5 analytical SQL views."
+                    "The 4 source tables, 5 registry tables, and 11 analytical SQL views."
                 ),
                 "mimeType": "application/json",
             },
@@ -313,7 +319,7 @@ class McpServer:
         }
 
     def list_tools(self) -> list[dict[str, Any]]:
-        """Return the 13 MCP tools exposed by this server."""
+        """Return the 14 MCP tools exposed by this server."""
         from .benchmarks import list_benchmarks
 
         return [
@@ -335,7 +341,7 @@ class McpServer:
                 "name": "list_catalog",
                 "description": (
                     "Query the canonical catalogs of models (37), metrics (21), runtimes (7), "
-                    "GPUs (4), dependency extras (13), BigQuery views (5), shipped configs (62), "
+                    "GPUs (4), dependency extras (13), BigQuery views (11), shipped configs (63), "
                     "synthetic DGP benchmarks (20), or Auto-Forecaster exposure tiers & scale "
                     "regimes."
                 ),
@@ -405,7 +411,8 @@ class McpServer:
                 "name": "validate_and_dry_run",
                 "description": (
                     "Validate a RunConfig (dict, JSON string, or file path) offline, compute its "
-                    "deterministic content-addressed run_id, estimate cell/fit workload, resolve "
+                    "deterministic content-addressed run_id, estimate cell/fit workload and "
+                    "approximate wall-clock/USD duration_estimate (not a quote), resolve "
                     "per-family compute placement and DAG nodes, and check whether any requested "
                     "models require an uninstalled optional extra."
                 ),
@@ -754,11 +761,12 @@ class McpServer:
                 "name": "plan_execution",
                 "description": (
                     "Plan or emit execution artifacts across the platform's execution paths: "
-                    "'dry_run' (offline plan + CLI/gcloud launch commands + idempotency check when "
-                    "SF_* is configured), 'emit_airflow' (render Cloud Composer 3 / Airflow DAG "
-                    "Python source offline), 'feasibility' (query live BigQuery series lengths vs. "
-                    "backtest geometry), 'quota' (query regional CPU/GPU quota meters), or "
-                    "'stage_only' (upload config + code archive to GCS; requires --allow-launch)."
+                    "'dry_run' (offline plan + duration/cost estimate + CLI/gcloud launch commands "
+                    "+ idempotency check when SF_* is configured), 'emit_airflow' (render Cloud "
+                    "Composer 3 / Airflow DAG Python source offline), 'feasibility' (query live "
+                    "BigQuery series lengths vs. backtest geometry + live-calibrated duration/cost "
+                    "estimate), 'quota' (query regional CPU/GPU quota meters), or 'stage_only' "
+                    "(upload config + code archive to GCS; requires --allow-launch)."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -1963,6 +1971,111 @@ class McpServer:
                     "additionalProperties": False,
                 },
             },
+            {
+                "name": "ask_forecast_registry",
+                "description": (
+                    "Ask a natural-language forecasting, diagnostic, FVA, horizon-decay, "
+                    "anomaly, feature-attribution, or S&OP rollup question against either a "
+                    "stateful BigQuery Conversational Analytics DataAgent (backed by Knowledge "
+                    "Catalog glossary & the 11 registry SQL views) or an offline Playground run."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "question": {
+                            "type": "string",
+                            "description": (
+                                "Natural-language question about forecast runs (required except "
+                                "when mode='probe' or mode='ensure')."
+                            ),
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": [
+                                "auto",
+                                "bigquery_agent",
+                                "offline_playground",
+                                "offline",
+                                "probe",
+                                "ensure",
+                            ],
+                            "default": "auto",
+                            "description": (
+                                "'bigquery_agent' queries the stateful BigQuery DataAgent; "
+                                "'offline_playground' (or 'offline') runs offline on synthetic "
+                                "panel data; 'probe' checks Conversational Analytics & Knowledge "
+                                "Catalog API readiness without raising; 'ensure' provisions or "
+                                "refreshes the BigQuery DataAgent & Knowledge Catalog glossary; "
+                                "'auto' selects BigQuery when ready, else offline_playground."
+                            ),
+                        },
+                        "run_id": {
+                            "type": "string",
+                            "default": "latest",
+                            "description": (
+                                "Target run_id ('latest' for newest COMPLETED run, 'all' for "
+                                "cross-run queries, or an exact/prefix run_id)."
+                            ),
+                        },
+                        "project_id": {
+                            "type": "string",
+                            "description": "Optional GCP project ID override.",
+                        },
+                        "dataset_id": {
+                            "type": "string",
+                            "description": "Optional BigQuery registry dataset ID override.",
+                        },
+                        "conversation_id": {
+                            "type": "string",
+                            "description": "Optional conversation_id for stateful follow-up turns.",
+                        },
+                        "stateful": {
+                            "type": "boolean",
+                            "default": True,
+                            "description": "Persist multi-turn conversation state in BigQuery.",
+                        },
+                        "auto_ensure_agent": {
+                            "type": "boolean",
+                            "default": True,
+                            "description": (
+                                "Provision/refresh the BigQuery DataAgent automatically if needed."
+                            ),
+                        },
+                        "sync_glossary": {
+                            "type": "boolean",
+                            "default": True,
+                            "description": (
+                                "Sync the 44 Knowledge Catalog Business Glossary terms when "
+                                "mode='ensure'."
+                            ),
+                        },
+                        "run_scans": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": (
+                                "Trigger Knowledge Catalog DataProfile scan jobs on physical "
+                                "tables when mode='ensure' (requires --allow-launch)."
+                            ),
+                        },
+                        "model": {
+                            "type": "string",
+                            "default": "holtwinters",
+                            "description": "Model name when mode='offline_playground'.",
+                        },
+                        "horizon": {
+                            "type": "integer",
+                            "default": 14,
+                            "description": "Forecast horizon when mode='offline_playground'.",
+                        },
+                        "n_series": {
+                            "type": "integer",
+                            "default": 3,
+                            "description": "Series count when mode='offline_playground'.",
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+            },
         ]
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -2073,6 +2186,8 @@ class McpServer:
             )
 
         if name == "validate_and_dry_run":
+            from .profiling.duration import predict_run_duration
+
             cfg = _parse_run_config_input(args["config"], self.repo_root)
             n_series = args.get("n_series")
             if n_series is not None:
@@ -2081,6 +2196,7 @@ class McpServer:
                 cfg = cfg.with_available_models()
             run_id = make_run_id(cfg)
             workload = estimate_workload(cfg)
+            duration_est = predict_run_duration(cfg)
             run_dag = plan_dag(cfg)
             nodes = dag_nodes(run_dag)
             by_family = group_models_by_family(cfg)
@@ -2109,6 +2225,7 @@ class McpServer:
                 "valid": True,
                 "run_id": run_id,
                 "workload": dataclasses.asdict(workload),
+                "duration_estimate": duration_est.to_dict(),
                 "families": {fam: list(ms) for fam, ms in by_family.items()},
                 "resolved_family_compute": resolved_families,
                 "dag_nodes": [dataclasses.asdict(n) for n in nodes],
@@ -2432,6 +2549,11 @@ class McpServer:
                     "python_models": plan.python_models,
                     "bq_models": plan.bq_models,
                     "fanout": dataclasses.asdict(plan.fanout),
+                    "duration_estimate": (
+                        plan.duration_estimate.to_dict()
+                        if plan.duration_estimate is not None
+                        else None
+                    ),
                     "staged": plan.staged,
                     "config_uri": plan.config_uri,
                     "idempotency": dataclasses.asdict(plan.idempotency),
@@ -2444,11 +2566,50 @@ class McpServer:
                 }
 
             if mode == "feasibility":
+                import contextlib
+                import re
+
+                from .profiling.duration import predict_run_duration
+
                 lines = launch_plan.feasibility_report(cfg)
+                parsed_n: int | None = None
+                parsed_obs: float | None = None
+                parsed_bq_bytes: int | None = None
+                byte_units = {
+                    "B": 1,
+                    "KiB": 1024,
+                    "MiB": 1024**2,
+                    "GiB": 1024**3,
+                    "TiB": 1024**4,
+                }
+                for line in lines:
+                    text = str(line)
+                    m_n = re.match(r"^feasibility:\s+(\d+)\s+series\b", text)
+                    if m_n:
+                        parsed_n = int(m_n.group(1))
+                    m_obs = re.search(r"median_obs=([0-9.]+)", text)
+                    if m_obs:
+                        parsed_obs = float(m_obs.group(1))
+                    m_bq = re.search(r"bq dry-run\s+([0-9.]+)\s*(B|KiB|MiB|GiB|TiB)\b", text)
+                    if m_bq:
+                        parsed_bq_bytes = round(float(m_bq.group(1)) * byte_units[m_bq.group(2)])
+                if (
+                    parsed_bq_bytes is None
+                    and parsed_n is not None
+                    and launch_plan.split_by_runtime(cfg)[1]
+                ):
+                    with contextlib.suppress(Exception):
+                        parsed_bq_bytes = launch_plan.dry_run_source_bytes(cfg)
                 return {
                     "mode": "feasibility",
                     "run_id": make_run_id(cfg),
                     "report_lines": list(lines),
+                    "duration_estimate": predict_run_duration(
+                        cfg,
+                        n_series=parsed_n,
+                        median_n_obs=parsed_obs,
+                        bq_dry_run_bytes=parsed_bq_bytes,
+                    ).to_dict(),
                 }
 
             if mode == "quota":
@@ -3849,6 +4010,107 @@ class McpServer:
                     else None
                 ),
             }
+
+        if name == "ask_forecast_registry":
+            import os
+
+            req_mode = str(args.get("mode", "auto")).strip().lower()
+            proj_arg = args.get("project_id") or os.environ.get("SF_PROJECT_ID")
+            ds_arg = (
+                args.get("dataset_id")
+                or os.environ.get("SF_REGISTRY_DATASET_ID")
+                or os.environ.get("SF_DATASET_ID")
+            )
+            if req_mode == "probe":
+                from .bq_agent.probe import probe_bq_agent_access
+
+                return probe_bq_agent_access(
+                    project_id=str(proj_arg) if proj_arg else None,
+                    dataset_id=str(ds_arg) if ds_arg else None,
+                ).to_dict()
+
+            if req_mode == "ensure":
+                run_scans_flag = bool(args.get("run_scans", False))
+                if run_scans_flag and not self.allow_launch:
+                    return {
+                        "allowed": False,
+                        "mode": "ensure",
+                        "message": (
+                            "Launching Knowledge Catalog DataProfile scan jobs (`run_scans=True`) "
+                            "is locked by default. Start the MCP server with `--allow-launch` or "
+                            "call `mode='ensure'` with `run_scans=False`."
+                        ),
+                    }
+                from .bq_agent.client import ensure_registry_agent
+                from .errors import require_extra
+
+                require_extra("gcp", purpose="BigQuery Conversational Analytics Agent")
+                reg = ensure_registry_agent(
+                    project_id=str(proj_arg) if proj_arg else None,
+                    dataset_id=str(ds_arg) if ds_arg else None,
+                    sync_glossary=bool(args.get("sync_glossary", True)),
+                    run_scans=run_scans_flag,
+                )
+                return reg.to_dict()
+
+            question = str(args.get("question", "")).strip()
+            if not question:
+                raise ValueError("question must be a non-empty string")
+            conv_id = args.get("conversation_id")
+
+            eff_mode = "offline_playground" if req_mode == "offline" else req_mode
+            if eff_mode == "auto":
+                if proj_arg and probe_environment(self.repo_root)["extras"]["gcp"]["installed"]:
+                    from .bq_agent.probe import probe_bq_agent_access
+
+                    eff_mode = (
+                        "bigquery_agent"
+                        if probe_bq_agent_access(
+                            project_id=str(proj_arg),
+                            dataset_id=str(ds_arg) if ds_arg else None,
+                        ).ready
+                        else "offline_playground"
+                    )
+                else:
+                    eff_mode = "offline_playground"
+
+            if eff_mode == "offline_playground":
+                from . import playground
+                from .bq_agent.offline import ask_offline
+
+                model_name = str(args.get("model", "holtwinters"))
+                horizon = int(args.get("horizon", 14))
+                n_series = int(args.get("n_series", 3))
+                panel = playground.sample_data(n_series=max(1, n_series), with_exog=True)
+                bakeoff_models: list[str] = (
+                    ["naive_seasonal", model_name]
+                    if model_name != "naive_seasonal"
+                    else ["naive_seasonal", "holtwinters"]
+                )
+                bo = playground.bakeoff(data=panel, models=bakeoff_models, horizon=horizon)
+                resp = ask_offline(bo, question, conversation_id=conv_id)
+                return resp.to_dict()
+
+            if eff_mode == "bigquery_agent":
+                from .bq_agent.client import ask_registry
+                from .errors import require_extra
+
+                require_extra("gcp", purpose="BigQuery Conversational Analytics Agent")
+                resp = ask_registry(
+                    question,
+                    run_id=str(args.get("run_id", "latest")),
+                    conversation_id=conv_id,
+                    stateful=bool(args.get("stateful", True)),
+                    auto_ensure_agent=bool(args.get("auto_ensure_agent", True)),
+                    project_id=str(proj_arg) if proj_arg else None,
+                    dataset_id=str(ds_arg) if ds_arg else None,
+                )
+                return resp.to_dict()
+
+            raise ValueError(
+                f"Unknown ask_forecast_registry mode {req_mode!r}; expected "
+                "'auto', 'probe', 'ensure', 'bigquery_agent', 'offline', or 'offline_playground'."
+            )
 
         raise ValueError(f"Unknown tool: {name!r}")
 

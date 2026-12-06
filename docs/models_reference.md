@@ -1,49 +1,48 @@
 # Models & ensembles reference
 
-`scale-forecasting` ships **37 built-in forecasting models** (31 Python models, 4 Vertex AI AutoML models, and 2 BigQuery-native SQL models) alongside **9 ensemble blending and stacking strategies** and **9 hierarchical and temporal forecast reconciliation methods**. Every model implements the [`BaseModel`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/models/base_model.py) contract in its own module under [`src/scale_forecasting/models/`](https://github.com/statmike/scale-forecasting/tree/main/src/scale_forecasting/models) and registers itself at import time.
+`scale-forecasting` ships **37 built-in forecasting models** (31 Python models, 4 Vertex AI AutoML models, and 2 BigQuery-native SQL models) alongside **8 ensemble blending and stacking strategies**, **9 hierarchical and temporal forecast reconciliation methods**, and **31 composable `<model>@<tag>` variant modifiers**. Every model implements the [`BaseModel`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/models/base_model.py) contract in its own module under [`src/scale_forecasting/models/`](https://github.com/statmike/scale-forecasting/tree/main/src/scale_forecasting/models) and registers itself at import time.
 
 When a run is submitted, the orchestrator groups the requested models by **`family`** (`statistical`, `ml`, `deep_learning`, `automl`, and `native`) and routes each family to its designated compute runtime in parallel.
 
 ```mermaid
 flowchart TD
-    Base["BaseModel Contract (models/base_model.py)<br/>fit(y, X) · predict(horizon, X, quantiles) · fit_panel(panel, ...) · predict_panel(horizon, ...)<br/>feature_attributions · search_space(trial) · recondition(y, X)"]
+    Base["BaseModel Plugin Contract (base_model.py)<br/>fit / fit_panel · search_space · recondition · explain"]
 
-    subgraph Stat["1. Family: statistical (18 Python Models — Spark · Ray · Vertex · GCE · GKE)"]
-        S1["Baselines, Spectral & Intermittent (6)<br/>naive_mean · naive_seasonal · naive_drift · naive_moving_average · croston · fft"]
-        S2["Exponential Smoothing & Decomposition (7)<br/>theta · auto_theta · holtwinters · autoets · auto_ces · tbats · stl_bagging"]
-        S3["ARIMA, State-Space & Additive (5)<br/>auto_arima · sarimax · ucm · kalman · prophet"]
+    subgraph Stat["1. statistical (18 — CPU)"]
+        S1["Baselines & Intermittent (6)<br/>naive_mean · naive_seasonal · naive_drift<br/>naive_moving_average · croston · fft"]
+        S2["Smoothing & Decomp (7)<br/>theta · auto_theta · holtwinters<br/>autoets · auto_ces · tbats · stl_bagging"]
+        S3["ARIMA & State-Space (5)<br/>auto_arima · sarimax · ucm · kalman · prophet"]
         S1 --> S2 --> S3
     end
 
-    subgraph ML_DL["2 & 3. Tabular ML (5) & Deep Learning / Foundation (8)"]
-        M1["Family: ml (5 Python Models via _lag_forecaster.py)<br/>Recursive & Direct Lags + @monotone + TreeSHAP Explainability<br/>regression_lags · random_forest · lightgbm · xgboost · catboost"]
-        D1["Family: deep_learning — PyTorch Local, Global & @similarity_global (5)<br/>neuralprophet · tide · tft · tsmixer · patchtst"]
-        D2["Family: deep_learning — Zero-Shot Foundation Models (3)<br/>chronos_bolt · chronos2 · timesfm_torch"]
+    subgraph ML_DL["2–3. ml (5) & deep_learning (8)"]
+        M1["ml (5 — Trees & Linear)<br/>regression_lags · random_forest<br/>lightgbm · xgboost · catboost"]
+        D1["PyTorch Global/Hybrid (5)<br/>neuralprophet · tide · tft<br/>tsmixer · patchtst"]
+        D2["Open-Weight Foundation (3)<br/>chronos_bolt · chronos2 · timesfm_torch"]
         M1 --> D1 --> D2
     end
 
-    subgraph Managed["4. Managed Cloud Families: automl (4) & native (2)"]
-        A1["Family: automl (4 KFP v2 Pipelines on vertex_automl)<br/>vertex_l2l · vertex_tide · vertex_tft · vertex_seq2seq"]
-        N1["Family: native (2 Serverless SQL Models on bigquery)<br/>arima_plus / arima_plus_xreg · timesfm / bq_timesfm (AI.FORECAST)"]
+    subgraph Managed["4–5. automl (4) & native (2)"]
+        A1["automl (4 — Vertex AI)<br/>vertex_l2l · vertex_tide<br/>vertex_tft · vertex_seq2seq"]
+        N1["native (2 — BigQuery SQL)<br/>arima_plus (ARIMA_PLUS / ARIMA_PLUS_XREG)<br/>timesfm (AI.FORECAST)"]
+        A1 --> N1
     end
 
-    Rec["5. Hierarchical, Temporal (THieF) & Similarity Reconciliation (9 Methods)<br/>bottom_up · top_down · middle_out · ols · wls_struct · wls_var · mint_shrink · mint_nonneg · cross_temporal_mint"]
-    Ens["6. Ensemble Blending & Stacking Engine (9 Strategies)<br/>mean · median · trimmed_mean · inverse_error · champion · horizon_specialist · nnls · ridge · xgb"]
+    Tags["31 Composable @tag Modifiers (config.py)<br/>@local · @global · @hybrid · @similarity_global · @direct · @recursive<br/>@univariate .. @cov_all · @transform_log1p / boxcox / clr / ilr · @monotone · @aci"]
+    Rec["9 Reconciliation Methods (Spatial + THieF)<br/>bottom_up · top_down · middle_out · ols · wls_struct<br/>wls_var · mint_shrink · mint_nonneg · cross_temporal_mint"]
+    Ens["8 Ensemble Strategies (ensembler.py)<br/>mean · median · inverse_error · champion · horizon_specialist<br/>nnls · ridge · xgb (+ top_k · parsimony_margin)"]
 
     Base --> S1 & M1 & A1
-    S1 --> S2 --> S3
-    M1 --> D1 --> D2
-    A1 --> N1
-    S3 & D2 & N1 --> Rec --> Ens
+    S3 & D2 & N1 --> Tags --> Rec & Ens
 
-    classDef contract fill:#F3E8FD,stroke:#9334E6,stroke-width:2px,color:#5B1799
-    classDef pyfam fill:#E8F0FE,stroke:#4285F4,stroke-width:2px,color:#174EA6
-    classDef mgdfam fill:#E6F4EA,stroke:#34A853,stroke-width:2px,color:#0D652D
-    classDef post fill:#FEF7E0,stroke:#F9AB00,stroke-width:2px,color:#7A5A00
-    class Base contract
-    class S1,S2,S3,M1,D1,D2 pyfam
-    class A1,N1 mgdfam
-    class Rec,Ens post
+    classDef config fill:#FEF7E0,stroke:#F9AB00,stroke-width:2px,color:#7A5A00
+    classDef route fill:#FCE8E6,stroke:#EA4335,stroke-width:2px,color:#A50E0E
+    classDef compute fill:#E6F4EA,stroke:#34A853,stroke-width:2px,color:#0D652D
+    classDef decision fill:#E4F7FB,stroke:#12B5CB,stroke-width:2px,color:#005A66
+    class Base,Tags config
+    class A1,N1 route
+    class S1,S2,S3,M1,D1,D2 compute
+    class Rec,Ens decision
 ```
 
 ---
@@ -89,7 +88,7 @@ Every model declares its upstream open-source package (`package` and `package_ur
 | **`vertex_tide`** | `automl` | Vertex AutoML | [`google-cloud-pipeline-components`](https://docs.cloud.google.com/gemini-enterprise-agent-platform/machine-learning/tabular-data/tabular-workflows/forecasting) | Yes | Yes / Yes / Yes | **Tier 1 + Tier 2** *(Vertex Baseline)* | `global` | All 8 FPP3 + Global Panel | Yes | No | Managed Vertex AI Time-series Dense Encoder (`TiDE`) Tabular Workflow with reusable Stage-1 HPO and explainability. |
 | **`vertex_tft`** | `automl` | Vertex AutoML | [`google-cloud-pipeline-components`](https://docs.cloud.google.com/gemini-enterprise-agent-platform/machine-learning/tabular-data/tabular-workflows/forecasting) | Yes | Yes / Yes / Yes | **Tier 1 + Tier 2** *(Vertex Baseline)* | `global` | All 8 FPP3 + Global Panel | Yes | No | Managed Vertex AI Temporal Fusion Transformer (`TFT`) Tabular Workflow with attention & baseline attributions. |
 | **`vertex_seq2seq`** | `automl` | Vertex AutoML | [`google-cloud-pipeline-components`](https://docs.cloud.google.com/gemini-enterprise-agent-platform/machine-learning/tabular-data/tabular-workflows/forecasting) | Yes | Yes / Yes / Yes | **Tier 1 + Tier 2** *(Vertex Baseline)* | `global` | All 8 FPP3 + Global Panel | Yes | No | Managed Vertex AI Sequence-to-Sequence (`Seq2Seq+`) encoder-decoder Tabular Workflow with two-tier explainability. |
-| **`arima_plus`** | `native` | BigQuery | [`bigquery-ml`](https://cloud.google.com/bigquery/docs/bqml-introduction) | Yes | Yes / No / No | **Tier 1 + Tier 2** *(ML.EXPLAIN_FORECAST)* | `local` | N/A (SQL) | Yes | No | BigQuery ML `ARIMA_PLUS` / `ARIMA_PLUS_XREG` (`arima_plus_xreg` alias) with custom country holiday CTEs, future covariates, `ML.EXPLAIN_FORECAST` attributions, `ML.ARIMA_EVALUATE` / `ML.ARIMA_COEFFICIENTS` diagnostics, and `ML.DETECT_ANOMALIES` / `ML.DETECT_CHANGE_POINTS`. |
+| **`arima_plus`** *(+ `arima_plus_xreg`)* | `native` | BigQuery | [`bigquery-ml`](https://cloud.google.com/bigquery/docs/bqml-introduction) | Yes | Yes / No / No | **Tier 1 + Tier 2** *(ML.EXPLAIN_FORECAST)* | `local` | N/A (SQL) | Yes | No | Runs BigQuery ML `ARIMA_PLUS` when univariate and upgrades automatically to **`ARIMA_PLUS_XREG`** when `future_covariates` are configured (or when written as `arima_plus_xreg` / `arima_plus@xreg`), with custom country holidays, `ML.EXPLAIN_FORECAST` attributions, and `ML.ARIMA_EVALUATE` / `ML.ARIMA_COEFFICIENTS` diagnostics. |
 | **`timesfm`** | `native` | BigQuery | [`bigquery-ml`](https://cloud.google.com/bigquery/docs/bqml-introduction) | Yes | Yes / Yes / No | Structural | `local` (zero-shot) | N/A (SQL) | Yes | No | Zero-shot foundation-model forecasting via BigQuery `AI.FORECAST` (`bq_timesfm` alias; `TimesFM 2.0`, `TimesFM 2.5` univariate default, or `TimesFM 3.0` with `future_covariates` and `past_covariates` via `target_cols => ['y']`) plus `AI.DETECT_ANOMALIES`. |
 
 ### Covariate tiers & mixed-model fallback policy
@@ -222,17 +221,21 @@ Models in the `automl` family execute as global cross-series models on **`runtim
 
 ### 5. BigQuery-native SQL family (`native`)
 
-Models in the `native` family execute directly inside BigQuery via [`engines/bigquery_engine.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/engines/bigquery_engine.py) (`use_query_cache=False`) in parallel with any Spark, Ray, Vertex CustomJob, GCE, GKE, or Vertex AutoML families. Although both models submit the entire panel in a single SQL statement (`time_series_id_col = 'ts_id'` for `arima_plus` and `id_cols => ['ts_id']` for `timesfm`), BigQuery partitions by `ts_id` and forecasts each series independently in isolation (**`local`**): `arima_plus` fits an independent seasonal ARIMA / `ARIMA_PLUS_XREG` pipeline per `ts_id`, while `timesfm` runs zero-shot univariate or multivariate (`TimesFM 3.0`) inference per `ts_id` over that series' trailing `context_window`.
+Models in the `native` family run directly inside BigQuery via [`engines/bigquery_engine.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/engines/bigquery_engine.py) (`use_query_cache=False`) in parallel with any Spark, Ray, Vertex CustomJob, GCE, GKE, or Vertex AutoML families. Each model submits the entire panel in a single SQL statement (`time_series_id_col = 'ts_id'` for `arima_plus` and `id_cols => ['ts_id']` for `timesfm`), and BigQuery forecasts each series independently (**`local`**).
 
-- **Flexible `arima_plus` & `arima_plus_xreg` Configuration:** `"arima_plus"` is the canonical model name (`list_models()` stays at 37 models) and automatically upgrades from `ARIMA_PLUS` to `ARIMA_PLUS_XREG` whenever `features.future_covariates` (`exog`) is configured. You can also author `"arima_plus_xreg"` (or `"arima_plus@xreg"`) directly in `models` and `model_params`: when `["arima_plus", "arima_plus_xreg"]` are listed together, `"arima_plus"` is automatically pinned to univariate `ARIMA_PLUS` while `"arima_plus_xreg"` normalizes to `"arima_plus@xreg"` (`ARIMA_PLUS_XREG`) for side-by-side Covariate FVA.
-- **`timesfm` & `bq_timesfm` Clarity Alias vs. `timesfm_torch`:** BigQuery's managed `AI.FORECAST` SQL function is registered as `"timesfm"` and also accepts `"bq_timesfm"` (or `"bq_timesfm@<tag>"`) in `models` and `model_params`, normalizing `"bq_timesfm"` to `"timesfm"` with identical `run_id` digests so configs can explicitly distinguish serverless BigQuery `AI.FORECAST` (`timesfm` / `bq_timesfm`) from open-weight PyTorch `timesfm_torch`.
-- **Per-Series `ML.ARIMA_EVALUATE` & `ML.ARIMA_COEFFICIENTS` Diagnostics:** After fitting the final `ARIMA_PLUS` / `ARIMA_PLUS_XREG` model, `bigquery_engine` queries `ML.ARIMA_EVALUATE(MODEL ..., STRUCT(FALSE AS show_all_candidate_models))` and `ML.ARIMA_COEFFICIENTS(MODEL ...)` and records each series' selected `(p, d, q)` order (`non_seasonal_order`), `has_drift`, `aic`, `log_likelihood`, `variance`, `seasonal_periods`, `has_holiday_effect`, `has_spikes_and_dips`, `has_step_changes`, `ar_coefficients`, `ma_coefficients`, `intercept_or_drift`, and linear `xreg_weights` inside `forecast_metadata.fit_diagnostics["arima_diagnostics"]`.
-- **In-Database Anomaly & Change-Point Detection (`Forecaster` SDK):** Both native models support historical anomaly detection via `forecaster.detect_anomalies_df(model_name="arima_plus" | "timesfm", anomaly_prob_threshold=0.95)` (`ML.DETECT_ANOMALIES` for `arima_plus` / `arima_plus@xreg` and `AI.DETECT_ANOMALIES` for `timesfm`), and `arima_plus` supports structural regime break detection via `forecaster.detect_change_points_df(model_name="arima_plus")` (`ML.DETECT_CHANGE_POINTS` with gap-edge artifact filtering).
+- **How `arima_plus` & `ARIMA_PLUS_XREG` work with covariates:** `"arima_plus"` covers both BigQuery ML ARIMA model types without adding a duplicate entry to the 37-model catalog:
+  - **Univariate (no covariates):** Runs `OPTIONS(model_type='ARIMA_PLUS')` on target history and optional country holidays.
+  - **With future covariates (automatic upgrade):** Whenever `features.future_covariates` (`exog`) is configured, `"arima_plus"` upgrades automatically to `OPTIONS(model_type='ARIMA_PLUS_XREG')` so known future drivers (promotions, price changes, calendar events) are fit as external regressors.
+  - **Side-by-side comparison (`"arima_plus_xreg"` alias):** You can also write `"arima_plus_xreg"` (or `"arima_plus@xreg"`) directly in `models` and `model_params`. Listing `["arima_plus", "arima_plus_xreg"]` in the same run pins `"arima_plus"` to univariate `ARIMA_PLUS` and runs `"arima_plus_xreg"` (`"arima_plus@xreg"`) as `ARIMA_PLUS_XREG` so you can measure exact covariate lift.
+- **`timesfm` & `bq_timesfm` alias vs. `timesfm_torch`:** BigQuery's managed `AI.FORECAST` SQL function is registered as `"timesfm"` and also accepts `"bq_timesfm"` (or `"bq_timesfm@<tag>"`) in `models` and `model_params`, normalizing `"bq_timesfm"` to `"timesfm"` with identical `run_id` hashes so configs can distinguish serverless BigQuery `AI.FORECAST` from open-weight PyTorch `timesfm_torch`.
+- **Per-series `ML.ARIMA_EVALUATE` & `ML.ARIMA_COEFFICIENTS` diagnostics:** After fitting the final `ARIMA_PLUS` or `ARIMA_PLUS_XREG` model, `bigquery_engine` queries `ML.ARIMA_EVALUATE` and `ML.ARIMA_COEFFICIENTS` to store each series' selected `(p, d, q)` order (`non_seasonal_order`), `aic`, `seasonal_periods`, `has_holiday_effect`, `has_spikes_and_dips`, `has_step_changes`, `ar_coefficients`, `ma_coefficients`, and linear covariate `xreg_weights` inside `forecast_metadata.fit_diagnostics["arima_diagnostics"]`.
+- **In-database anomaly & change-point detection (`Forecaster` SDK):** Both native models support historical outlier detection via `forecaster.detect_anomalies_df(model_name="arima_plus" | "timesfm", anomaly_prob_threshold=0.95)` (`ML.DETECT_ANOMALIES` for `arima_plus` / `arima_plus@xreg` and `AI.DETECT_ANOMALIES` for `timesfm`), and `arima_plus` supports structural regime-break detection via `forecaster.detect_change_points_df(model_name="arima_plus")` (`ML.DETECT_CHANGE_POINTS`).
 
-| Model | Upstream Package | Underlying BigQuery SQL Construct | Authored `model_params` & Defaults | Notes |
+| Config Name / Mode | Covariates | Underlying BigQuery SQL Construct | Authored `model_params` & Defaults | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| `arima_plus` (`arima_plus_xreg` alias) | [`bigquery-ml`](https://cloud.google.com/bigquery/docs/bqml-introduction) | `CREATE MODEL ... OPTIONS(model_type='ARIMA_PLUS' \| 'ARIMA_PLUS_XREG')` + `ML.FORECAST` + `ML.EXPLAIN_FORECAST` + `ML.ARIMA_EVALUATE` + `ML.ARIMA_COEFFICIENTS` | `auto_arima_max_order` (`1..5`), `auto_arima_min_order` (`0..5`), `clean_spikes_and_dips` (`bool`), `adjust_step_changes` (`bool`), `decompose_time_series` (`bool`), `holiday_region` (`str` \| `list[str]`), `seasonalities` (`list` of `"NO_SEASONALITY"`, `"DAILY"`, `"WEEKLY"`, `"MONTHLY"`, `"QUARTERLY"`, `"YEARLY"`), `time_series_length_fraction` (`(0, 1]`), `min_time_series_length` (`int >= 1`), `max_time_series_length` (`int >= 1`), `trend_smoothing_window_size` (`int >= 1`) | Automated per-series seasonal ARIMA pipeline with custom country holiday CTEs (`build_custom_holiday_cte`), future exogenous covariates (`ARIMA_PLUS_XREG`), `ML.EXPLAIN_FORECAST` attributions, and `ML.ARIMA_EVALUATE` / `ML.ARIMA_COEFFICIENTS` diagnostics. Rejects `forecast_limit_lower_bound` / `forecast_limit_upper_bound` (use `output.floor` / `output.cap` instead) and `auto_arima=False` on multi-series panels. |
-| `timesfm` (`bq_timesfm` alias) | [`bigquery-ml`](https://cloud.google.com/bigquery/docs/bqml-introduction) | [`AI.FORECAST(...)`](https://cloud.google.com/bigquery/docs/reference/standard-sql/bigqueryml-syntax-ai-forecast) | `version` / `model`: `"TimesFM 2.0"`, `"TimesFM 2.5"` (univariate default), or `"TimesFM 3.0"` (shorthand `"2.0"`, `"2.5"`, `"3.0"`, auto-selected when covariates are active); `context_window`: `{64..15360}` for 2.0/2.5 or `32n` in `[64, 2048]` for 3.0 | Zero-shot foundation-model inference per `ts_id` in SQL with no `CREATE MODEL` training step. Supports multivariate `future_covariates` + `past_covariates` via `TimesFM 3.0` (`target_cols => ['y']`). Validated at plan time (`max_horizon <= 10000` for 2.0/2.5; `max_horizon <= 1024` for 3.0). |
+| **`arima_plus`** *(univariate)* | None | `CREATE MODEL ... OPTIONS(model_type='ARIMA_PLUS')` + `ML.FORECAST` + `ML.EXPLAIN_FORECAST` + `ML.ARIMA_EVALUATE` + `ML.ARIMA_COEFFICIENTS` | `auto_arima_max_order` (`1..5`), `auto_arima_min_order` (`0..5`), `clean_spikes_and_dips` (`bool`), `adjust_step_changes` (`bool`), `decompose_time_series` (`bool`), `holiday_region` (`str` \| `list[str]`), `seasonalities` (`"NO_SEASONALITY"`, `"DAILY"`, `"WEEKLY"`, `"MONTHLY"`, `"QUARTERLY"`, `"YEARLY"`), `time_series_length_fraction`, `min_time_series_length`, `max_time_series_length`, `trend_smoothing_window_size` | Per-series seasonal ARIMA with custom country holiday CTEs (`build_custom_holiday_cte`), `ML.EXPLAIN_FORECAST` trend/seasonal/holiday decomposition, and `ML.ARIMA_EVALUATE` diagnostics. Use `output.floor` / `output.cap` for forecast bounds rather than BQML internal limit options. |
+| **`arima_plus`** *(with `future_covariates`)* / **`arima_plus_xreg`** | `future_covariates` (`exog`) | `CREATE MODEL ... OPTIONS(model_type='ARIMA_PLUS_XREG')` + `ML.FORECAST` + `ML.EXPLAIN_FORECAST` + `ML.ARIMA_EVALUATE` + `ML.ARIMA_COEFFICIENTS` | Same `model_params.arima_plus` (or `model_params.arima_plus_xreg`) options as above | Fit automatically whenever `features.future_covariates` is non-empty, or explicitly via `"arima_plus_xreg"` / `"arima_plus@xreg"`. Records per-covariate linear `xreg_weights` in `arima_diagnostics` and per-step driver attributions in `forecast_predictions.explanations`. |
+| **`timesfm`** (`bq_timesfm` alias) | Univariate (`2.0` / `2.5`) or `future_covariates` + `past_covariates` (`3.0`) | [`AI.FORECAST(...)`](https://cloud.google.com/bigquery/docs/reference/standard-sql/bigqueryml-syntax-ai-forecast) | `version` / `model`: `"TimesFM 2.0"`, `"TimesFM 2.5"` (univariate default), or `"TimesFM 3.0"` (shorthand `"2.0"`, `"2.5"`, `"3.0"`, auto-selected when covariates are active); `context_window`: `{64..15360}` for 2.0/2.5 or `32n` in `[64, 2048]` for 3.0 | Zero-shot foundation-model inference per `ts_id` in SQL with no `CREATE MODEL` training step. Supports multivariate `future_covariates` + `past_covariates` via `TimesFM 3.0` (`target_cols => ['y']`). Validated at plan time (`max_horizon <= 10000` for 2.0/2.5; `max_horizon <= 1024` for 3.0). |
 
 ---
 
@@ -251,7 +254,7 @@ flowchart TD
         direction TB
         ML_MODS["5 Python ML Models (_lag_forecaster.py)<br/>xgboost · lightgbm · catboost · regression_lags · random_forest"]:::mods
         AML_MODS["4 Vertex AI AutoML Models (automl_engine.py)<br/>vertex_l2l · vertex_tide · vertex_tft · vertex_seq2seq"]:::mods
-        BQ_MODS["1 BigQuery ML Model (bigquery_engine.py)<br/>arima_plus (ML.EXPLAIN_FORECAST)"]:::mods
+        BQ_MODS["1 BigQuery ML Model (bigquery_engine.py)<br/>arima_plus (ARIMA_PLUS / ARIMA_PLUS_XREG · ML.EXPLAIN_FORECAST)"]:::mods
         ML_MODS --> AML_MODS --> BQ_MODS
     end
 
@@ -323,7 +326,6 @@ When `ensemble.enabled: true`, the driver combines base-model forecasts into one
 | :--- | :--- | :---: | :--- | :--- |
 | **`mean`** | Calculated | No | [`numpy`](https://numpy.org/) | Unweighted arithmetic average across all available base models per `(ts_id, forecast_date)`. |
 | **`median`** | Calculated | No | [`numpy`](https://numpy.org/) | Row-wise median across base models; robust to single-model divergence. |
-| **`trimmed_mean`** | Calculated | No | [`numpy`](https://numpy.org/) | Symmetric 20% trimmed mean (`trim_ratio=0.2`) dropping the highest and lowest base predictions at each `(ts_id, forecast_date)` before averaging when $\ge 3$ models are present. |
 | **`inverse_error`** | Calculated | Recommended | [`numpy`](https://numpy.org/) | Weighted average with weights $w_m \propto 1 / \text{loss}_m$ under `backtest.decision_metric` (with optional shrinkage toward uniform $1/K$ via `ensemble.weight_shrinkage`), normalized to sum to $1$. |
 | **`champion`** | Calculated Selection | Yes | [`numpy`](https://numpy.org/) | Per-series winner-take-all selector ($w_{m^*} = 1.0$, $0$ elsewhere) picking the single model with the lowest out-of-fold `backtest.decision_metric` loss on that `ts_id`. |
 | **`horizon_specialist`** | Learned Horizon Blending | Yes | [`numpy`](https://numpy.org/) | Partitions the forecast horizon into 3 buckets (short `1..H/3`, medium, long) and computes inverse-RMSE weights per `(ts_id, bucket)` so fast autoregressive models dominate near-term steps and trend/seasonal models dominate long-horizon steps. |

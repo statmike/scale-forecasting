@@ -105,9 +105,9 @@ format:
 docs:
 	uv run --group docs mkdocs build --strict
 
-## social-card: sync hero Mermaid from README.md into docs/overview.md + docs/assets/social_card.html, render docs/assets/social_card.png (1280x640), and stamp source SHA-256.
+## social-card: sync hero Mermaid from README.md into docs/overview.md + docs/visual_architecture.md + docs/assets/social_card.html, render docs/assets/social_card.png (1280x640), and stamp source SHA-256.
 social-card:
-	uv run python -c 'import pathlib, re; r = pathlib.Path("README.md").read_text("utf-8"); m = re.search(r"```mermaid\n(.*?)```", r, re.S).group(1).strip(); o = pathlib.Path("docs/overview.md"); o.write_text(re.sub(r"```mermaid\n.*?```", lambda _: f"```mermaid\n{m}\n```", o.read_text("utf-8"), count=1, flags=re.S), "utf-8"); h = pathlib.Path("docs/assets/social_card.html"); h.write_text(re.sub(r"<pre class=\"mermaid\">\n.*?\n  </pre>", lambda _: f"<pre class=\"mermaid\">\n{m}\n  </pre>", h.read_text("utf-8"), count=1, flags=re.S), "utf-8")'
+	uv run python -c 'import pathlib, re; r = pathlib.Path("README.md").read_text("utf-8"); m = re.search(r"```mermaid\n(.*?)```", r, re.S).group(1).strip(); [p.write_text(re.sub(r"```mermaid\n.*?```", lambda _: f"```mermaid\n{m}\n```", p.read_text("utf-8"), count=1, flags=re.S), "utf-8") for p in (pathlib.Path("docs/overview.md"), pathlib.Path("docs/visual_architecture.md"))]; h = pathlib.Path("docs/assets/social_card.html"); h.write_text(re.sub(r"<pre class=\"mermaid\">\n.*?\n  </pre>", lambda _: f"<pre class=\"mermaid\">\n{m}\n  </pre>", h.read_text("utf-8"), count=1, flags=re.S), "utf-8")'
 	google-chrome --headless=new --disable-gpu --hide-scrollbars --window-size=1280,640 --virtual-time-budget=8000 --screenshot=docs/assets/social_card.png "file://$(CURDIR)/docs/assets/social_card.html"
 	uv run python -c 'import hashlib, pathlib, re, struct, zlib; m = re.search(r"```mermaid\n(.*?)```", pathlib.Path("README.md").read_text("utf-8"), re.S).group(1).strip(); h = pathlib.Path("docs/assets/social_card.html").read_text("utf-8"); digest = hashlib.sha256((m + "\n" + h).encode("utf-8")).hexdigest(); p = pathlib.Path("docs/assets/social_card.png"); raw = p.read_bytes(); payload = b"sf-source-sha256\x00" + digest.encode("ascii"); chunk = struct.pack(">I", len(payload)) + b"tEXt" + payload + struct.pack(">I", zlib.crc32(b"tEXt" + payload) & 0xFFFFFFFF); iend = raw.rfind(b"\x00\x00\x00\x00IEND"); p.write_bytes(raw[:iend] + chunk + raw[iend:])'
 
@@ -123,10 +123,11 @@ bump:
 	uv pip install --python .venv/bin/python --no-deps -e .
 
 ## image: build & push runtime container (:latest + :vX.Y.Z) and upload packed worker venv to GCS via Cloud Build.
-IMAGE_PROJECT ?= $(or $(SF_PROJECT_ID),statmike-scale-forecasting)
+IMAGE_PROJECT ?= $(SF_PROJECT_ID)
 IMAGE_REGION  ?= $(or $(SF_REGION),us-central1)
 IMAGE_BUCKET  ?= $(or $(SF_CODE_BUCKET),$(IMAGE_PROJECT)-code)
 image:
+	@test -n "$(IMAGE_PROJECT)" || { echo "ERROR: set SF_PROJECT_ID or IMAGE_PROJECT=<your-gcp-project-id>" >&2; exit 1; }
 	@VENV_HASH=$$(md5sum docker/requirements.txt | awk '{print $$1}'); \
 	PKG_VER=$$(uv run python -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])'); \
 	echo "Building runtime image :latest + :v$$PKG_VER (venv hash: $$VENV_HASH) in $(IMAGE_PROJECT)..."; \

@@ -9,7 +9,21 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from scale_forecasting.registry.views import VIEW_NAMES, render_create_views
+import pytest
+
+from scale_forecasting.registry.metadata import (
+    COLUMN_DESCRIPTIONS,
+    VIEW_DESCRIPTIONS,
+    column_description,
+    object_description,
+)
+from scale_forecasting.registry.views import (
+    CORE_VIEW_NAMES,
+    DIAGNOSTIC_VIEW_NAMES,
+    VIEW_NAMES,
+    render_create_views,
+    view_output_columns,
+)
 
 SNAPSHOT = Path(__file__).parent / "snapshots" / "views.sql"
 
@@ -22,13 +36,23 @@ def _render_all() -> str:
 def test_all_views_rendered() -> None:
     stmts = render_create_views("proj.scale_forecasting")
     assert set(stmts) == set(VIEW_NAMES)
-    assert set(VIEW_NAMES) == {
+    assert len(VIEW_NAMES) == 11
+    assert set(CORE_VIEW_NAMES) == {
         "v_run_summary",
         "v_run_jobs",
         "v_model_leaderboard",
         "v_backtest_coverage",
         "v_model_leaderboard_comparable",
     }
+    assert set(DIAGNOSTIC_VIEW_NAMES) == {
+        "v_fva_waterfall",
+        "v_horizon_decay",
+        "v_bias_and_exceptions",
+        "v_anomalies",
+        "v_feature_attributions",
+        "v_executive_sop_summary",
+    }
+    assert (*CORE_VIEW_NAMES, *DIAGNOSTIC_VIEW_NAMES) == VIEW_NAMES
 
 
 def test_every_statement_is_replace_and_terminated() -> None:
@@ -322,3 +346,160 @@ def test_views_snapshot() -> None:
         SNAPSHOT.write_text(rendered)
     assert SNAPSHOT.exists(), "snapshot missing; run with SF_UPDATE_SNAPSHOTS=1 to create"
     assert rendered == SNAPSHOT.read_text()
+
+
+# --- strict 1-to-1 view & column description alignment + diagnostic views ------
+
+
+@pytest.mark.parametrize("view_name", VIEW_NAMES)
+def test_every_view_and_column_has_aligned_description(view_name: str) -> None:
+    """Positional CREATE VIEW (col OPTIONS(...)) headers MUST match SELECT columns 1-to-1."""
+    assert view_name in VIEW_DESCRIPTIONS
+    select_cols = view_output_columns(view_name)
+    meta_cols = list(COLUMN_DESCRIPTIONS[view_name].keys())
+    assert select_cols == meta_cols, (
+        f"Positional view column/description misalignment on {view_name}: "
+        f"SELECT={select_cols} vs metadata={meta_cols}"
+    )
+
+    stmt = render_create_views("proj.ds")[view_name]
+    assert object_description(view_name)[:40] in stmt
+    header_block = stmt.split("\nOPTIONS (\n", 1)[0]
+    header_cols = [
+        line.strip().split()[0] for line in header_block.splitlines()[1:-1] if line.strip()
+    ]
+    assert header_cols == select_cols
+    for col in select_cols:
+        assert column_description(view_name, col).strip()
+
+
+def test_diagnostic_views_are_self_contained_and_deduplicate_retries() -> None:
+    rendered = render_create_views("d")
+    # Every view reads base registry tables directly (zero cross-view creation-order dependency).
+    for name in DIAGNOSTIC_VIEW_NAMES:
+        stmt = rendered[name]
+        for other_view in VIEW_NAMES:
+            if other_view != name:
+                assert f"`d.{other_view}`" not in stmt, f"{name} must not depend on {other_view}"
+        assert "QUALIFY ROW_NUMBER() OVER (" in stmt, f"{name} must deduplicate append-only rows"
+
+    assert "fva_relative_lift_pct" in rendered["v_fva_waterfall"]
+    assert "empirical_coverage" in rendered["v_horizon_decay"]
+    assert "CHRONIC_OVER_FORECAST" in rendered["v_bias_and_exceptions"]
+    assert "residual_zscore" in rendered["v_anomalies"]
+    assert "'horizon_local' AS attribution_scope" in rendered["v_feature_attributions"]
+    assert "champion_pooled_wape" in rendered["v_executive_sop_summary"]
+
+
+def test_fva_waterfall_stage2_statistical_and_stage6_all_10_reconciliation_suffixes() -> None:
+    import re
+
+    from scale_forecasting.models import get_model, list_models
+
+    stmt = render_create_views("d")["v_fva_waterfall"]
+    assert "'autoets'" in stmt
+    assert "'auto_theta'" in stmt
+    assert "'auto_ets'" not in stmt
+
+    # Every registered non-naive statistical model + arima_plus must land in Stage 2 (2_statistical)
+    expected_stage2 = {
+        m
+        for m in list_models()
+        if get_model(m).family == "statistical" and not m.startswith("naive")
+    } | {"arima_plus"}
+    stage2_block = stmt.split(") THEN 2", 1)[0].rsplit("IN (", 1)[1]
+    allowlist = set(re.findall(r"'([^']+)'", stage2_block))
+    missing = expected_stage2 - allowlist
+    assert not missing, f"v_fva_waterfall Stage 2 missing statistical models: {sorted(missing)}"
+
+    # Stage 6 regex must classify all 10 reconciliation suffixes (incl. @variant models)
+    m_regex = re.search(r"REGEXP_CONTAINS\(\s*s\.model_type,\s*r'([^']+)'\s*\)\s*THEN 6", stmt)
+    assert m_regex is not None, "Stage 6 REGEXP_CONTAINS missing from v_fva_waterfall"
+    pattern = re.compile(m_regex.group(1))
+    all_10_suffixes = (
+        "bottom_up",
+        "top_down",
+        "middle_out",
+        "ols",
+        "wls_struct",
+        "wls_var",
+        "mint_shrink",
+        "mint_nonneg",
+        "thief",
+        "cross_temporal_mint",
+    )
+    for suffix in all_10_suffixes:
+        assert pattern.search(f"theta_{suffix}"), f"Stage 6 regex missed _{suffix}"
+        assert pattern.search(f"autoets@opt_{suffix}"), f"Stage 6 regex missed variant _{suffix}"
+    for base in ("theta", "autoets", "auto_theta", "lightgbm", "ensemble_mean"):
+        assert not pattern.search(base), f"Stage 6 regex unexpectedly matched base model {base}"
+
+
+def test_executive_sop_summary_baseline_excludes_reconciled_models() -> None:
+    import re
+
+    stmt = render_create_views("d")["v_executive_sop_summary"]
+    baseline_cte = stmt.split("baseline AS (", 1)[1].split("forward_rollup AS (", 1)[0]
+    assert "NOT STARTS_WITH(model_type, 'ensemble_')" in baseline_cte
+    assert "ens_key = ''" in baseline_cte
+    m_regex = re.search(r"NOT REGEXP_CONTAINS\(\s*model_type,\s*r'([^']+)'\s*\)", baseline_cte)
+    assert m_regex is not None, "v_executive_sop_summary baseline CTE must exclude Stage 6 models"
+    pattern = re.compile(m_regex.group(1))
+    for suffix in (
+        "bottom_up",
+        "top_down",
+        "middle_out",
+        "ols",
+        "wls_struct",
+        "wls_var",
+        "mint_shrink",
+        "mint_nonneg",
+        "thief",
+        "cross_temporal_mint",
+    ):
+        assert pattern.search(f"naive_seasonal_{suffix}"), f"baseline exclusion missed _{suffix}"
+
+
+def test_metadata_provision_typo_and_sync_skips_forbidden_tables(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    pytest.importorskip("google.cloud.bigquery")
+    from google.api_core import exceptions as gcp_exceptions
+    from google.cloud import bigquery
+
+    from scale_forecasting.registry.ddl import table_columns
+    from scale_forecasting.registry.metadata import sync_existing_descriptions
+
+    prov_desc = column_description("v_run_jobs", "provision_seconds")
+    assert "container startup" in prov_desc
+    assert "containerstartup" not in prov_desc
+
+    class _FakeTable:
+        def __init__(self, name: str, cols: list[str]) -> None:
+            self.name = name
+            self.description = None
+            self.schema = [bigquery.SchemaField(c, "STRING", description=None) for c in cols]
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.tables = {
+                "proj.ds.run_registry": _FakeTable("run_registry", table_columns("run_registry"))
+            }
+
+        def get_table(self, fqn: str) -> _FakeTable:
+            if fqn.endswith(".source_series_native"):
+                raise gcp_exceptions.Forbidden("Access Denied: read-restricted source table")
+            if fqn not in self.tables:
+                raise gcp_exceptions.NotFound(fqn)
+            return self.tables[fqn]
+
+        def update_table(self, table_obj: _FakeTable, fields: list[str]) -> None:
+            assert fields == ["description", "schema"]
+
+    fake = _FakeClient()
+    with caplog.at_level("WARNING", logger="scale_forecasting"):
+        patched = sync_existing_descriptions(
+            fake, "proj.ds", ("source_series_native", "run_registry")
+        )
+    assert patched == ["run_registry"]
+    assert any("read-restricted" in r.message for r in caplog.records)

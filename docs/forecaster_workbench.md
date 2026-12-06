@@ -4,67 +4,37 @@ Beyond scaling 37 models across 7 Google Cloud runtimes, `scale-forecasting` inc
 
 ```mermaid
 flowchart TD
-    classDef g1 fill:#eff6ff,stroke:#2563eb,stroke-width:1.5px,color:#1e3a8a
-    classDef g2 fill:#f0fdf4,stroke:#16a34a,stroke-width:1.5px,color:#14532d
-    classDef g3 fill:#faf5ff,stroke:#9333ea,stroke-width:1.5px,color:#581c87
+    IN_WB["Governed Predictions, OOF & Metadata<br/>Cloud Forecaster (BigQuery) OR Offline BakeOff"]
 
-    subgraph S1["Stage 1: Pre-Fit Data Hygiene & Regime Routing (G.2)"]
-        H1["Grid Regularization, Pre-Launch Trim & Outlier Winsorization<br/>data.grid_policy · data.trim_leading_zeros · features.trading_days · features.outlier_policy · censored_col"]:::g1
-        H2["SBC Demand Regime Classification<br/>compute_demand_profile (smooth · erratic · intermittent · lumpy)"]:::g1
-        H1 --> H2
+    subgraph COL1["1. Hygiene, Trust & Similarity"]
+        S1["Pre-Fit Hygiene & Bounds<br/>grid_policy · censored_col · SBC<br/>floor / cap · cumulative_round<br/>8 Ensembles · mint_nonneg"]
+        S2["Practitioner Trust & Live Drift<br/>7-Q assess() · fva_df (DM/Wilcoxon)<br/>horizon_decay · score_realized<br/>revision_stability · change-points"]
+        S3["7-Lens Similarity & NPI<br/>Multi-Modal Kernel · @similarity_global<br/>recommend_substitutes_df<br/>detect_emerging_trends_df · cold_start"]
+        S1 --> S2 --> S3
     end
 
-    subgraph S2["Stage 2: Physical Guardrails, Quantiles & Smart Blending (G.1 & G.2)"]
-        B1["Physical Bounds, Coherent Rounding & Monotone Fans<br/>output.floor · output.cap · cumulative_round · output.quantiles (Chernozhukov) · underage_cost / overage_cost"]:::g1
-        B2["Smart Ensembles & Non-Negative Hierarchies<br/>champion · horizon_specialist · top_k · mint_nonneg"]:::g1
-        B1 --> B2
+    subgraph COL2["2. Causal, Tail Risk & 7 Solvers"]
+        S4["Causal & 5-Stage What-If<br/>@monotone · holiday_window<br/>promo_elasticity_df (Double-ML)<br/>simulate_scenarios (Margin + ROP)"]
+        S5["Coherence, ACI & Copula Risk<br/>THieF · cross_temporal_mint · clr/ilr<br/>aci_df · Copula VaR / CVaR<br/>allocate_target Goal-Seek QP"]
+        S6["Inventory & 7 LP/MILP Solvers<br/>ROP/SS · optimize_inventory_df<br/>optimize_scenario · clearance · contracts<br/>assortment · prepacks · rebalancing"]
+        S4 --> S5 --> S6
     end
 
-    subgraph S3["Stage 3: Econometric Diagnostics, Rollups & Scenarios (G.3 + Track B)"]
-        D1["Forecast Value Added (FVA), DM p-values, Horizon Decay & Bias<br/>compute_fva · diebold_mariano_test (HLN 1997) · compute_horizon_decay (h*) · compute_bias_report"]:::g1
-        D2["Autocorrelation-Aware Rollup, Inventory Policies & Promo/Price Scenarios<br/>rollup_time · compute_inventory_policy (ROP / SS) · simulate_scenarios"]:::g1
-        D1 --> D2
-    end
+    REP["12-Tab Self-Contained HTML & JSON Report (export_report)"]
 
-    subgraph S4["Stage 4: Live Drift, Whipsaw Stability & Executive Report (G.4)"]
-        L1["Realized Accuracy, Live Drift & Revision Stability ('Whipsaw')<br/>compute_realized_accuracy · Forecaster.score_realized · compute_revision_stability"]:::g2
-        L2["Top-N Exception Triage & Self-Contained HTML Report<br/>compute_exceptions_queue · export_report (python -m scale_forecasting.report)"]:::g2
-        L1 --> L2
-    end
+    IN_WB --> S1 & S4
+    S3 & S6 --> REP
 
-    subgraph S5["Stage 5: Model Variants, Ablation Ladders & Cell Borrowing (G.5)"]
-        V1["Model Variants, Orthogonal Taxonomy & Multi-Baseline FVA<br/>base_model@tag · ablation_modes · variant_policy · covariate_fva_pct · pooling_fva_pct"]:::g2
-        V2["Snapshot-Verified Cross-Run Cell Borrowing<br/>compute.reuse_prior_runs · model_spec_hash · borrowed_from_run_id"]:::g2
-        V1 --> V2
-    end
-
-    subgraph S6["Stage 6: Causal & Structural Econometric Guardrails (Track J)"]
-        J1["Monotonic Sign Constraints & Moving-Holiday Windows<br/>features.monotonic_constraints (@monotone) · features.holiday_window"]:::g2
-        J2["Double-ML Promo Elasticity & 5-Stage Full-Chain Margin/Inventory What-If<br/>promo_elasticity_df · simulate_scenarios(unit_cost=..., reconcile=True, include_inventory_impact=True)"]:::g2
-        J1 --> J2
-    end
-
-    subgraph S7["Stage 7: Cross-Temporal THieF, Simplex & Goal-Seek QP (Track K)"]
-        K1["3-Mode Reconciliation & Compositional Simplex Transforms<br/>spatial_only · temporal_only · cross_temporal_mint · features.transform = 'clr' | 'ilr' (@transform_ilr)"]:::g3
-        K2["Smooth Multi-Period Top-Down Goal-Seek QP (goal_seek.py)<br/>allocate_target(targets=..., locks=..., bounds=..., smoothness_weight=10.0)"]:::g3
-        K1 --> K2
-    end
-
-    subgraph S8["Stage 8: Cold-Start, Online ACI, Copula Risk & Optimization (Track L)"]
-        M1["Cold-Start NPI Transfer, Online ACI & Copula Tail Risk<br/>cold_start_transfer · calibration_method = 'aci' | 'aci_normalized' · sample_trajectories · tail_risk_df"]:::g3
-        M2["Portfolio Inventory & Prescriptive Price/Promo Optimization<br/>optimize_inventory_df (budget/volume/fill-rate) · optimize_scenario (Double-ML + CVaR)"]:::g3
-        M1 --> M2
-    end
-
-    subgraph S9["Stage 9: Multi-Lens Similarity & Merchandising Intelligence (Track P)"]
-        P_SIM1["7-Lens + Multi-Modal PSD Similarity & Cluster-Aware Global Pooling<br/>hybrid · physics_attractor · spectral_phase · @similarity_global · @similarity_cold_start · similarity_hierarchy"]:::g3
-        P_SIM2["SKU Substitutes, Emerging Trends, Copulas, Inventory Pooling & OOF Smoothing<br/>recommend_substitutes_df · detect_emerging_trends_df · similarity_shrinkage · ensemble.similarity_smoothing"]:::g3
-        P_SIM1 --> P_SIM2
-    end
-
-    S1 --> S4 --> S7
-    S2 --> S5 --> S8
-    S3 --> S6 --> S9
+    classDef data fill:#E8F0FE,stroke:#4285F4,stroke-width:2px,color:#174EA6
+    classDef config fill:#FEF7E0,stroke:#F9AB00,stroke-width:2px,color:#7A5A00
+    classDef compute fill:#E6F4EA,stroke:#34A853,stroke-width:2px,color:#0D652D
+    classDef semantic fill:#F3E8FD,stroke:#9334E6,stroke-width:2px,color:#5B1799
+    classDef decision fill:#E4F7FB,stroke:#12B5CB,stroke-width:2px,color:#005A66
+    class IN_WB data
+    class S1 config
+    class S2,S3 compute
+    class S4,S5 semantic
+    class S6,REP decision
 ```
 
 ---
@@ -81,13 +51,13 @@ Real-world operational forecasts must obey physical constraints (non-negative de
 | `output.cap` | `float \| null` | `null` | Clips point forecasts, intervals, and quantiles at a static ceiling (e.g., `100.0` for utilization percentages or fixed plant capacity). |
 | `output.floor_col` / `output.cap_col` | `str \| null` | `null` | Reads dynamic per-series, per-date floor or ceiling bounds directly from a source column (e.g., store shelf capacity or min safety stock). |
 | `output.integer_rounding` | `"none"` \| `"round"` \| `"ceil"` \| `"floor"` \| `"cumulative_round"` | `"none"` | Rounds discrete unit forecasts after interval calibration. `"cumulative_round"` applies error-diffusion rounding so multi-step horizon totals are preserved without systematic downward bias on slow movers. |
-| `ensemble.strategies` | `list[str]` | `["mean", "inverse_error", "nnls", "xgb"]` | Supports 9 strategies: `"mean"`, `"median"`, `"trimmed_mean"`, `"inverse_error"`, `"champion"` (per-series OOF winner), `"horizon_specialist"` (per-series, per-horizon-bucket OOF weights), `"nnls"`, `"ridge"`, and `"xgb"`. |
+| `ensemble.strategies` | `list[str]` | `["median"]` | Supports 8 strategies: `"mean"`, `"median"`, `"inverse_error"`, `"champion"` (per-series OOF winner), `"horizon_specialist"` (per-series, per-horizon-bucket OOF weights), `"nnls"`, `"ridge"`, and `"xgb"`. |
 | `ensemble.top_k` | `int \| null` | `null` | Prunes the candidate pool per series to the top-$K$ lowest-error base models before computing ensemble weights. |
 | `ensemble.parsimony_margin` | `float` | `0.0` | Complexity guardrail (e.g., `0.01` = 1%): if a complex model or ensemble does not beat the simplest baseline (`naive_seasonal` / `theta`) by at least this relative margin on OOF folds, `"champion"` falls back to the simpler model. |
 | `ensemble.variant_policy` | `"all"` \| `"best_per_base_model"` \| `"primary_only"` | `"all"` | Controls how `<base_model>@<tag>` variants participate in ensemble blending (`"best_per_base_model"` selects the single best variant per `(ts_id, base_model)` before blending). |
-| `hierarchy.reconciliation_methods` | `list[str]` | `["bottom_up", "mint_shrink"]` | Adds `"mint_nonneg"` (active-set non-negative Minimum Trace projection) and `"cross_temporal_mint"` (simultaneous cross-sectional and temporal reconciliation) so reconciled bottom-level SKU forecasts are guaranteed $\ge 0$ and sum coherently across the tree and calendar. |
+| `hierarchy.reconciliation_methods` | `list[str]` | `["bottom_up", "wls_struct", "mint_shrink"]` | Supports 9 methods including `"mint_nonneg"` (active-set non-negative Minimum Trace projection) and `"cross_temporal_mint"` (simultaneous cross-sectional and temporal reconciliation) so reconciled bottom-level SKU forecasts are guaranteed $\ge 0$ and sum coherently across the tree and calendar. |
 
-All 9 ensemble strategies automatically propagate conformal prediction intervals (`yhat_lower`, `yhat_upper`) and score all 5 interval evaluation metrics (`coverage`, `pinball`, `interval_score`, `interval_width`, `msis`) alongside the 16 point metrics.
+All 8 ensemble strategies automatically propagate conformal prediction intervals (`yhat_lower`, `yhat_upper`) and score all 5 interval evaluation metrics (`coverage`, `pinball`, `interval_score`, `interval_width`, `msis`) alongside the 16 point metrics.
 
 ---
 
@@ -379,7 +349,8 @@ flowchart TD
     "underage_cost": 4.0,
     "overage_cost": 1.0,
     "calibration_method": "aci_normalized",
-    "aci_gamma": 0.05
+    "aci_gamma": 0.05,
+    "ensure_bq_agent": true
   },
   "ensemble": {
     "enabled": true,
@@ -439,9 +410,11 @@ assort_df = bo.optimize_assortment_df(max_skus=2)
 prepack_df = bo.optimize_prepacks_df(allow_eaches=True)
 rebal_df = bo.optimize_rebalancing_df(summary=True)
 
-# 5. Roll daily forecasts up to weekly replenishment buckets and export an interactive HTML + JSON report
+# 5. Roll daily forecasts up to weekly replenishment buckets, ask a natural-language question, and export HTML + JSON
 weekly_df = bo.rollup_time(freq="W")
 inv_df = bo.inventory_policy_df(lead_time=7.0, lead_time_std=1.0, service_level=0.95, on_hand=150.0, order_multiple=10.0)
+qa = bo.ask("Which model won on WAPE and what was the FVA lift over baseline?")
+print(qa.answer)
 bo.export_report("workbench_report.html", write_json=True)
 ```
 

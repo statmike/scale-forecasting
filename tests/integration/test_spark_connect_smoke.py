@@ -14,9 +14,9 @@ fail) if the session can't be created or reached — the documented ``main.run``
 (proven by ``test_main_orchestration_smoke``) uses the *identical* engine code, so an unreachable
 endpoint is an environment limitation, not a product defect. Run where the endpoint is reachable::
 
-    SF_PROJECT_ID=statmike-scale-forecasting \\
-    SF_CONNECTION=statmike-scale-forecasting.us-central1.sf-iceberg \\
-    SF_WAREHOUSE_URI=gs://statmike-scale-forecasting-warehouse/warehouse \\
+    SF_PROJECT_ID=your-gcp-project-id \\
+    SF_CONNECTION=your-gcp-project-id.us-central1.sf-iceberg \\
+    SF_WAREHOUSE_URI=gs://your-gcp-project-id-warehouse/warehouse \\
     SF_DATASET_ID=scale_forecasting \\
     SF_DATAPROC_SUBNET=projects/<p>/regions/<r>/subnetworks/<s> \\
         uv run pytest -m "spark and gcp" tests/integration/test_spark_connect_smoke.py

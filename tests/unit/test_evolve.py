@@ -465,7 +465,7 @@ def test_mcp_run_auto_forecast_supports_evolve_target_while_keeping_11_tools(
     """MCP `run_auto_forecast` dispatches to `Forecaster.evolve` when `evolve_target` is set."""
     server = McpServer(repo_root=REPO_ROOT)
     tools = server.list_tools()
-    assert len(tools) == 13
+    assert len(tools) == 14
     auto_tool = next(t for t in tools if t["name"] == "run_auto_forecast")
     props = auto_tool["inputSchema"]["properties"]
     assert "evolve_target" in props
@@ -1057,3 +1057,37 @@ def test_evolve_similarity_kernel_target_and_track_p_policy_actions(
     assert isinstance(ev_res, EvolveResult)
     assert ev_res.target == "similarity_kernel"
     assert "compute_evolved_similarity_kernel" in ev_res.champion_code
+
+
+def test_extract_run_artifacts_requires_project_for_run_id_and_works_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`_extract_run_artifacts` never silently falls back to a hardcoded developer project."""
+    from scale_forecasting.errors import ConfigError
+    from scale_forecasting.evolve.evaluator import _extract_run_artifacts
+
+    monkeypatch.delenv("SF_PROJECT_ID", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+
+    # Simulate unavailable ADC so string run_id fails clearly with ConfigError
+    import google.auth
+
+    monkeypatch.setattr(
+        google.auth, "default", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no ADC"))
+    )
+    with pytest.raises(ConfigError, match="Set SF_PROJECT_ID or pass project_id="):
+        _extract_run_artifacts("some-bq-run-id-1234567890ab")
+
+    # Pure offline dict input succeeds with zero env and never requires GCP project
+    oof_df = pd.DataFrame(
+        {
+            "ts_id": ["s1", "s1"],
+            "ds": pd.date_range("2025-01-01", periods=2, freq="D"),
+            "model_type": ["theta", "theta"],
+            "y_true": [10.0, 12.0],
+            "yhat": [10.5, 11.5],
+        }
+    )
+    extracted = _extract_run_artifacts({"run_id": "offline-1", "oof_df": oof_df})
+    assert extracted["run_id"] == "offline-1"
+    assert len(extracted["oof_df"]) == 2
