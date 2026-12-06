@@ -527,12 +527,13 @@ def _solve_constrained_qp(
                             f"{diff_target:.4f} lies outside unlocked feasible range "
                             f"[{min_d:.4f}, {max_d:.4f}]."
                         )
-                elif np.all(np.abs(diff_row) <= 1e-12):
-                    if abs(float(c_eq[r1] - c_eq[r2])) > _FEAS_TOL * max(1.0, abs(float(c_eq[r1]))):
-                        raise GoalSeekInfeasibleError(
-                            f"Contradictory equality constraints on identical node set: "
-                            f"{c_eq[r1]:.4f} != {c_eq[r2]:.4f}."
-                        )
+                elif np.all(np.abs(diff_row) <= 1e-12) and abs(
+                    float(c_eq[r1] - c_eq[r2])
+                ) > _FEAS_TOL * max(1.0, abs(float(c_eq[r1]))):
+                    raise GoalSeekInfeasibleError(
+                        f"Contradictory equality constraints on identical node set: "
+                        f"{c_eq[r1]:.4f} != {c_eq[r2]:.4f}."
+                    )
 
     # Build block-diagonal W and W_inv across the H horizon steps.
     w_inv_blocks: list[np.ndarray] = []
