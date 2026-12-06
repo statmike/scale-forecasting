@@ -66,6 +66,7 @@ os.environ.update(SF_PROJECT_ID="example-project", SF_REGION="us-central1",
                   SF_REGISTRY_DATASET_ID="sf_registry", SF_SOURCE_DATASET_ID="sf_source",
                   SF_CODE_BUCKET="example-bucket")
 
+import pyarrow  # Verify core ABI parity (e.g. pyarrow<26 with numpy<2)
 import scale_forecasting
 from scale_forecasting import agent_surfaces, backtest, calibration, config, dag, ensembler
 from scale_forecasting import features, hpo, launch_plan, main, mcp, playground, reconciliation

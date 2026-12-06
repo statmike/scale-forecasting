@@ -56,7 +56,9 @@ dependencies = [
     "pandas>=2.2,<3",
     # numpy is capped <2 because neuralprophet references np.NaN, which NumPy 2.0 removed.
     "numpy>=1.26,<2",
-    "pyarrow>=16.0",
+    # pyarrow is capped <26 while numpy stays <2: pyarrow 26+ raises ImportError at import time
+    # when NumPy < 2.0 is installed (`pyarrow requires NumPy 2.0 or newer`). Lift alongside numpy<2.
+    "pyarrow>=16.0,<26",
     "statsmodels>=0.14",
     "scipy>=1.11",
     "scikit-learn>=1.5",
@@ -128,7 +130,9 @@ notebook = [
 # client lives there); this adds the Spark client itself.
 spark = [
     "scale-forecasting[gcp]",
-    "pyspark>=3.5",
+    # Capped <4 to stay on Spark 3.5 (matching Dataproc Serverless runtimes 2.2 and 2.3 and keeping
+    # dataproc-spark-connect on the 0.9.x/0.7.x line instead of jumping to Spark 4 / py3.12 workers).
+    "pyspark>=3.5,<4",
     # Client-side only — lets a notebook drive the engine over a Dataproc Spark Connect endpoint
     # (an injected DataprocSparkSession). NEVER imported by the engine modules (they run on-cluster
     # against a classic session), so the same engine code runs as a batch and over Connect (G1).
