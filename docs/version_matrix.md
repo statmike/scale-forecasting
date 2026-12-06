@@ -33,9 +33,9 @@ flowchart TD
 | Surface | Where it runs | Runtime version | Base runtime Python | **Effective Python** | Spark / Ray | How Python is set |
 |---------|---------------|-----------------|---------------------|----------------------|-------------|-------------------|
 | **Project / kernel** | local `uv`, Colab `sf-main` | — | — | **3.11.15** | Ray >=2.52 (client) | `.python-version` (3.11.15); Colab template PATCHed to `py311`. (`pyproject.toml` `requires-python = ">=3.11,<3.13"` is the *package's* install range, see below) |
-| **Custom container** | attached to batch, Spark Connect, Vertex, GCE & GKE | — | — | **3.11.15** | Spark 3.5.x / Ray 2.59.0 | `docker/Dockerfile` — `uv` installs 3.11.15 (from `.python-version`) into `/opt/venv` on `debian:12-slim` |
+| **Custom container** | attached to batch, Spark Connect, Vertex, GCE & GKE | — | — | **3.11.15** | Spark 3.5.x / Ray 2.61.0 | `docker/Dockerfile` — `uv` installs 3.11.15 (from `.python-version`) into `/opt/venv` on `debian:12-slim` |
 | **Dataproc batch** (`explode`) | Serverless | **2.2** (default) | 3.12 | **3.11** ← *container wins* | Spark 3.5.3 | container image attached on **every** submit (`submit.py`), overriding base |
-| **Vertex CustomJob · GCE Single-VM · GKE (`job` & `ray`)** | Vertex AI, GCE COS, GKE Autopilot/Standard | — | — | **3.11.15** | Ray 2.59.0 (when `gke_mode="ray"`) | runs `/opt/venv/bin/python` directly inside the shared runtime container image |
+| **Vertex CustomJob · GCE Single-VM · GKE (`job` & `ray`)** | Vertex AI, GCE COS, GKE Autopilot/Standard | — | — | **3.11.15** | Ray 2.61.0 (when `gke_mode="ray"`) | runs `/opt/venv/bin/python` directly inside the shared runtime container image |
 | **Spark Connect** (nb03, interactive) | Serverless session | **2.3** | 3.11 | **3.11** | Spark 3.5.3 | runtime 2.3 base is already 3.11 **and** container attached |
 | **Ray on Vertex** (`ray_mode="vertex"`) | Vertex Ray cluster | Ray **2.47** | 3.11 | **3.11** | Ray 2.47.1 (cluster) | `ray_infra.py` pins `python_version="3.11"`, `ray_version="2.47"`; client uses `ray>=2.52` over REST Jobs API |
 | **Vertex AI AutoML** (`vertex_automl`) | Vertex AI Pipelines & Training | Managed | Managed | **3.11.15** (launcher) / Managed (pipeline) | — | launcher runs in `3.11.15`; remote AutoML stages execute inside Google-managed Kubeflow / AutoML containers |

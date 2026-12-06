@@ -218,7 +218,7 @@ VERTEX_BOOTSTRAP_CODE: str = (
 )
 
 RAY_GKE_BOOTSTRAP_CODE: str = (
-    "import os, subprocess, sys, tempfile, time, zipfile, google.cloud.storage as gcs\n"
+    "import os, secrets, subprocess, sys, tempfile, time, zipfile, google.cloud.storage as gcs\n"
     "td = tempfile.mkdtemp(prefix='sf_ray_gke_')\n"
     "os.environ.setdefault('MPLCONFIGDIR', os.path.join(td, 'mpl'))\n"
     "if not os.access(os.getcwd(), os.W_OK):\n"
@@ -238,6 +238,7 @@ RAY_GKE_BOOTSTRAP_CODE: str = (
     "sys.path.insert(0, code_dir)\n"
     "started_local_head = False\n"
     "if not os.environ.get('RAY_ADDRESS'):\n"
+    "    os.environ.setdefault('RAY_AUTH_TOKEN', secrets.token_hex(32))\n"
     "    cmd = [\n"
     "        '/opt/venv/bin/ray', 'start', '--head', '--port=6379',\n"
     "        '--include-dashboard=false', '--disable-usage-stats',\n"

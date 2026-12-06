@@ -209,6 +209,15 @@ def test_plan_gke_job_ray_mode_and_kuberay_manifests() -> None:
     head_job = manifests["job"]
     head_cmd = head_job["spec"]["template"]["spec"]["containers"][0]["command"]
     assert head_cmd[2] == RAY_GKE_BOOTSTRAP_CODE
+    head_env = {
+        e["name"]: e["value"] for e in head_job["spec"]["template"]["spec"]["containers"][0]["env"]
+    }
+    worker_env = {
+        e["name"]: e["value"]
+        for e in manifests["worker_deployment"]["spec"]["template"]["spec"]["containers"][0]["env"]
+    }
+    assert len(head_env["RAY_AUTH_TOKEN"]) == 64
+    assert worker_env["RAY_AUTH_TOKEN"] == head_env["RAY_AUTH_TOKEN"]
 
     # Single-node Ray-on-GKE omits Service and Deployment
     plan_single = plan_gke_job(
@@ -235,6 +244,16 @@ def test_plan_gke_job_ray_mode_and_kuberay_manifests() -> None:
     assert kuberay["apiVersion"] == "ray.io/v1"
     assert kuberay["kind"] == "RayCluster"
     assert kuberay["spec"]["workerGroupSpecs"][0]["replicas"] == 1
+    kr_head_env = {
+        e["name"]: e["value"]
+        for e in kuberay["spec"]["headGroupSpec"]["template"]["spec"]["containers"][0]["env"]
+    }
+    kr_worker_env = {
+        e["name"]: e["value"]
+        for e in kuberay["spec"]["workerGroupSpecs"][0]["template"]["spec"]["containers"][0]["env"]
+    }
+    assert len(kr_head_env["RAY_AUTH_TOKEN"]) == 64
+    assert kr_worker_env["RAY_AUTH_TOKEN"] == kr_head_env["RAY_AUTH_TOKEN"]
 
 
 def test_build_gke_cluster_spec_and_quota_demands() -> None:

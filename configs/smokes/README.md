@@ -43,7 +43,7 @@ You can run any smoke configuration directly with `main`, or through the automat
 uv run python -m scale_forecasting.main --config configs/smokes/14_full_dag.json --dry-run
 
 # Run a single smoke configuration through the end-to-end verification harness
-uv run python -m tests.smokes.smoke_harness --only 01_serverless_cpu
+uv run python -m tests.smokes.smoke_harness configs/smokes/01_serverless_cpu.json --force --no-rerun
 
 # Run the Cloud Composer / Airflow end-to-end smoke
 uv run python -m tests.smokes.airflow_smoke --config configs/smokes/15_airflow_multi_engine.json
