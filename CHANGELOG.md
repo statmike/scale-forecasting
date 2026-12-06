@@ -11,6 +11,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.10.1] - 2026-12-06
+
+### Fixed
+
+- **Core `pyarrow<26` & Spark `pyspark<4` Dependency Stability Caps ([`pyproject.toml`](./pyproject.toml), [`.github/dependabot.yml`](./.github/dependabot.yml), [`tests/unit/test_core_install.py`](./tests/unit/test_core_install.py)):**
+  - Capped `pyarrow>=16.0,<26` while `numpy<2` remains pinned (needed for `neuralprophet`), preventing bare `pip install scale-forecasting` installs from pulling `pyarrow 26+` (which requires NumPy 2.0 and raises `ImportError` on import). Added an `import pyarrow` core ABI guard to `test_core_install.py` so Python 3.11 and 3.12 bare-install CI catches ABI clashes immediately.
+  - Capped `pyspark>=3.5,<4` to preserve Dataproc runtime 2.2/2.3 (Spark 3.5 / Python 3.11) parity and prevent dependency resolution from downgrading `dataproc-spark-connect` from `0.9.0` to `0.7.4`.
+- **Ray 2.61+ Token Authentication on GKE ([`src/scale_forecasting/gke_submit.py`](./src/scale_forecasting/gke_submit.py), [`src/scale_forecasting/code_delivery.py`](./src/scale_forecasting/code_delivery.py), [`tests/unit/test_gke_submit.py`](./tests/unit/test_gke_submit.py)):**
+  - Injected a shared ephemeral 256-bit `RAY_AUTH_TOKEN` into Ray-on-GKE head Jobs, worker Deployments, and KubeRay `RayCluster` manifests (with a defensive `os.environ.setdefault` fallback in `RAY_GKE_BOOTSTRAP_CODE`), keeping Ray 2.61+'s default-on token authentication satisfied across single-pod and multi-pod GKE clusters.
+- **Airflow CI Constraints & Lint Fixes ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml), [`src/scale_forecasting/goal_seek.py`](./src/scale_forecasting/goal_seek.py)):**
+  - Restored `protobuf` alongside `typing_extensions` in the isolated `airflow-parse` CI job after Airflow 2.10.5's constraints file downgraded `protobuf` to `4.25.x` beneath `grpc-google-iam-v1==0.14.6`.
+  - Simplified a nested `if` in `goal_seek.py` for `ruff 0.17.6` (`SIM102`).
+
+### Changed
+
+- **Refreshed Python Stack, GitHub Actions, Shared Runtime Container & Packed Worker Venv ([`uv.lock`](./uv.lock), [`docker/requirements.txt`](./docker/requirements.txt), [`docker/Dockerfile`](./docker/Dockerfile), [`src/scale_forecasting/gke_submit.py`](./src/scale_forecasting/gke_submit.py)):**
+  - Upgraded the locked Python dependency stack (`prophet 1.5.0`, `neuralforecast 3.4.0`, `pytorch-lightning 2.6.6`, `statsmodels 0.15.0`, `scikit-learn 1.9.1`, `transformers 5.26.0`, `ray 2.61.0`, `google-cloud-bigquery 3.47.1`, `google-cloud-bigquery-storage 2.44.0`, `google-cloud-aiplatform 1.165.1`, `google-cloud-dataproc 5.33.0`, `kfp 2.18.3`) and refreshed [`tests/unit/snapshots/golden_panel.json`](./tests/unit/snapshots/golden_panel.json) for the upstream `prophet`/`statsmodels` numeric updates.
+  - Updated GitHub Actions (`astral-sh/setup-uv@v10.3.2`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`), bumped `docker/Dockerfile` from `uv:0.11.2` to `uv:0.13.13`, aligned KubeRay and container docs to `ray==2.61.0`, and fixed the `smoke_harness.py` invocation example in [`configs/smokes/README.md`](./configs/smokes/README.md).
+  - Rebuilt and live-verified `spark-runtime:v1.10.1` (and `:latest`), the packed Dataproc cluster venv archive, and Ray-on-Vertex dynamic `runtime_env` across Dataproc Serverless, Dataproc Cluster, Vertex AI CustomJob, GCE Single-VM, Ray on Vertex GPU, Ray on GKE, and `chronos` foundation inference.
+
+---
+
 ## [1.10.0] - 2026-12-05
 
 ### Added

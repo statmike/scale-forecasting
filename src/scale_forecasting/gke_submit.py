@@ -13,7 +13,7 @@ Why a Google Kubernetes Engine runtime beside Spark, Vertex AI, and Compute Engi
      parallel global/deep-learning training (`engines.vertex_engine.partition_models_for_worker`),
      and GCS completion barriers (`SF_VERTEX_JOB_ID`).
 2. **Ray on GKE (``gke_mode="ray"`` or ``runtime="ray"`` with ``ray_mode="gke"``)**:
-   - Runs `engines.ray_engine.run` on GKE using ``SF_CONTAINER_IMAGE`` (``ray==2.59.0``),
+   - Runs `engines.ray_engine.run` on GKE using ``SF_CONTAINER_IMAGE`` (``ray==2.61.0``),
      bypassing Vertex Managed Ray's custom-image and Ray-version constraints while preserving
      fractional GPU packing and dynamic chunk scheduling.
    - Emits both native Kubernetes Ray manifests (Headless Service + Worker Deployment + Driver Job)
@@ -35,6 +35,7 @@ import base64
 import contextlib
 import os
 import re
+import secrets
 import tempfile
 import time
 from dataclasses import dataclass, replace
@@ -457,6 +458,7 @@ def build_kuberay_cluster_manifest(
     *,
     settings: Settings | None = None,
     labels: dict[str, str] | None = None,
+    ray_auth_token: str | None = None,
 ) -> dict[str, Any]:
     """Build a KubeRay ``ray.io/v1`` ``RayCluster`` custom resource manifest (pure)."""
     merged_labels = {
@@ -466,6 +468,7 @@ def build_kuberay_cluster_manifest(
         "sf-mode": "ray",
         **(labels or {}),
     }
+    token = ray_auth_token or secrets.token_hex(32)
     worker_replicas = max(0, plan.worker_count - 1)
     node_sel = _pod_node_selector(plan)
     head_spec: dict[str, Any] = {
@@ -475,7 +478,11 @@ def build_kuberay_cluster_manifest(
             {
                 "name": "ray-head",
                 "image": plan.image_uri,
-                "env": _pod_env_items(plan, settings=settings),
+                "env": _pod_env_items(
+                    plan,
+                    settings=settings,
+                    extra_env={"RAY_AUTH_TOKEN": token},
+                ),
                 "resources": _pod_resource_requests(plan),
                 "volumeMounts": [{"name": "dshm", "mountPath": "/dev/shm"}],
             }
@@ -488,7 +495,11 @@ def build_kuberay_cluster_manifest(
             {
                 "name": "ray-worker",
                 "image": plan.image_uri,
-                "env": _pod_env_items(plan, settings=settings),
+                "env": _pod_env_items(
+                    plan,
+                    settings=settings,
+                    extra_env={"RAY_AUTH_TOKEN": token},
+                ),
                 "resources": _pod_resource_requests(plan),
                 "volumeMounts": [{"name": "dshm", "mountPath": "/dev/shm"}],
             }
@@ -506,7 +517,7 @@ def build_kuberay_cluster_manifest(
             "labels": merged_labels,
         },
         "spec": {
-            "rayVersion": "2.59.0",
+            "rayVersion": "2.61.0",
             "headGroupSpec": {
                 "rayStartParams": {
                     "port": "6379",
@@ -541,6 +552,7 @@ def build_k8s_ray_manifests(
     *,
     settings: Settings | None = None,
     labels: dict[str, str] | None = None,
+    ray_auth_token: str | None = None,
 ) -> dict[str, Any]:
     """Build Kubernetes manifests for ``gke_mode="ray"`` (pure).
 
@@ -553,6 +565,7 @@ def build_k8s_ray_manifests(
       joining ``<job_name>-head:6379`` when ``plan.worker_count > 1``, else ``None``.
     * ``kuberay_cluster``: The KubeRay ``ray.io/v1`` ``RayCluster`` specification.
     """
+    token = ray_auth_token or secrets.token_hex(32)
     merged_labels = {
         "app": "scale-forecasting",
         "managed-by": "scale-forecasting",
@@ -580,7 +593,10 @@ def build_k8s_ray_manifests(
                 "env": _pod_env_items(
                     plan,
                     settings=settings,
-                    extra_env={"SF_RAY_EXPECTED_NODES": str(plan.worker_count)},
+                    extra_env={
+                        "SF_RAY_EXPECTED_NODES": str(plan.worker_count),
+                        "RAY_AUTH_TOKEN": token,
+                    },
                 ),
                 "resources": _pod_resource_requests(plan),
                 "volumeMounts": [{"name": "dshm", "mountPath": "/dev/shm"}],
@@ -651,6 +667,7 @@ def build_k8s_ray_manifests(
                         extra_env={
                             "SF_PACKAGE_URI": plan.package_uri,
                             "SF_RAY_HEAD_ADDRESS": f"{head_svc_name}:6379",
+                            "RAY_AUTH_TOKEN": token,
                         },
                     ),
                     "resources": _pod_resource_requests(plan),
@@ -689,7 +706,9 @@ def build_k8s_ray_manifests(
         "job": job_manifest,
         "head_service": head_service,
         "worker_deployment": worker_deployment,
-        "kuberay_cluster": build_kuberay_cluster_manifest(plan, settings=settings, labels=labels),
+        "kuberay_cluster": build_kuberay_cluster_manifest(
+            plan, settings=settings, labels=labels, ray_auth_token=token
+        ),
     }
 
 

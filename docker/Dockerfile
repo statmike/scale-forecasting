@@ -74,7 +74,7 @@ ENV LD_LIBRARY_PATH="/usr/local/nvidia/lib64:${LD_LIBRARY_PATH}"
 
 # --- uv: the single tool that manages BOTH the interpreter and the dependencies ------------------
 # Pin uv itself so the build tool is reproducible (matches the version dev + CI use).
-COPY --from=ghcr.io/astral-sh/uv:0.11.2 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /usr/local/bin/uv
 
 ENV VENV=/opt/venv
 ENV UV_PROJECT_ENVIRONMENT=${VENV} \
