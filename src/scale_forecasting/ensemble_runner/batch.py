@@ -247,32 +247,37 @@ def _ensemble_batch(
 
     ts_filter = "" if ts_ids is None else " AND ts_id IN UNNEST(@ts_ids)"
 
-    def _query(sql: str) -> Any:
-        params: list[Any] = [bigquery.ScalarQueryParameter("run_id", "STRING", run_id)]
+    models = list(cfg.models)
+
+    def _query(sql: str, extra_params: list[Any] | None = None) -> Any:
+        params: list[Any] = [
+            bigquery.ScalarQueryParameter("run_id", "STRING", run_id),
+            bigquery.ArrayQueryParameter("models", "STRING", models),
+        ]
         if ts_ids is not None:
             params.append(bigquery.ArrayQueryParameter("ts_ids", "STRING", ts_ids))
+        if extra_params:
+            params.extend(extra_params)
         job_config = bigquery.QueryJobConfig(query_parameters=params)
         return client.query(sql, job_config=job_config, job_id_prefix=job_id_prefix).result()
 
-    models = list(cfg.models)
-    model_list = ", ".join(f"'{m}'" for m in models)
     metric = cfg.backtest.decision_metric
     base_pred_sql = base_read_sql(
         dataset,
         "forecast_predictions",
         "ts_id, model_type, forecast_date, yhat, yhat_lower, yhat_upper",
-        model_list,
+        "",
         ts_filter,
-        # The base models' rows carry a NULL `ensemble_id`, and the `model_type IN (...)` filter
-        # already excludes the ensemble's own; the grain is still partitioned on it so a future
-        # caller that widens the model list cannot collapse two ensembles into one row.
+        # The base models' rows carry a NULL `ensemble_id`, and the `model_type IN UNNEST(@models)`
+        # filter already excludes the ensemble's own; the grain is still partitioned on it so a
+        # future caller that widens the model list cannot collapse two ensembles into one row.
         dedupe_by="run_id, ts_id, model_type, ensemble_id, forecast_date",
     )
     oof_sql = base_read_sql(
         dataset,
         "backtest_oof",
         ", ".join(OOF_READ_COLUMNS),
-        model_list,
+        "",
         ts_filter,
         dedupe_by="run_id, ts_id, model_type, ensemble_id, fold_id, forecast_date",
     )
@@ -282,8 +287,8 @@ def _ensemble_batch(
         # `backtest_refit` rides along on the read the decision metric already needs, so the
         # ensemble can say how its members were scored without a fourth query — see
         # `ensemble_refit_mode`.
-        f"ts_id, model_type, backtest_refit, {metric}",
-        model_list,
+        f"ts_id, model_type, backtest_refit, `{metric}`",
+        "",
         ts_filter,
         extra=" AND fold_id IS NULL",
         # `fold_id` stays in the grain even though `extra` pins it to NULL: the partition describes
@@ -309,7 +314,15 @@ def _ensemble_batch(
     artifact_uris: dict[str, str] = {}
     learned_weights, artifacts, learned_basis = fit_learned(oof_df, cfg)
     for strategy, wmap in learned_weights.items():
-        pred_rows.extend(_apply_weights(base_df, wmap, run_id, strategy))
+        pred_rows.extend(
+            _apply_weights(
+                base_df,
+                wmap,
+                run_id,
+                strategy,
+                artifact_bytes=artifacts.get(strategy),
+            )
+        )
         artifact_uris[strategy] = upload_artifact_bytes(
             artifacts[strategy],
             f"ensemble_{ensemble_id}_{strategy}.pkl",
@@ -317,7 +330,11 @@ def _ensemble_batch(
             settings.artifact_root,
         )
 
-    ens_oof = combine_oof(oof_df, cfg, learned_weights) if not oof_df.empty else pd.DataFrame()
+    ens_oof = (
+        combine_oof(oof_df, cfg, learned_weights, learned_artifacts=artifacts)
+        if not oof_df.empty
+        else pd.DataFrame()
+    )
     pred_rows = calibrate_ensemble_predictions(pred_rows, ens_oof, cfg)
 
     from ..simplex import enforce_simplex_closure, has_simplex_models
@@ -542,30 +559,45 @@ def _ensemble_batch(
     if use_sql_scales:
         from ..engines.bigquery_names import source_ref
         from ..engines.bigquery_sql import series_filter, snapshot_clause
+        from ..engines.bq_sql.identifiers import freq_for, quote_bq_ident
 
-        source = source_ref(cfg, dataset)
-        idc, datec, targetc = cfg.data.ts_id_col, cfg.data.date_col, cfg.data.target_col
+        source = source_ref(cfg, settings.dataset_ref)
+        idc_q = quote_bq_ident(cfg.data.ts_id_col)
+        datec_q = quote_bq_ident(cfg.data.date_col)
+        targetc_q = quote_bq_ident(cfg.data.target_col)
         snap = snapshot_clause(cfg.data.snapshot_millis)
-        sfilter = series_filter(cfg, source, idc, snapshot_millis=cfg.data.snapshot_millis)
+        sfilter = series_filter(cfg, source, idc_q, snapshot_millis=cfg.data.snapshot_millis)
+        _, unit = freq_for(cfg)
+        is_subdaily = unit == "HOUR"
         dm_expr = (
-            f"ABS(CAST({targetc} AS FLOAT64) - LAG(CAST({targetc} AS FLOAT64), {period}) "
-            f"OVER (PARTITION BY {idc} ORDER BY {datec}))"
+            f"ABS(CAST({targetc_q} AS FLOAT64) - LAG(CAST({targetc_q} AS FLOAT64), {period}) "
+            f"OVER (PARTITION BY {idc_q} ORDER BY {datec_q}))"
             if period is not None and period >= 1
             else "CAST(NULL AS FLOAT64)"
         )
         for c_str in raw_cutoffs:
-            where_parts = [f"DATE({datec}) <= DATE('{c_str}')"]
+            cutoff_ts = pd.Timestamp(c_str)
+            if is_subdaily:
+                if cutoff_ts.tzinfo is None:
+                    cutoff_ts = cutoff_ts.tz_localize("UTC")
+                where_parts = [f"TIMESTAMP({datec_q}) <= @cutoff"]
+                cutoff_param = bigquery.ScalarQueryParameter(
+                    "cutoff", "TIMESTAMP", cutoff_ts.to_pydatetime()
+                )
+            else:
+                where_parts = [f"DATE({datec_q}) <= @cutoff"]
+                cutoff_param = bigquery.ScalarQueryParameter("cutoff", "DATE", cutoff_ts.date())
             if sfilter:
                 where_parts.append(sfilter)
             if ts_ids is not None:
-                where_parts.append(f"CAST({idc} AS STRING) IN UNNEST(@ts_ids)")
+                where_parts.append(f"CAST({idc_q} AS STRING) IN UNNEST(@ts_ids)")
             scale_sql = (
                 "WITH diffs AS (\n"
-                f"  SELECT CAST({idc} AS STRING) AS ts_id,\n"
-                f"    ABS(CAST({targetc} AS FLOAT64) - LAG(CAST({targetc} AS FLOAT64), 1) "
-                f"OVER (PARTITION BY {idc} ORDER BY {datec})) AS d1,\n"
-                f"    POW(CAST({targetc} AS FLOAT64) - LAG(CAST({targetc} AS FLOAT64), 1) "
-                f"OVER (PARTITION BY {idc} ORDER BY {datec}), 2) AS d1_sq,\n"
+                f"  SELECT CAST({idc_q} AS STRING) AS ts_id,\n"
+                f"    ABS(CAST({targetc_q} AS FLOAT64) - LAG(CAST({targetc_q} AS FLOAT64), 1) "
+                f"OVER (PARTITION BY {idc_q} ORDER BY {datec_q})) AS d1,\n"
+                f"    POW(CAST({targetc_q} AS FLOAT64) - LAG(CAST({targetc_q} AS FLOAT64), 1) "
+                f"OVER (PARTITION BY {idc_q} ORDER BY {datec_q}), 2) AS d1_sq,\n"
                 f"    {dm_expr} AS dm\n"
                 f"  FROM `{source}`{snap}\n"
                 f"  WHERE {' AND '.join(where_parts)}\n"
@@ -574,7 +606,7 @@ def _ensemble_batch(
                 "FROM diffs\n"
                 "GROUP BY ts_id"
             )
-            scale_df = _query(scale_sql).to_dataframe()
+            scale_df = _query(scale_sql, extra_params=[cutoff_param]).to_dataframe()
             for tid, s1, s2, sm in zip(
                 scale_df["ts_id"].tolist(),
                 scale_df["s1"].tolist(),
@@ -868,56 +900,19 @@ def _apply_weights(
     wmap: dict[str, float],
     run_id: str,
     strategy: str,
+    *,
+    artifact_bytes: bytes | None = None,
 ) -> list[dict[str, Any]]:
-    """Blend base predictions by learned weights → ``ensemble_<strategy>`` prediction rows (pure).
+    """Blend base predictions by learned weights (or ``XGBRegressor.predict``) → prediction rows."""
+    from ..ensembler.blend import apply_learned_weights
 
-    ``base_df`` is long-format ``(ts_id, model_type, forecast_date, yhat, yhat_lower, yhat_upper)``.
-    For each ``(ts_id, forecast_date)`` the weighted mean is taken over **whichever base models are
-    present**, with the weights renormalized to sum to 1 over that present subset — so a date where
-    only some base models forecast (the disjoint Spark-future / native-held-out case) still yields a
-    well-defined blend rather than a NULL. Rows where no weighted base model is present, or the
-    present weights sum to zero, are dropped. Pure (no GCP) so it is unit-tested offline."""
-    model_type = f"ensemble_{strategy}"
-    rows: list[dict[str, Any]] = []
-    if base_df.empty:
-        return rows
-    models = [m for m in wmap if m in set(base_df["model_type"].unique())]
-    if not models:
-        return rows
-    weights = np.array([wmap[m] for m in models], dtype=float)
-
-    def _blend(value_col: str) -> Any:
-        wide = base_df.pivot_table(
-            index=["ts_id", "forecast_date"], columns="model_type", values=value_col
-        ).reindex(columns=models)
-        vals = wide.to_numpy(dtype=float)
-        present = ~np.isnan(vals)
-        wrow = present * weights  # zero out absent models per row
-        denom = wrow.sum(axis=1)
-        num = np.nansum(np.where(present, vals, 0.0) * weights, axis=1)
-        blended = np.where(denom > 0.0, num / np.where(denom > 0.0, denom, 1.0), np.nan)
-        return wide.index, blended
-
-    index, yhat = _blend("yhat")
-    _, lower = _blend("yhat_lower")
-    _, upper = _blend("yhat_upper")
-    for (ts_id, forecast_date), yh, lo, up in zip(index, yhat, lower, upper, strict=True):
-        if np.isnan(yh):
-            continue
-        rows.append(
-            {
-                "run_id": run_id,
-                "ts_id": ts_id,
-                "model_type": model_type,
-                "compute_engine": "ensemble",
-                "forecast_date": forecast_date,
-                "yhat": float(yh),
-                "yhat_lower": None if np.isnan(lo) else float(lo),
-                "yhat_upper": None if np.isnan(up) else float(up),
-                "quantiles": None,
-            }
-        )
-    return rows
+    return apply_learned_weights(
+        base_df,
+        wmap,
+        run_id,
+        strategy,
+        artifact_bytes=artifact_bytes,
+    )
 
 
 drain_ready = _drain_ready

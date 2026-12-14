@@ -9,11 +9,23 @@ from typing import TYPE_CHECKING, Any
 
 from ..metrics import METRIC_NAMES
 from .descriptions_tables import (
-    TABLE_COLUMN_DESCRIPTIONS,
-    TABLE_DESCRIPTIONS,
-    metric_description,
+    METRIC_COLUMN_DESCRIPTIONS as METRIC_COLUMN_DESCRIPTIONS,
 )
-from .descriptions_views import VIEW_COLUMN_DESCRIPTIONS, VIEW_DESCRIPTIONS
+from .descriptions_tables import (
+    TABLE_COLUMN_DESCRIPTIONS as TABLE_COLUMN_DESCRIPTIONS,
+)
+from .descriptions_tables import (
+    TABLE_DESCRIPTIONS as TABLE_DESCRIPTIONS,
+)
+from .descriptions_tables import (
+    metric_description as metric_description,
+)
+from .descriptions_views import (
+    VIEW_COLUMN_DESCRIPTIONS as VIEW_COLUMN_DESCRIPTIONS,
+)
+from .descriptions_views import (
+    VIEW_DESCRIPTIONS as VIEW_DESCRIPTIONS,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -33,14 +45,16 @@ def sql_escape_description(text: str) -> str:
 
 # Historical columns retained only on pre-v1.0 BigQuery registries (never emitted in fresh DDL,
 # documented by `sync_existing_descriptions` so analysts & DataAgents ignore retired fields).
-LEGACY_COLUMN_DESCRIPTIONS: Mapping[str, dict[str, str]] = MappingProxyType(
+LEGACY_COLUMN_DESCRIPTIONS: Mapping[str, Mapping[str, str]] = MappingProxyType(
     {
-        "run_registry": {
-            "spark_method": (
-                "Deprecated pre-v1.0 column (unused on current runs); query run_jobs.runtime or "
-                "v_run_jobs.runtime instead."
-            ),
-        },
+        "run_registry": MappingProxyType(
+            {
+                "spark_method": (
+                    "Deprecated pre-v1.0 column (unused on current runs); query "
+                    "run_jobs.runtime or v_run_jobs.runtime instead."
+                ),
+            }
+        ),
     }
 )
 

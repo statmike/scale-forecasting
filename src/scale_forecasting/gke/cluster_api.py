@@ -149,13 +149,37 @@ def create_gke_cluster(
             f"(HTTP {resp.status_code}): {resp.text[:500]}"
         )
     op = resp.json()
-    _wait_gke_operation(project_id, location, op.get("name", ""), session=sess)
-    cluster = get_gke_cluster(project_id, location, plan.cluster_name, session=sess)
-    if cluster is None or cluster.get("status") != "RUNNING":
-        raise EngineError(
-            f"GKE cluster {plan.cluster_name!r} in {location} did not reach RUNNING after create"
+    try:
+        _wait_gke_operation(project_id, location, op.get("name", ""), session=sess)
+        cluster = get_gke_cluster(project_id, location, plan.cluster_name, session=sess)
+        if cluster is None or cluster.get("status") != "RUNNING":
+            raise EngineError(
+                f"GKE cluster {plan.cluster_name!r} in {location} did not reach RUNNING "
+                "after create"
+            )
+        return cluster
+    except Exception:
+        _log.warning(
+            "Rolling back partially created GKE cluster %s in %s after create-wait failure",
+            plan.cluster_name,
+            location,
         )
-    return cluster
+        try:
+            delete_gke_cluster(
+                project_id,
+                location,
+                plan.cluster_name,
+                wait=False,
+                session=sess,
+            )
+        except Exception as rollback_exc:  # noqa: BLE001 - preserve original create failure
+            _log.warning(
+                "Rollback delete for GKE cluster %s in %s failed: %r",
+                plan.cluster_name,
+                location,
+                rollback_exc,
+            )
+        raise
 
 
 def delete_gke_cluster(

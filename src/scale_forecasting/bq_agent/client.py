@@ -7,6 +7,7 @@ Re-exports all contracts, parsers, CRUD operations, and ``BQChatSession`` from
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -47,6 +48,8 @@ from .conversation import BQChatSession as _BaseBQChatSession
 from .conversation import ask_registry as _ask_registry_impl
 from .identifiers import default_agent_id, resolve_target_coordinates
 from .rest import build_authorized_session
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from ..settings import Settings

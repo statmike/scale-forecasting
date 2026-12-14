@@ -45,12 +45,13 @@ if TYPE_CHECKING:
 #   "zero"   — a signed quantity where either sign is a fault. Only `bias`.
 #
 # This distinction exists because three separate places used to answer the question by assuming
-# "lower", and were therefore wrong for two of the fifteen metrics — `inverse_error` gave a model
-# with 50% interval coverage nearly twice the weight of one with 95%, `prune_threshold` dropped the
-# accurate model and kept the broken one, and a model whose bias happened to be negative got weight
-# zero for being *good*. A config can name any registered metric as its `decision_metric`, so a
-# lower-is-better assumption is not a safe default; it is a silent inversion. Declaring the
-# direction on the metric class is what keeps the answer next to the number it describes.
+# "lower", and were therefore wrong for higher-is-better and signed metrics — `inverse_error` gave
+# a model with 50% interval coverage nearly twice the weight of one with 95%, `prune_threshold`
+# dropped the accurate model and kept the broken one, and a model whose bias happened to be
+# negative got weight zero for being *good*. A config can name any registered metric as its
+# `decision_metric`, so a lower-is-better assumption is not a safe default; it is a silent
+# inversion. Declaring the direction on the metric class is what keeps the answer next to the
+# number it describes.
 MetricDirection = Literal["lower", "higher", "zero"]
 
 

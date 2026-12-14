@@ -284,8 +284,8 @@ def _walk_folds(
 
     if scheme == "expanding_stale":
         # The primary arm *is* the blind arm here, so there is no second arm and ``yhat_stale``
-        # stays NULL. That is the whole point of the scheme: one identical question, asked of all
-        # sixteen models, with nothing varying between them but the model.
+        # stays NULL. That is the whole point of the scheme: one identical question, asked across
+        # all registered models, with nothing varying between them but the model.
         return [
             (_predict_blind(blind, X, base, f, gap, y, cfg), None) for f in folds
         ], "extrapolate"

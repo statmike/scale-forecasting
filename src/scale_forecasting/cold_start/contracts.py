@@ -58,10 +58,15 @@ class ColdStartDonorPool:
     min_obs: int
     donors: tuple[DonorProfile, ...]
     pooled_residual_quantiles: dict[float, float]
-    attribute_Hierarchy: tuple[tuple[str, ...], ...] = ()
+    attribute_hierarchy: tuple[tuple[str, ...], ...] = ()
     group_archetypes: dict[str, str] = field(default_factory=dict)
     group_oof_lift_pct: dict[str, float] = field(default_factory=dict)
     group_kappa: dict[str, float] = field(default_factory=dict)
+
+    @property
+    def attribute_Hierarchy(self) -> tuple[tuple[str, ...], ...]:
+        """Deprecated mixed-case alias for :attr:`attribute_hierarchy`."""
+        return self.attribute_hierarchy
 
 
 ColdStartDonorCatalog = ColdStartDonorPool

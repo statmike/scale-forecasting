@@ -199,22 +199,62 @@ def ensemble_cross_runs(
         )
 
     dataset = resolved.registry_dataset_ref
-    model_list = ", ".join(f"'{m}'" for m in merged_cfg.models)
     client = bigquery_client(resolved.project_id)
     copy_params = [
         bigquery.ArrayQueryParameter("source_run_ids", "STRING", run_ids),
+        bigquery.ArrayQueryParameter("models", "STRING", list(merged_cfg.models)),
         bigquery.ScalarQueryParameter("target_run_id", "STRING", out_run_id),
         bigquery.ScalarQueryParameter("created_at", "TIMESTAMP", created_at),
     ]
-    for table, dedupe_by in (
-        ("forecast_predictions", "src.ts_id, src.model_type, src.forecast_date"),
-        ("backtest_oof", "src.ts_id, src.model_type, src.fold_id, src.forecast_date"),
-        ("forecast_metadata", "src.ts_id, src.model_type, src.fold_id"),
-    ):
-        sql = cross_run_copy_sql(dataset, table, model_list, dedupe_by)
-        client.query(sql, job_config=bigquery.QueryJobConfig(query_parameters=copy_params)).result()
+    try:
+        for table, dedupe_by in (
+            ("forecast_predictions", "src.ts_id, src.model_type, src.forecast_date"),
+            ("backtest_oof", "src.ts_id, src.model_type, src.fold_id, src.forecast_date"),
+            ("forecast_metadata", "src.ts_id, src.model_type, src.fold_id"),
+        ):
+            sql = cross_run_copy_sql(dataset, table, "", dedupe_by)
+            client.query(
+                sql, job_config=bigquery.QueryJobConfig(query_parameters=copy_params)
+            ).result()
 
-    run_ensembles(merged_cfg, out_run_id, settings=resolved)
+        run_ensembles(merged_cfg, out_run_id, settings=resolved)
+    except Exception as exc:
+        err_msg = str(exc)[:500]
+        if existing_summary is None:
+            failed_at = datetime.now(UTC)
+            fail_elapsed = round(time.monotonic() - t0, 3)
+            for label, fn in (
+                (
+                    "job",
+                    lambda: update_job(
+                        job_key,
+                        settings=resolved,
+                        status="FAILED",
+                        ended_at=failed_at,
+                        runtime_seconds=fail_elapsed,
+                        failure_reason=err_msg,
+                    ),
+                ),
+                (
+                    "header",
+                    lambda: update_header(
+                        out_run_id,
+                        settings=resolved,
+                        status="FAILED",
+                        runtime_seconds=fail_elapsed,
+                    ),
+                ),
+            ):
+                try:
+                    fn()
+                except Exception as cleanup_exc:  # noqa: BLE001 - preserve original failure
+                    log.warning(
+                        "cross-run ensemble failure cleanup (%s) failed for %s: %s",
+                        label,
+                        out_run_id,
+                        cleanup_exc,
+                    )
+        raise
     elapsed = round(time.monotonic() - t0, 3)
     ended_at = datetime.now(UTC)
     if existing_summary is None:

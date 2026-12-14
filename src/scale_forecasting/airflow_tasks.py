@@ -424,6 +424,7 @@ def delete_spark_cluster(config_uri: str, ti: Any = None) -> None:
         try:
             teardown_shared_cluster(name, region, settings)
         except Exception as exc:  # noqa: BLE001 - keep tearing down; re-raised below
+            _log.warning("shared Spark cluster teardown failed for %s (%s): %s", name, region, exc)
             first_error = first_error or exc
     if first_error is not None:
         raise first_error

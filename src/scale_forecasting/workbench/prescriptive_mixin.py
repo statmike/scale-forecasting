@@ -173,17 +173,21 @@ class WorkbenchPrescriptiveMixin:
                     from ..registry.reads import resolve_settings
 
                     resolved = resolve_settings(self._settings)
-                    source = source_ref(self._config, resolved.registry_dataset_ref)
+                    source = source_ref(self._config, resolved.dataset_ref)
                     idc, datec = self._config.data.ts_id_col, self._config.data.date_col
                     sfilter = series_filter(self._config, source, idc)
                     where_clause = f" WHERE {sfilter}" if sfilter else ""
-                    sql = f"SELECT * FROM `{source}`{where_clause} ORDER BY {idc}, {datec}"
+                    sql = f"SELECT * FROM `{source}`{where_clause} ORDER BY `{idc}`, `{datec}`"
                     client = bigquery_client(resolved.project_id)
                     df_src = client.query(sql).to_dataframe()
                     if not df_src.empty:
                         hist_df = df_src
                 except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
-                    _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
+                    _log.warning(
+                        "Failed to read source history `%s` in _resolve_track_k_frames: %s",
+                        self._config.data.source_table,
+                        _sup_exc,
+                    )
 
         if preds_df is not None and "segment" in preds_df.columns:
             fc_mask = preds_df["segment"] == "forecast"
@@ -548,24 +552,31 @@ class WorkbenchPrescriptiveMixin:
         ):
             panel = self._auto_session.data_df
         if panel is None and run_id is not None:
-            try:
-                from ..engines.bigquery_names import source_ref
-                from ..engines.bigquery_sql import series_filter
-                from ..registry.reads import resolve_settings
+            from ..engines.bigquery_names import source_ref
+            from ..engines.bigquery_sql import series_filter
+            from ..errors import RegistryError
+            from ..registry.reads import resolve_settings
 
-                resolved = resolve_settings(self._settings)
-                source = source_ref(self._config, resolved.registry_dataset_ref)
-                idc, datec = self._config.data.ts_id_col, self._config.data.date_col
-                sfilter = series_filter(self._config, source, idc)
-                where_clause = f" WHERE {sfilter}" if sfilter else ""
-                sql = f"SELECT * FROM `{source}`{where_clause} ORDER BY {idc}, {datec}"
+            resolved = resolve_settings(self._settings)
+            source = source_ref(self._config, resolved.dataset_ref)
+            idc, datec = self._config.data.ts_id_col, self._config.data.date_col
+            sfilter = series_filter(self._config, source, idc)
+            where_clause = f" WHERE {sfilter}" if sfilter else ""
+            sql = f"SELECT * FROM `{source}`{where_clause} ORDER BY `{idc}`, `{datec}`"
+            try:
                 client = bigquery_client(resolved.project_id)
                 df = client.query(sql).to_dataframe()
-                if not df.empty:
-                    panel = df
-            except Exception as _exc:  # noqa: BLE001 - fall back to synthetic sample data when offline
-                _log.debug("Handled fallback exception in %s: %s", __name__, _exc)
-                panel = None
+            except Exception as exc:
+                raise RegistryError(
+                    f"Failed to read source table `{source}` for run_id={run_id!r} during "
+                    f"promo_elasticity_df: {exc}"
+                ) from exc
+            if df.empty:
+                raise RegistryError(
+                    f"Source table `{source}` returned 0 rows for run_id={run_id!r}; pass "
+                    "explicit `data=` to run offline."
+                )
+            panel = df
         if panel is None:
             panel = sample_data(
                 n_series=min(self._config.data.series_limit or 3, 5),

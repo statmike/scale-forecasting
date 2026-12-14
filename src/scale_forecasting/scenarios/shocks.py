@@ -63,7 +63,7 @@ def _parse_single_shock(spec: Any) -> list[dict[str, Any]]:
                 op = "mul"
             elif op_raw in ("pct", "percent", "%"):
                 op = "mul"
-                val = 1.0 + (val / 100.0 if abs(val) > 1.0 else val)
+                val = 1.0 + (val / 100.0)
             elif op_raw in ("add", "delta", "+"):
                 op = "add"
             elif op_raw == "-":
@@ -87,7 +87,7 @@ def _parse_single_shock(spec: Any) -> list[dict[str, Any]]:
             ]
         if "pct" in spec:
             pct_v = float(spec["pct"])
-            factor = 1.0 + (pct_v / 100.0 if abs(pct_v) > 1.0 else pct_v)
+            factor = 1.0 + (pct_v / 100.0)
             return [{"op": "mul", "value": factor, "start_date": start_d, "end_date": end_d}]
         if "delta" in spec or "add" in spec:
             dv = float(spec.get("delta", spec.get("add", 0.0)))

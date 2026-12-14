@@ -370,6 +370,7 @@ def _expected_series(
     try:
         millis = snapshot_millis_for(run_id, settings=resolved)
     except Exception as exc:  # noqa: BLE001 - a missing denominator is reported, not raised
+        _log.debug("Snapshot lookup failed for %s during retry planning: %s", run_id, exc)
         return None, f"snapshot unreadable ({exc}); never-ran cells NOT counted"
     if millis is None:
         return None, "run header carries no input snapshot; never-ran cells NOT counted"

@@ -7,8 +7,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import Bounds, LinearConstraint, milp
-from scipy.sparse import csc_matrix
+from scipy.optimize import Bounds, milp
 
 from .contracts import (
     ASSORTMENT_OPTIMIZER_COLUMNS,
@@ -225,7 +224,8 @@ def optimize_assortment(
     space_map = _resolve_sku_param(shelf_space, ts_ids, 1.0, df=ref_df, ts_id_col="ts_id")
     for ts in ts_ids:
         price_map[ts] = max(0.01, price_map[ts])
-        cost_map[ts] = max(0.0, min(cost_map[ts], price_map[ts] * 0.98))
+        # Preserve true unit_cost including loss-leader SKUs (unit_cost > base_price — P0-72).
+        cost_map[ts] = max(0.0, float(cost_map[ts]))
         space_map[ts] = max(1e-6, space_map[ts])
 
     pair_sim = _build_pairwise_similarity_map(
@@ -391,65 +391,47 @@ def optimize_assortment(
         walk_saved = float(walk_penalty_weight) * m_i * d_i * t_ij
         c_vec[n_skus + e_idx] = -(m_j * d_i * t_ij + walk_saved)
 
-    rows_a: list[np.ndarray] = []
-    rows_lb: list[float] = []
-    rows_ub: list[float] = []
+    from ..prescriptive_frames import SparseConstraintBuilder
+
+    builder = SparseConstraintBuilder(n_vars)
 
     # 1. Edge coupling constraints:
     #    y_{i->j} + z_i <= 1  (only transfers if i is delisted)
     #    y_{i->j} - z_j <= 0  (only transfers to j if j is kept)
     for e_idx, (i_idx, j_idx, _sim, _t_ij) in enumerate(edges):
-        row1 = np.zeros(n_vars, dtype=float)
-        row1[i_idx] = 1.0
-        row1[n_skus + e_idx] = 1.0
-        rows_a.append(row1)
-        rows_lb.append(-np.inf)
-        rows_ub.append(1.0)
-
-        row2 = np.zeros(n_vars, dtype=float)
-        row2[j_idx] = -1.0
-        row2[n_skus + e_idx] = 1.0
-        rows_a.append(row2)
-        rows_lb.append(-np.inf)
-        rows_ub.append(0.0)
+        builder.add_row(((i_idx, 1.0), (n_skus + e_idx, 1.0)), -np.inf, 1.0)
+        builder.add_row(((j_idx, -1.0), (n_skus + e_idx, 1.0)), -np.inf, 0.0)
 
     # 2. SKU count bounds: min_skus <= sum_i z_i <= max_skus
     if is_feasible:
-        row_cnt = np.zeros(n_vars, dtype=float)
-        row_cnt[:n_skus] = 1.0
-        rows_a.append(row_cnt)
-        rows_lb.append(float(eff_min_skus))
-        rows_ub.append(float(eff_max_skus))
+        builder.add_row(
+            [(i_idx, 1.0) for i_idx in range(n_skus)], float(eff_min_skus), float(eff_max_skus)
+        )
 
     # 3. Shelf space cap: sum_i s_i z_i <= max_shelf_space
     if is_feasible and max_shelf_space is not None:
-        row_sp = np.zeros(n_vars, dtype=float)
-        for i_idx, ts_i in enumerate(ts_ids):
-            row_sp[i_idx] = space_map[ts_i]
-        rows_a.append(row_sp)
-        rows_lb.append(-np.inf)
-        rows_ub.append(float(max_shelf_space))
+        builder.add_row(
+            [(i_idx, space_map[ts_i]) for i_idx, ts_i in enumerate(ts_ids)],
+            -np.inf,
+            float(max_shelf_space),
+        )
 
     # 4. Category retention floor: sum_i D_i z_i + sum_e D_i t_ij y_e >= rho_min * sum_i D_i
     if is_feasible and min_category_retention is not None and total_base_units > 0.0:
         rho = float(np.clip(min_category_retention, 0.0, 1.0))
-        row_ret = np.zeros(n_vars, dtype=float)
-        for i_idx, ts_i in enumerate(ts_ids):
-            row_ret[i_idx] = base_demand[ts_i]
-        for e_idx, (i_idx, _j_idx, _sim, t_ij) in enumerate(edges):
-            row_ret[n_skus + e_idx] = base_demand[ts_ids[i_idx]] * t_ij
-        rows_a.append(row_ret)
-        rows_lb.append(rho * total_base_units)
-        rows_ub.append(np.inf)
+        ret_entries = [(i_idx, base_demand[ts_i]) for i_idx, ts_i in enumerate(ts_ids)]
+        ret_entries.extend(
+            (n_skus + e_idx, base_demand[ts_ids[i_idx]] * t_ij)
+            for e_idx, (i_idx, _j_idx, _sim, t_ij) in enumerate(edges)
+        )
+        builder.add_row(ret_entries, rho * total_base_units, np.inf)
 
     z_sol = np.ones(n_skus, dtype=float)
     y_sol = np.zeros(n_edges, dtype=float)
     solver_ok = False
 
     if is_feasible:
-        constraints = (
-            LinearConstraint(csc_matrix(np.vstack(rows_a)), rows_lb, rows_ub) if rows_a else None
-        )
+        constraints = builder.to_linear_constraint() if len(builder) > 0 else None
         res = milp(
             c=c_vec,
             integrality=integrality,
@@ -460,13 +442,18 @@ def optimize_assortment(
             solver_ok = True
             z_sol = np.round(np.clip(res.x[:n_skus], 0.0, 1.0))
             y_sol = np.clip(res.x[n_skus:], 0.0, 1.0)
-        elif min_category_retention is not None:
+        else:
             is_feasible = False
-            relaxation_hint = (
-                f"min_category_retention={float(min_category_retention):.2f} is infeasible under "
-                f"max_skus={eff_max_skus} / max_shelf_space={max_shelf_space} because delisted "
-                f"SKUs incur walk_rate losses. Lower min_category_retention or increase max_skus."
-            )
+            if min_category_retention is not None:
+                relaxation_hint = (
+                    f"min_category_retention={float(min_category_retention):.2f} is infeasible "
+                    f"under max_skus={eff_max_skus} / max_shelf_space={max_shelf_space} because "
+                    "delisted SKUs incur walk_rate losses. Lower min_category_retention or "
+                    "increase max_skus."
+                )
+            elif relaxation_hint is None:
+                msg = getattr(res, "message", "")
+                relaxation_hint = f"Assortment MILP did not find a feasible solution ({msg})."
 
     if not solver_ok:
         # Deterministic greedy fallback ranking by net standalone profit per unit of shelf space.
@@ -527,7 +514,9 @@ def optimize_assortment(
                 }
             )
 
-    status_str = "infeasible" if not is_feasible else ("optimal" if solver_ok else "feasible")
+    if not solver_ok:
+        is_feasible = False
+    status_str = "optimal" if (is_feasible and solver_ok) else "infeasible"
     assort_rows: list[dict[str, Any]] = []
     base_net_profit = 0.0
     opt_net_profit = 0.0

@@ -23,6 +23,7 @@ from .gke.manifests import (
     build_k8s_indexed_job_manifest,
     build_k8s_ray_manifests,
     build_kuberay_cluster_manifest,
+    build_ray_auth_secret_manifest,
 )
 from .gke.manifests import pod_env_items as _pod_env_items
 from .gke.manifests import pod_node_selector as _pod_node_selector
@@ -35,7 +36,7 @@ from .gke.plan import GKE_OP_TIMEOUT_S as _GKE_OP_TIMEOUT_S
 from .gke.plan import HTTP_TIMEOUT_S as _HTTP_TIMEOUT_S
 from .gke.plan import POLL_INTERVAL_SECONDS as _POLL_INTERVAL_SECONDS
 from .gke.plan import WATCHDOG_CHECK_SECONDS as _WATCHDOG_CHECK_SECONDS
-from .gke.plan import GkeJobPlan, plan_gke_job
+from .gke.plan import GkeJobPlan, ephemeral_cluster_name, plan_gke_job
 from .gke.plan import ephemeral_cluster_name as _ephemeral_cluster_name
 from .gke.submit import build_parser as _build_parser
 from .gke.submit import main, submit_gke
@@ -68,8 +69,10 @@ __all__ = [
     "build_k8s_indexed_job_manifest",
     "build_k8s_ray_manifests",
     "build_kuberay_cluster_manifest",
+    "build_ray_auth_secret_manifest",
     "create_gke_cluster",
     "delete_gke_cluster",
+    "ephemeral_cluster_name",
     "get_gke_cluster",
     "k8s_job_state",
     "main",

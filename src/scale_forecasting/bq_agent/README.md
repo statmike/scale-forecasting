@@ -7,7 +7,7 @@ This isolated subpackage turns any `scale-forecasting` BigQuery Registry dataset
 ## Architecture & Single-Responsibility Module Map
 
 ```mermaid
-flowchart LR
+flowchart TD
     subgraph Metadata["1. Self-Documenting Registry & Knowledge Catalog"]
         direction TB
         M1["registry/metadata.py · ddl.py · views.py<br/>5 Registry Tables + 11 Analytical Views<br/>100% Column & Object OPTIONS(description=...)"]

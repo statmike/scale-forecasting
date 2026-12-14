@@ -280,6 +280,16 @@ def compute_tail_risk(
     all_alphas = sorted({0.90, 0.95, 0.99, eff_alpha, *(float(a) for a in alphas)})
     eff_lead = lead_time if lead_time is not None else lead_times
 
+    preds_by_tid: dict[str, pd.DataFrame] = (
+        {
+            str(k): g
+            for k, g in predictions_df.groupby(predictions_df[ts_id_col].astype(str), sort=False)
+        }
+        if predictions_df is not None
+        and not predictions_df.empty
+        and ts_id_col in predictions_df.columns
+        else {}
+    )
     rows: list[dict[str, Any]] = []
     for (tid, m_name), grp in work.groupby([ts_id_col, "model_type"], sort=False):
         tid_str = str(tid)
@@ -306,8 +316,8 @@ def compute_tail_risk(
         # Independent-horizon (i.i.d.) cumulative std from per-step marginal variances.
         step_vars = np.var(lead_mat, axis=0, ddof=1 if n_paths > 1 else 0)
         iid_std = float(np.sqrt(np.maximum(np.sum(step_vars), 0.0)))
-        if predictions_df is not None and not predictions_df.empty:
-            p_sub = predictions_df[predictions_df[ts_id_col].astype(str) == tid_str]
+        if tid_str in preds_by_tid:
+            p_sub = preds_by_tid[tid_str]
             if "model_type" in p_sub.columns:
                 p_m = p_sub[p_sub["model_type"].astype(str) == str(m_name)]
                 if not p_m.empty:

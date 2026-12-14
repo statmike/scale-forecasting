@@ -419,7 +419,7 @@ class OutputConfig(BaseModel):
     under `backtest`, and the docs are a product surface here.
 
     Every model emits one number per future date, so something decides what that number is. For a
-    long time this project decided by accident: ten of sixteen models built their band from
+    long time this project decided by accident: most models built their band from
     residual quantiles, the frame assembler took the 0.5 quantile as ``yhat``, and the shipped
     forecast was silently ``prediction + median(in-sample residual)`` — un-named, un-configurable,
     and applied to some models and not others. Measurement said the correction was worth keeping

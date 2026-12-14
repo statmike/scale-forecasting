@@ -363,8 +363,8 @@ class BaseModel(ABC):
 
         **Why these are not metrics, and why that distinction is load-bearing.** A scored metric is
         a pure function of ``(y_true, yhat, y_train, bounds)`` that the *framework* computes, so it
-        means the same thing for all sixteen models and a leaderboard can rank on it. A diagnostic
-        is whatever the library happened to expose: it exists for some models and not others, and
+        means the same thing across all registered models and a leaderboard can rank on it. A
+        diagnostic is whatever the library happened to expose: it exists for some models and not
         where two models both report an "AIC" the two numbers are not on a comparable scale. Put
         one in the metric panel and you get a leaderboard column that looks uniform and is not —
         which is exactly the failure the framework-computes-metrics rule exists to prevent. So this

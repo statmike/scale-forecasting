@@ -215,7 +215,7 @@ def resolve_gce_candidates(
     explicit = [c for c in raw if c.zone is not None]
     if explicit:
         return explicit
-    zones = US_ZONES.get(settings.region, [f"{settings.region}-a"])
+    zones = US_ZONES.get(settings.region, (f"{settings.region}-a",))
     return [
         Candidate(region=settings.region, zone=z, subnetwork_uri=infra.subnetwork_uri)
         for z in zones

@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from ..errors import get_logger
+from ..seasonality import seasonal_period
 
 _log = get_logger(__name__)
 
@@ -29,6 +30,8 @@ PROMO_ELASTICITY_COLUMNS: tuple[str, ...] = (
     "pull_forward_dip",
     "net_incremental_units",
     "net_causal_elasticity",
+    "net_promo_lift_pct",
+    "own_price_elasticity",
     "promo_lift_pct",
     "naive_ols_lift",
     "confounding_bias_pct",
@@ -107,41 +110,90 @@ def _detect_treatment_cols(
 detect_treatment_cols = _detect_treatment_cols
 
 
+def _harmonic_schedule_for_freq(
+    dates: pd.Series,
+    freq: str | None,
+) -> tuple[tuple[tuple[float, tuple[int, ...]], ...], bool]:
+    """Derive cadence-appropriate Fourier harmonic periods from ``freq`` or timestamps (P0-79)."""
+    period = seasonal_period(freq) if freq else None
+    if period is None and len(dates) >= 2:
+        diffs = dates.sort_values().diff().dropna()
+        if not diffs.empty:
+            med_diff = pd.Timedelta(diffs.median())
+            med_hours = float(med_diff.total_seconds()) / 3600.0
+            if med_hours <= 2.0:
+                period = 24
+            elif med_hours <= 48.0:
+                period = 7
+            elif med_hours <= 14.0 * 24.0:
+                period = 52
+            elif med_hours <= 45.0 * 24.0:
+                period = 12
+            elif med_hours <= 120.0 * 24.0:
+                period = 4
+            else:
+                period = 1
+    base_p = float(period or 7)
+    if base_p == 24.0:
+        return (((base_p, (1, 2, 3)), (base_p * 7.0, (1, 2))), True)
+    if base_p == 52.0:
+        return (((52.1775, (1, 2, 3)), (13.0444, (1, 2))), False)
+    if base_p == 12.0:
+        return (((base_p, (1, 2, 3)), (base_p / 3.0, (1, 2))), False)
+    if base_p == 4.0:
+        return (((base_p, (1, 2)),), False)
+    if base_p <= 1.0:
+        return ((), False)
+    return (
+        (
+            (base_p, (1, 2)),
+            (30.4375, (1, 2)),
+            (91.25, (1, 2)),
+            (365.25, (1, 2, 3)),
+        ),
+        True,
+    )
+
+
 def _build_seasonal_nuisance_matrix(
     dates: pd.Series,
     extra_controls: pd.DataFrame | None = None,
+    *,
+    freq: str | None = None,
 ) -> np.ndarray:
-    """Build nuisance control matrix $W_t$ (trend, day-of-week, and Fourier harmonics)."""
+    """Build cadence-aware nuisance matrix $W_t$ (trend, calendar, and Fourier harmonics)."""
     dt = pd.to_datetime(dates)
     n = len(dt)
     t_idx = np.arange(n, dtype=np.float64)
     t_norm = (t_idx - np.mean(t_idx)) / max(1.0, float(np.std(t_idx)))
 
-    # Day-of-week one-hot (6 dummies to avoid collinearity with intercept)
-    dow = dt.dt.dayofweek.to_numpy(dtype=np.int64)
-    dow_cols = [(dow == d).astype(np.float64) for d in range(6)]
-
-    # Multi-harmonic Fourier basis for weekly (7d), monthly (30.4375d), and annual/sub-annual cycles
-    doy = dt.dt.dayofyear.to_numpy(dtype=np.float64)
-    fourier_cols: list[np.ndarray] = []
-    for period, orders in ((7.0, (1, 2)), (30.4375, (1, 2)), (91.25, (1, 2)), (365.25, (1, 2, 3))):
-        for k in orders:
-            angle = 2.0 * np.pi * k * t_idx / period
-            fourier_cols.append(np.sin(angle))
-            fourier_cols.append(np.cos(angle))
-    # Also include day-of-year harmonic phase
-    for k in (1, 2):
-        angle_doy = 2.0 * np.pi * k * doy / 365.25
-        fourier_cols.append(np.sin(angle_doy))
-        fourier_cols.append(np.cos(angle_doy))
-
+    schedule, include_dow = _harmonic_schedule_for_freq(dt, freq)
     cols: list[np.ndarray] = [
         np.ones(n, dtype=np.float64),
         t_norm,
         t_norm**2,
-        *dow_cols,
-        *fourier_cols,
     ]
+    if include_dow:
+        dow = dt.dt.dayofweek.to_numpy(dtype=np.int64)
+        for d_val in range(6):
+            dummy = (dow == d_val).astype(np.float64)
+            if float(np.std(dummy)) > 1e-9:
+                cols.append(dummy)
+
+    fourier_cols: list[np.ndarray] = []
+    for period, orders in schedule:
+        for k in orders:
+            angle = 2.0 * np.pi * k * t_idx / period
+            fourier_cols.append(np.sin(angle))
+            fourier_cols.append(np.cos(angle))
+    # Annual calendar phase derived from actual timestamps (avoids daily index aliasing).
+    doy = dt.dt.dayofyear.to_numpy(dtype=np.float64)
+    if float(np.std(doy)) > 1e-9:
+        for k in (1, 2):
+            angle_doy = 2.0 * np.pi * k * doy / 365.25
+            fourier_cols.append(np.sin(angle_doy))
+            fourier_cols.append(np.cos(angle_doy))
+    cols.extend(fourier_cols)
     if extra_controls is not None and not extra_controls.empty:
         for c in extra_controls.columns:
             vals = (

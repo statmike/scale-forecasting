@@ -113,7 +113,6 @@ EMPIRICAL_MODEL_FIT_PRIORS: Mapping[str, tuple[float, float]] = MappingProxyType
         # Vertex AI AutoML family (4 models — amortized per series in cloud workflow)
         "vertex_l2l": (12.000, 22.000),
         "vertex_automl": (12.000, 22.000),
-        "vertex_AutoML": (12.000, 22.000),
         "vertex_seq2seq": (8.500, 15.000),
         "vertex_tft": (10.500, 18.000),
         "vertex_tide": (9.500, 16.500),

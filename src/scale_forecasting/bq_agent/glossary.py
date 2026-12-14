@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from .contracts import BQAgentScope
@@ -15,6 +16,8 @@ from .glossary_terms import (
 )
 from .identifiers import default_glossary_id, slug_resource_id
 from .rest import build_authorized_session
+
+logger = logging.getLogger(__name__)
 
 
 def _slug_id(raw: str) -> str:

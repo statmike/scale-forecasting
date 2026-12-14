@@ -8,7 +8,7 @@ from typing import Any
 
 from ..errors import ScaleForecastError
 from ..registry.ids import make_run_id
-from .validation import parse_run_config_input
+from .validation import parse_run_config_input, resolve_safe_write_path
 
 _MAX_REVIEW_RECORDS = 500
 
@@ -91,6 +91,16 @@ def handle_registry_tool(
         from ..errors import require_extra
         from ..settings import Settings
 
+        rep_path_rev = args.get("export_report_path")
+        safe_rep_path_rev = (
+            resolve_safe_write_path(
+                str(rep_path_rev),
+                repo_root=repo_root,
+                allowed_suffixes=frozenset({".html", ".htm", ".json"}),
+            )
+            if rep_path_rev
+            else None
+        )
         require_extra("gcp", purpose="review_run")
         settings = Settings.resolve()
         run_id = str(args["run_id"])
@@ -135,7 +145,6 @@ def handle_registry_tool(
         want_clear = bool(args.get("include_clearance", False)) or isinstance(opt_clear_rev, dict)
         opt_cv_rev = args.get("optimize_contract_volume_params")
         want_cv = bool(args.get("include_contract_volume", False)) or isinstance(opt_cv_rev, dict)
-        rep_path_rev = args.get("export_report_path")
         if (
             want_fva
             or want_decay
@@ -450,10 +459,10 @@ def handle_registry_tool(
                 gs_df_rev = gs_res_rev
                 out["goal_seek"] = gs_df_rev.to_dict(orient="records")
                 out["goal_seek_summary"] = summarize_goal_seek(gs_df_rev).to_dict(orient="records")
-            if rep_path_rev and pred_df is not None:
+            if safe_rep_path_rev is not None and pred_df is not None:
                 written_r = export_report(
                     {"run_id": run_id, "oof_df": oof_df, "predictions_df": pred_df},
-                    str(rep_path_rev),
+                    str(safe_rep_path_rev),
                     metric=metric,
                     goal_seek_df=gs_df_rev,
                 )

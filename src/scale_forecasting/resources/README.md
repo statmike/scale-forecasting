@@ -10,7 +10,7 @@ This subpackage translates **what a model family needs per cell** (from [`profil
 Every function in `resources/` is **pure** (zero network or cloud I/O), making the entire sizing pipeline deterministic and unit-tested offline in [`tests/unit/test_resources.py`](../../../tests/unit/test_resources.py).
 
 ```mermaid
-flowchart LR
+flowchart TD
     prof["WorkloadProfile<br/>(profiling/)<br/>CPU · RSS memory · GPU VRAM · wall time"]
     cfg["RunConfig.compute<br/>machine_type · machine_family · gpu_type<br/>workers · min_workers · max_workers"]
     cat["Hardware Catalog (catalog.py)<br/>Machine shapes (n1, n2, n2d, e2, c2, g2, a2)<br/>GPU specs (T4 16 GB · L4 24 GB · A100 40/80 GB)"]

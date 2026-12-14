@@ -1,7 +1,7 @@
 """Out-of-fold calibration of the point forecast and the prediction interval — pure.
 
 Every model has to emit one number per future date, so something decides what that number
-*means*. Until this module existed, the decision was an accident: ten of sixteen models built
+*means*. Until this module existed, the decision was an accident: most models built
 their band with `BaseModel.residual_intervals`, `_assemble_frame` took the 0.5 quantile of that
 band as `yhat`, and the shipped point forecast was silently `prediction + median(in-sample
 residual)`. Nobody chose it, nothing named it, and the other six models got no such correction —
@@ -138,7 +138,7 @@ _MIN_FOLDS_FOR_AUTO = 3
 # The prediction frame after calibration: `models.base_model.PREDICTION_COLUMNS` plus the one
 # column only this module can produce. A model cannot emit `yhat_adjusted` — the correction is
 # estimated from folds the model itself never sees — so putting it in the model contract would mean
-# sixteen models each filling a column none of them owns. The two constants stay separate and
+# every model each filling a column none of them owns. The two constants stay separate and
 # `tests/unit/test_calibration.py` pins the relationship, which is the part that could drift.
 # Spelled out literally rather than derived, because importing `base_model` here would reach
 # `models/__init__` and pull the whole model stack onto the submit path.

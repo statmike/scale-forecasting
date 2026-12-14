@@ -5,7 +5,7 @@ Different forecasting models have vastly different resource footprints: a `naive
 The `profiling` subpackage determines each model's per-cell resource profile (`WorkloadProfile`) — either from a curated offline **baseline table** (`baseline.py`), by **measuring a small stratified sample** of series before the main fan-out (`measure.py`), or from a prior run in the registry (`source.py`) — and uses those costs to pack balanced work buckets (`cost.py`) and size compute fleets ([`resources/`](../resources/README.md)).
 
 ```mermaid
-flowchart LR
+flowchart TD
     mode["compute.profile.source<br/>'auto' · 'baseline' · 'measure' · &lt;run_id&gt;"]
 
     subgraph sources["Profile Resolution (source.py)"]

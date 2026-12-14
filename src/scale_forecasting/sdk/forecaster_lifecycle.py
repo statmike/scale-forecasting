@@ -569,6 +569,9 @@ class ForecasterLifecycleMixin:
                     spark=spark, n_series=n_series, max_executors=max_executors
                 )
             except BaseException as exc:  # noqa: BLE001 - re-raised on main thread
+                _log.debug(
+                    "Background run_live worker captured exception for %s: %r", target_rid, exc
+                )
                 outcome["error"] = exc
 
         thread = threading.Thread(target=_worker, name=f"sf-run-{target_rid}", daemon=True)

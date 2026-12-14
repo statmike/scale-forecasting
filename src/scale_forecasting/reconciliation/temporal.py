@@ -178,14 +178,22 @@ def reconcile_temporal_matrix(
                 g_single[start_step:end_step, col_idx] = 1.0 / float(mid_k)
     else:
         w_mat = _temporal_covariance(spec, norm_method, residuals_by_k)
-        reg = 1e-8 * max(float(np.trace(w_mat)) / max(1, n_nodes), 1.0)
-        w_reg = w_mat + reg * np.eye(n_nodes, dtype=float)
+        # G = (S^T W^{-1} S)^{-1} S^T W^{-1} is strictly invariant to positive rescaling of W.
+        # Normalize W by its mean diagonal before adding relative ridge jitter so large-magnitude
+        # series (y ~ 1e6) never suffer unscaled +1e-10*I shrinkage (P0-59).
+        w_scale = max(float(np.trace(w_mat)) / max(1, n_nodes), 1e-30)
+        w_norm = w_mat / w_scale
+        w_reg = w_norm + 1e-8 * np.eye(n_nodes, dtype=float)
         winv_s = np.linalg.solve(w_reg, s_mat)
         st_winv_s = s_mat.T @ winv_s
-        g_single = np.linalg.solve(
-            st_winv_s + 1e-10 * np.eye(m, dtype=float),
-            winv_s.T,
-        )
+        st_scale = max(float(np.trace(st_winv_s)) / max(1, m), 1e-30)
+        try:
+            g_single = np.linalg.solve(
+                st_winv_s + 1e-12 * st_scale * np.eye(m, dtype=float),
+                winv_s.T,
+            )
+        except np.linalg.LinAlgError:
+            g_single, _, _, _ = np.linalg.lstsq(st_winv_s, winv_s.T, rcond=None)
 
     if use_full_horizon and spec.n_macro_periods > 1:
         return np.kron(np.eye(spec.n_macro_periods, dtype=float), g_single)

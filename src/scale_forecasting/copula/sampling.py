@@ -64,29 +64,42 @@ def _sample_copula_uniforms(
         return np.clip(u_draws, _PROB_EPS, 1.0 - _PROB_EPS)
 
     if copula_type == "iman_conover":
-        # Iman-Conover (1982) rank reordering on stratified Van der Waerden scores.
+        # Joint Iman-Conover (1982) rank reordering on stratified Van der Waerden scores using
+        # the full Kronecker Cholesky factor (L_N \otimes L_H) so both cross-series and temporal
+        # correlations are preserved without unnormalized blending attenuation (P0-66).
         u_ic = np.empty((n_paths, n_series, h), dtype=float)
         base_grid = (np.arange(1, n_paths + 1, dtype=float) - 0.5) / float(n_paths)
         vdw_scores = stats.norm.ppf(base_grid)
+        total_dim = n_series * h
+        score_tensor = np.empty((n_paths, n_series, h), dtype=float)
         for i in range(n_series):
-            # Build independent random permutations of Van der Waerden normal scores.
-            score_mat = np.column_stack([rng.permutation(vdw_scores) for _ in range(h)])
-            if n_paths >= 4 and h >= 2:
-                emp_cov = np.cov(score_mat, rowvar=False)
-                emp_corr = _nearest_correlation_matrix(emp_cov)
-                chol_emp = np.linalg.cholesky(emp_corr)
-                # Map uncorrelated scores to target correlation chol_h and z_corr.
-                if n_series > 1:
-                    target_scores = (
-                        0.7 * (score_mat @ np.linalg.solve(chol_emp.T, chol_h.T))
-                        + 0.3 * z_corr[:, i, :]
-                    )
-                else:
-                    target_scores = score_mat @ np.linalg.solve(chol_emp.T, chol_h.T)
-            else:
-                target_scores = z_corr[:, i, :]
             for step_j in range(h):
-                order = np.argsort(np.argsort(target_scores[:, step_j]))
+                score_tensor[:, i, step_j] = rng.permutation(vdw_scores)
+
+        if n_paths >= total_dim + 4 and total_dim >= 2 and total_dim <= 256:
+            flat_scores = score_tensor.reshape(n_paths, total_dim)
+            emp_cov = np.cov(flat_scores, rowvar=False)
+            emp_corr = _nearest_correlation_matrix(emp_cov)
+            chol_emp = np.linalg.cholesky(emp_corr)
+            chol_target = np.kron(chol_n, chol_h) if n_series > 1 else chol_h
+            # T = M @ (L_emp^T)^{-1} @ L_target^T has exact sample correlation L_target @ L_target^T
+            target_scores = (flat_scores @ np.linalg.solve(chol_emp.T, chol_target.T)).reshape(
+                n_paths, n_series, h
+            )
+        elif n_series > 1:
+            target_scores = np.einsum("ij,sjk,lk->sil", chol_n, score_tensor, chol_h)
+        elif n_paths >= 4 and h >= 2:
+            score_mat = score_tensor[:, 0, :]
+            emp_cov = np.cov(score_mat, rowvar=False)
+            emp_corr = _nearest_correlation_matrix(emp_cov)
+            chol_emp = np.linalg.cholesky(emp_corr)
+            target_scores = (score_mat @ np.linalg.solve(chol_emp.T, chol_h.T))[:, None, :]
+        else:
+            target_scores = z_corr
+
+        for i in range(n_series):
+            for step_j in range(h):
+                order = np.argsort(np.argsort(target_scores[:, i, step_j]))
                 u_ic[:, i, step_j] = base_grid[order]
         return np.clip(u_ic, _PROB_EPS, 1.0 - _PROB_EPS)
 

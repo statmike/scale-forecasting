@@ -28,59 +28,19 @@ def _apply_learned_weights(
     wmap: dict[str, float],
     run_id: str,
     strategy: str,
+    *,
+    artifact_bytes: bytes | None = None,
 ) -> list[dict[str, Any]]:
-    """Blend base predictions by learned weights into ``ensemble_<strategy>`` rows (pure)."""
-    model_type = f"ensemble_{strategy}"
-    rows: list[dict[str, Any]] = []
-    if base_df.empty:
-        return rows
-    models = [m for m in wmap if m in set(base_df["model_type"].unique())]
-    if not models:
-        return rows
-    weights = np.array([wmap[m] for m in models], dtype=float)
+    """Blend base predictions by learned weights (or ``XGBRegressor.predict``) into rows (pure)."""
+    from ..ensembler.blend import apply_learned_weights
 
-    def _blend(value_col: str, target_index: Any = None) -> Any:
-        if value_col not in base_df.columns:
-            empty_idx = target_index if target_index is not None else pd.MultiIndex.from_tuples([])
-            return empty_idx, np.full(len(empty_idx), np.nan, dtype=float)
-        wide = base_df.pivot_table(
-            index=["ts_id", "forecast_date"],
-            columns="model_type",
-            values=value_col,
-            dropna=False,
-        )
-        if target_index is not None:
-            wide = wide.reindex(index=target_index, columns=models)
-        else:
-            wide = wide.reindex(columns=models)
-        vals = wide.to_numpy(dtype=float)
-        present = ~np.isnan(vals)
-        wrow = present * weights
-        denom = wrow.sum(axis=1)
-        num = np.nansum(np.where(present, vals, 0.0) * weights, axis=1)
-        blended = np.where(denom > 0.0, num / np.where(denom > 0.0, denom, 1.0), np.nan)
-        return wide.index, blended
-
-    index, yhat = _blend("yhat")
-    _, lower = _blend("yhat_lower", index)
-    _, upper = _blend("yhat_upper", index)
-    for (ts_id, forecast_date), yh, lo, up in zip(index, yhat, lower, upper, strict=True):
-        if np.isnan(yh):
-            continue
-        rows.append(
-            {
-                "run_id": run_id,
-                "ts_id": ts_id,
-                "model_type": model_type,
-                "compute_engine": "ensemble",
-                "forecast_date": forecast_date,
-                "yhat": float(yh),
-                "yhat_lower": None if np.isnan(lo) else float(lo),
-                "yhat_upper": None if np.isnan(up) else float(up),
-                "quantiles": None,
-            }
-        )
-    return rows
+    return apply_learned_weights(
+        base_df,
+        wmap,
+        run_id,
+        strategy,
+        artifact_bytes=artifact_bytes,
+    )
 
 
 def _execute_local_panel_pass(
@@ -517,21 +477,30 @@ def _execute_local_panel_pass(
             combine_calculated(base_pred_df, ens_cfg, metric_df, oof_df)
         )
         learned_weights: dict[str, dict[str, float]] = {}
+        learned_artifacts: dict[str, bytes] = {}
         if not oof_df.empty and any(
             s in ("nnls", "ridge", "xgb") for s in ens_cfg.ensemble.strategies
         ):
             try:
-                learned_weights, _, _ = fit_learned(oof_df, ens_cfg)
+                learned_weights, learned_artifacts, _ = fit_learned(oof_df, ens_cfg)
             except Exception as exc:  # noqa: BLE001 - best-effort stage
                 _log.warning("Local pass stage skipped after error: %r", exc)
             for strategy, wmap in learned_weights.items():
                 ens_pred_rows.extend(
-                    _apply_learned_weights(base_pred_df, wmap, ens_cfg.run_name, strategy)
+                    _apply_learned_weights(
+                        base_pred_df,
+                        wmap,
+                        ens_cfg.run_name,
+                        strategy,
+                        artifact_bytes=learned_artifacts.get(strategy),
+                    )
                 )
 
         if not oof_df.empty:
             try:
-                ens_oof_df = combine_oof(oof_df, ens_cfg, learned_weights)
+                ens_oof_df = combine_oof(
+                    oof_df, ens_cfg, learned_weights, learned_artifacts=learned_artifacts
+                )
             except Exception as exc:  # noqa: BLE001 - best-effort stage
                 _log.warning("Local pass stage skipped after error: %r", exc)
         if ens_pred_rows:

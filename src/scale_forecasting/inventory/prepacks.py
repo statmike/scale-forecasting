@@ -8,8 +8,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import Bounds, LinearConstraint, milp
-from scipy.sparse import csc_matrix
+from scipy.optimize import Bounds, milp
 
 from .contracts import (
     DEFAULT_PREPACK_BUNDLES,
@@ -654,75 +653,76 @@ def optimize_prepacks(
             c_vec[n_pack_vars + cell_offset] = under_mat[s_idx, k_idx]
             c_vec[n_pack_vars + n_cell_vars + cell_offset] = over_mat[s_idx, k_idx]
 
-    rows_a: list[np.ndarray] = []
-    rows_lb: list[float] = []
-    rows_ub: list[float] = []
+    from ..prescriptive_frames import SparseConstraintBuilder
+
+    builder = SparseConstraintBuilder(n_vars)
 
     # 1. Exact store x size balance:
     #    sum_b R_{b,k} n_{s,b} + u_{s,k} - o_{s,k} = D_{s,k} - I_{s,k,0}
     for s_idx in range(n_stores):
         for k_idx in range(n_sizes):
-            row = np.zeros(n_vars, dtype=float)
-            for b_idx in range(n_packs):
-                if r_mat[b_idx, k_idx] > 0.0:
-                    row[s_idx * n_packs + b_idx] = r_mat[b_idx, k_idx]
+            entries: list[tuple[int, float]] = [
+                (s_idx * n_packs + b_idx, float(r_mat[b_idx, k_idx]))
+                for b_idx in range(n_packs)
+                if r_mat[b_idx, k_idx] > 0.0
+            ]
             cell_offset = s_idx * n_sizes + k_idx
-            row[n_pack_vars + cell_offset] = 1.0
-            row[n_pack_vars + n_cell_vars + cell_offset] = -1.0
+            entries.append((n_pack_vars + cell_offset, 1.0))
+            entries.append((n_pack_vars + n_cell_vars + cell_offset, -1.0))
             rhs = float(demand_mat[s_idx, k_idx] - init_mat[s_idx, k_idx])
-            rows_a.append(row)
-            rows_lb.append(rhs)
-            rows_ub.append(rhs)
+            builder.add_row(entries, rhs, rhs)
 
     # 2. Optional pack type cap across all stores: sum_s n_{s,b} <= max_packs_per_type[b]
     if isinstance(max_packs_per_type, int):
         for b_idx in range(n_packs):
-            row = np.zeros(n_vars, dtype=float)
-            for s_idx in range(n_stores):
-                row[s_idx * n_packs + b_idx] = 1.0
-            rows_a.append(row)
-            rows_lb.append(-np.inf)
-            rows_ub.append(float(max(0, max_packs_per_type)))
+            builder.add_row(
+                [(s_idx * n_packs + b_idx, 1.0) for s_idx in range(n_stores)],
+                -np.inf,
+                float(max(0, max_packs_per_type)),
+            )
     elif isinstance(max_packs_per_type, Mapping):
         for b_idx, p_id in enumerate(pack_ids):
             if p_id in max_packs_per_type and max_packs_per_type[p_id] is not None:
-                row = np.zeros(n_vars, dtype=float)
-                for s_idx in range(n_stores):
-                    row[s_idx * n_packs + b_idx] = 1.0
-                rows_a.append(row)
-                rows_lb.append(-np.inf)
-                rows_ub.append(float(max(0, int(max_packs_per_type[p_id]))))
+                builder.add_row(
+                    [(s_idx * n_packs + b_idx, 1.0) for s_idx in range(n_stores)],
+                    -np.inf,
+                    float(max(0, int(max_packs_per_type[p_id]))),
+                )
 
     # 3. Optional total allocated unit cap: sum_{s,b} units_b * n_{s,b} <= max_total_units
     if max_total_units is not None and np.isfinite(float(max_total_units)):
-        row_u = np.zeros(n_vars, dtype=float)
-        for s_idx in range(n_stores):
-            for b_idx in range(n_packs):
-                row_u[s_idx * n_packs + b_idx] = pack_units_vec[b_idx]
-        rows_a.append(row_u)
-        rows_lb.append(-np.inf)
-        rows_ub.append(float(max(0.0, float(max_total_units))))
+        builder.add_row(
+            [
+                (s_idx * n_packs + b_idx, float(pack_units_vec[b_idx]))
+                for s_idx in range(n_stores)
+                for b_idx in range(n_packs)
+            ],
+            -np.inf,
+            float(max(0.0, float(max_total_units))),
+        )
 
     # 4. Optional pack procurement budget cap: sum_{s,b} c_b * n_{s,b} <= max_budget
     if max_budget is not None and np.isfinite(float(max_budget)):
-        row_b = np.zeros(n_vars, dtype=float)
-        for s_idx in range(n_stores):
-            for b_idx in range(n_packs):
-                row_b[s_idx * n_packs + b_idx] = pack_cost_vec[b_idx]
-        rows_a.append(row_b)
-        rows_lb.append(-np.inf)
-        rows_ub.append(float(max(0.0, float(max_budget))))
+        builder.add_row(
+            [
+                (s_idx * n_packs + b_idx, float(pack_cost_vec[b_idx]))
+                for s_idx in range(n_stores)
+                for b_idx in range(n_packs)
+            ],
+            -np.inf,
+            float(max(0.0, float(max_budget))),
+        )
 
     # 5. Optional minimum fill-rate constraint: sum_{s,k} u_{s,k} <= (1 - min_fill_rate) * D
     total_demand = float(np.sum(demand_mat))
     if min_fill_rate is not None and total_demand > 1e-9:
         beta = float(np.clip(min_fill_rate, 0.0, 1.0))
         max_allowed_under = (1.0 - beta) * total_demand
-        row_f = np.zeros(n_vars, dtype=float)
-        row_f[n_pack_vars : n_pack_vars + n_cell_vars] = 1.0
-        rows_a.append(row_f)
-        rows_lb.append(-np.inf)
-        rows_ub.append(max_allowed_under)
+        builder.add_row(
+            [(n_pack_vars + c_off, 1.0) for c_off in range(n_cell_vars)],
+            -np.inf,
+            max_allowed_under,
+        )
 
     is_feasible = True
     relaxation_hint: str | None = None
@@ -761,7 +761,7 @@ def optimize_prepacks(
             c=c_vec,
             integrality=integrality,
             bounds=Bounds(lb_vars, ub_vars),
-            constraints=LinearConstraint(csc_matrix(np.vstack(rows_a)), rows_lb, rows_ub),
+            constraints=builder.to_linear_constraint(),
         )
         if res.success and res.x is not None:
             solver_ok = True

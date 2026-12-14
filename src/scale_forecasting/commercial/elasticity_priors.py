@@ -392,12 +392,12 @@ def _resolve_price_elasticities_and_similarity(
                 elast_map[str(k)] = float(np.clip(-abs(float(v)), _MIN_ELASTICITY, _MAX_ELASTICITY))
                 source_map[str(k)] = "own_history"
 
-    # Ingest precomputed Double-ML elasticity frame (e.g. from forecaster.promo_elasticity_df()).
+    # Ingest precomputed own-price elasticity frame (never treat fractional promo lift
+    # `net_causal_elasticity` as own-price elasticity d(ln Q)/d(ln P) — P0-79).
     if elasticity_df is not None and not elasticity_df.empty and "ts_id" in elasticity_df.columns:
         for cand_ecol in (
             "price_elasticity",
             "own_price_elasticity",
-            "net_causal_elasticity",
             "elasticity",
         ):
             if cand_ecol in elasticity_df.columns:

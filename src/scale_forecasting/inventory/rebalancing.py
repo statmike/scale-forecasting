@@ -7,8 +7,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import Bounds, LinearConstraint, linprog, milp
-from scipy.sparse import csc_matrix
+from scipy.optimize import Bounds, linprog, milp
 
 from ..prescriptive_frames import resolve_upper_bound_col
 from .contracts import (
@@ -112,9 +111,25 @@ def optimize_rebalancing(
         )
     work[val_col] = pd.to_numeric(work[val_col], errors="coerce").fillna(0.0).clip(lower=0.0)
 
-    # Resolve item_id and location_id per ts_id.
+    # Pre-group work & OOF DataFrames in O(N) once rather than per-ts scans (P0-85).
     node_records: list[dict[str, Any]] = []
     ts_ids = sorted(work["ts_id"].unique().tolist())
+    work_by_ts: dict[str, pd.DataFrame] = {str(k): g for k, g in work.groupby("ts_id", sort=False)}
+    oof_target_col: str | None = None
+    oof_by_ts: dict[str, pd.DataFrame] = {}
+    if (
+        oof_df is not None
+        and not oof_df.empty
+        and "ts_id" in oof_df.columns
+        and "yhat" in oof_df.columns
+    ):
+        from ..prescriptive_frames import resolve_oof_target_col
+
+        oof_target_col = resolve_oof_target_col(oof_df)
+        if oof_target_col is not None:
+            oof_by_ts = {
+                str(k): g for k, g in oof_df.groupby(oof_df["ts_id"].astype(str), sort=False)
+            }
 
     def _resolve_node_param(
         spec: float | Mapping[str, float] | str | None,
@@ -127,9 +142,11 @@ def optimize_rebalancing(
         if isinstance(spec, (int, float)):
             return float(spec) if np.isfinite(float(spec)) else default_val
         if isinstance(spec, str) and spec in work.columns:
-            sub_s = pd.to_numeric(work.loc[work["ts_id"] == ts, spec], errors="coerce").dropna()
-            if not sub_s.empty:
-                return float(sub_s.iloc[-1])
+            sub_df_ts = work_by_ts.get(ts)
+            if sub_df_ts is not None:
+                sub_s = pd.to_numeric(sub_df_ts[spec], errors="coerce").dropna()
+                if not sub_s.empty:
+                    return float(sub_s.iloc[-1])
             return default_val
         if isinstance(spec, Mapping):
             for k in (ts, loc):
@@ -138,7 +155,7 @@ def optimize_rebalancing(
         return default_val
 
     for idx, ts in enumerate(ts_ids):
-        sub = work[work["ts_id"] == ts]
+        sub = work_by_ts[ts]
         if protection_steps is not None and int(protection_steps) > 0:
             for d_col in ("ds", "forecast_date", "horizon_step"):
                 if d_col in sub.columns:
@@ -164,7 +181,7 @@ def optimize_rebalancing(
 
         dem_u = float(sub[val_col].sum())
         if isinstance(safety_stock, str) and safety_stock == "auto":
-            # Estimate node safety stock from conformal intervals (yhat_hi - yhat_lo) or OOF RMSE.
+            # Estimate node safety stock from conformal intervals (yhat_upper/yhat_hi) or OOF RMSE.
             auto_ss = 0.0
             hi_col = resolve_upper_bound_col(sub)
             if hi_col is not None and val_col in sub.columns:
@@ -173,18 +190,14 @@ def optimize_rebalancing(
                     0.0, hi_s.to_numpy(dtype=float) - sub[val_col].to_numpy(dtype=float)
                 )
                 auto_ss = float(np.sqrt(np.sum(half_w**2)))
-            elif (
-                oof_df is not None
-                and not oof_df.empty
-                and {"ts_id", "y", "yhat"}.issubset(oof_df.columns)
-            ):
-                sub_oof = oof_df[oof_df["ts_id"].astype(str) == ts]
+            elif oof_target_col is not None and ts in oof_by_ts:
+                sub_oof = oof_by_ts[ts]
                 if not sub_oof.empty:
-                    err = pd.to_numeric(sub_oof["y"], errors="coerce").fillna(0.0).to_numpy(
-                        dtype=float
-                    ) - pd.to_numeric(sub_oof["yhat"], errors="coerce").fillna(0.0).to_numpy(
-                        dtype=float
-                    )
+                    err = pd.to_numeric(sub_oof[oof_target_col], errors="coerce").fillna(
+                        0.0
+                    ).to_numpy(dtype=float) - pd.to_numeric(
+                        sub_oof["yhat"], errors="coerce"
+                    ).fillna(0.0).to_numpy(dtype=float)
                     rmse = float(np.sqrt(np.mean(err**2)))
                     n_steps = max(1, len(sub))
                     auto_ss = float(1.645 * rmse * np.sqrt(n_steps))
@@ -300,11 +313,15 @@ def optimize_rebalancing(
 
     n_nodes = len(node_records)
     n_lanes = len(lanes)
+    min_qty = max(0.0, float(min_transfer_qty))
+    use_semi_cont = min_qty > 0.0 and n_lanes > 0
     # Variables:
     # 0 .. n_lanes-1: x_l >= 0 (transfer units on lane l)
     # n_lanes .. n_lanes+n_nodes-1: u_i >= 0 (post-transfer shortfall at node i)
     # n_lanes+n_nodes .. n_lanes+2*n_nodes-1: e_i >= 0 (post-transfer excess at node i)
-    n_vars = n_lanes + 2 * n_nodes
+    # (optional) n_lanes+2*n_nodes .. 2*n_lanes+2*n_nodes-1: y_l in {0,1} (semi-continuous active)
+    y_offset = n_lanes + 2 * n_nodes
+    n_vars = y_offset + (n_lanes if use_semi_cont else 0)
     c_vec = np.zeros(n_vars, dtype=float)
     lb_vars = np.zeros(n_vars, dtype=float)
     ub_vars = np.full(n_vars, np.inf, dtype=float)
@@ -314,80 +331,95 @@ def optimize_rebalancing(
         if max_lane_capacity is not None and np.isfinite(float(max_lane_capacity))
         else np.inf
     )
+    max_export_by_node = np.array(
+        [
+            max(0.0, float(r["initial_inventory"]) - float(r["target_position"]))
+            if protect_origin_demand
+            else float(r["initial_inventory"])
+            for r in node_records
+        ],
+        dtype=float,
+    )
     for l_idx, lane in enumerate(lanes):
         c_vec[l_idx] = float(lane["unit_transfer_cost"])
-        ub_vars[l_idx] = lane_cap
+        orig_cap = max_export_by_node[int(lane["orig_idx"])]
+        ub_vars[l_idx] = min(lane_cap, orig_cap)
+        if use_semi_cont:
+            ub_vars[y_offset + l_idx] = 1.0
 
     for i_idx in range(n_nodes):
         c_vec[n_lanes + i_idx] = float(node_records[i_idx]["underage_cost"])
         c_vec[n_lanes + n_nodes + i_idx] = float(node_records[i_idx]["overage_cost"])
 
-    rows_a: list[np.ndarray] = []
-    rows_lb: list[float] = []
-    rows_ub: list[float] = []
+    # Pre-index outbound and inbound lane lists per node in O(L) (P0-85).
+    out_lanes_by_node: list[list[int]] = [[] for _ in range(n_nodes)]
+    in_lanes_by_node: list[list[int]] = [[] for _ in range(n_nodes)]
+    for l_idx, lane in enumerate(lanes):
+        out_lanes_by_node[int(lane["orig_idx"])].append(l_idx)
+        in_lanes_by_node[int(lane["dest_idx"])].append(l_idx)
+
+    from ..prescriptive_frames import SparseConstraintBuilder
+
+    builder = SparseConstraintBuilder(n_vars)
 
     # 1. Node inventory balance:
-    #    (init_i - out_i + in_i) + u_i - e_i = target_i
-    #    => -out_i + in_i + u_i - e_i = target_i - init_i
+    #    -out_i + in_i + u_i - e_i = target_i - init_i
     for i_idx in range(n_nodes):
-        row = np.zeros(n_vars, dtype=float)
-        for l_idx, lane in enumerate(lanes):
-            if lane["orig_idx"] == i_idx:
-                row[l_idx] = -1.0
-            elif lane["dest_idx"] == i_idx:
-                row[l_idx] = 1.0
-        row[n_lanes + i_idx] = 1.0
-        row[n_lanes + n_nodes + i_idx] = -1.0
+        entries: list[tuple[int, float]] = [(l_idx, -1.0) for l_idx in out_lanes_by_node[i_idx]]
+        entries.extend((l_idx, 1.0) for l_idx in in_lanes_by_node[i_idx])
+        entries.append((n_lanes + i_idx, 1.0))
+        entries.append((n_lanes + n_nodes + i_idx, -1.0))
         rhs = float(
             node_records[i_idx]["target_position"] - node_records[i_idx]["initial_inventory"]
         )
-        rows_a.append(row)
-        rows_lb.append(rhs)
-        rows_ub.append(rhs)
+        builder.add_row(entries, rhs, rhs)
 
     # 2. Outbound transfer cap at origin i:
-    #    If protect_origin_demand=True, origin only exports surplus above target_position;
-    #    otherwise origin can export up to initial_inventory.
     for i_idx in range(n_nodes):
-        out_lanes = [l_idx for l_idx, lane in enumerate(lanes) if lane["orig_idx"] == i_idx]
+        out_lanes = out_lanes_by_node[i_idx]
         if not out_lanes:
             continue
-        row = np.zeros(n_vars, dtype=float)
-        for l_idx in out_lanes:
-            row[l_idx] = 1.0
-        init_i = float(node_records[i_idx]["initial_inventory"])
-        tgt_i = float(node_records[i_idx]["target_position"])
-        max_export = max(0.0, init_i - tgt_i) if protect_origin_demand else init_i
-        rows_a.append(row)
-        rows_lb.append(-np.inf)
-        rows_ub.append(max_export)
+        builder.add_row(
+            [(l_idx, 1.0) for l_idx in out_lanes],
+            -np.inf,
+            float(max_export_by_node[i_idx]),
+        )
+
+    # 2b. Native semi-continuous min_transfer_qty linking (P0-74):
+    #     min_qty * y_l <= x_l <= big_m_l * y_l
+    if use_semi_cont:
+        for l_idx in range(n_lanes):
+            big_m = float(ub_vars[l_idx])
+            if not np.isfinite(big_m):
+                big_m = max(min_qty, float(nodes_df["initial_inventory"].sum()), 1.0)
+            builder.add_row(((l_idx, 1.0), (y_offset + l_idx, -min_qty)), 0.0, np.inf)
+            builder.add_row(((l_idx, 1.0), (y_offset + l_idx, -big_m)), -np.inf, 0.0)
 
     # 3. Optional max_transfer_budget: sum_l c_l x_l <= max_transfer_budget
     if max_transfer_budget is not None and np.isfinite(float(max_transfer_budget)) and n_lanes > 0:
-        row_b = np.zeros(n_vars, dtype=float)
-        for l_idx, lane in enumerate(lanes):
-            row_b[l_idx] = float(lane["unit_transfer_cost"])
-        rows_a.append(row_b)
-        rows_lb.append(-np.inf)
-        rows_ub.append(float(max(0.0, float(max_transfer_budget))))
+        builder.add_row(
+            [(l_idx, float(lane["unit_transfer_cost"])) for l_idx, lane in enumerate(lanes)],
+            -np.inf,
+            float(max(0.0, float(max_transfer_budget))),
+        )
 
     # 4. Optional max_transfer_units: sum_l x_l <= max_transfer_units
     if max_transfer_units is not None and np.isfinite(float(max_transfer_units)) and n_lanes > 0:
-        row_u = np.zeros(n_vars, dtype=float)
-        row_u[:n_lanes] = 1.0
-        rows_a.append(row_u)
-        rows_lb.append(-np.inf)
-        rows_ub.append(float(max(0.0, float(max_transfer_units))))
+        builder.add_row(
+            [(l_idx, 1.0) for l_idx in range(n_lanes)],
+            -np.inf,
+            float(max(0.0, float(max_transfer_units))),
+        )
 
     # 5. Optional min_network_fill_rate: sum_i u_i <= (1 - beta) * sum_i target_i
     total_target = float(nodes_df["target_position"].sum())
     if min_network_fill_rate is not None and total_target > 1e-9:
         beta = float(np.clip(min_network_fill_rate, 0.0, 1.0))
-        row_f = np.zeros(n_vars, dtype=float)
-        row_f[n_lanes : n_lanes + n_nodes] = 1.0
-        rows_a.append(row_f)
-        rows_lb.append(-np.inf)
-        rows_ub.append((1.0 - beta) * total_target)
+        builder.add_row(
+            [(n_lanes + i_idx, 1.0) for i_idx in range(n_nodes)],
+            -np.inf,
+            (1.0 - beta) * total_target,
+        )
 
     # Pre-check whether min_network_fill_rate is physically achievable given total network stock.
     is_feasible = True
@@ -410,54 +442,50 @@ def optimize_rebalancing(
     solver_ok = False
 
     if is_feasible:
-        a_mat = csc_matrix(np.vstack(rows_a))
+        lc_sparse = builder.to_linear_constraint()
+        integrality = np.zeros(n_vars, dtype=int)
         if integer_transfers:
-            integrality = np.zeros(n_vars, dtype=int)
             integrality[:n_lanes] = 1
-            res = milp(
+        if use_semi_cont:
+            integrality[y_offset : y_offset + n_lanes] = 1
+        res = milp(
+            c=c_vec,
+            integrality=integrality,
+            bounds=Bounds(lb_vars, ub_vars),
+            constraints=lc_sparse,
+        )
+        if not res.success and not integer_transfers and not use_semi_cont:
+            a_mat = lc_sparse.A
+            rows_lb_arr = np.asarray(lc_sparse.lb, dtype=float)
+            rows_ub_arr = np.asarray(lc_sparse.ub, dtype=float)
+            eq_mask = np.isclose(rows_lb_arr, rows_ub_arr)
+            ub_mask = ~eq_mask & np.isfinite(rows_ub_arr)
+            res = linprog(
                 c=c_vec,
-                integrality=integrality,
-                bounds=Bounds(lb_vars, ub_vars),
-                constraints=LinearConstraint(a_mat, rows_lb, rows_ub),
+                A_ub=a_mat[ub_mask] if np.any(ub_mask) else None,
+                b_ub=rows_ub_arr[ub_mask] if np.any(ub_mask) else None,
+                A_eq=a_mat[eq_mask] if np.any(eq_mask) else None,
+                b_eq=rows_lb_arr[eq_mask] if np.any(eq_mask) else None,
+                bounds=list(zip(lb_vars, ub_vars, strict=True)),
+                method="highs",
             )
-        else:
-            # Solve via HiGHS LP wrapper in scipy.optimize.milp (handles two-sided bounds cleanly).
-            res = milp(
-                c=c_vec,
-                integrality=np.zeros(n_vars, dtype=int),
-                bounds=Bounds(lb_vars, ub_vars),
-                constraints=LinearConstraint(a_mat, rows_lb, rows_ub),
-            )
-            if not res.success:
-                # Fallback to linprog if needed.
-                eq_mask = np.isclose(rows_lb, rows_ub)
-                ub_mask = ~eq_mask & np.isfinite(rows_ub)
-                lp_res = linprog(
-                    c=c_vec,
-                    A_ub=a_mat[ub_mask] if np.any(ub_mask) else None,
-                    b_ub=np.asarray(rows_ub)[ub_mask] if np.any(ub_mask) else None,
-                    A_eq=a_mat[eq_mask] if np.any(eq_mask) else None,
-                    b_eq=np.asarray(rows_lb)[eq_mask] if np.any(eq_mask) else None,
-                    bounds=list(zip(lb_vars, ub_vars, strict=True)),
-                    method="highs",
-                )
-                res = lp_res
 
         if res.success and res.x is not None:
             solver_ok = True
             x_sol = np.clip(res.x[:n_lanes], 0.0, None)
             if integer_transfers:
                 x_sol = np.round(x_sol)
-            if float(min_transfer_qty) > 0.0:
-                x_sol = np.where(x_sol + 1e-9 >= float(min_transfer_qty), x_sol, 0.0)
+            if use_semi_cont:
+                x_sol = np.where(x_sol + 1e-6 >= min_qty, x_sol, 0.0)
         else:
             is_feasible = False
             relaxation_hint = (
                 "Rebalancing LP/MILP constraints are infeasible (check min_network_fill_rate "
-                "against max_transfer_budget, max_transfer_units, and max_transfer_lead_time)."
+                "against min_transfer_qty, max_transfer_budget, max_transfer_units, and "
+                "max_transfer_lead_time)."
             )
 
-    status_str = "infeasible" if not is_feasible else ("optimal" if solver_ok else "feasible")
+    status_str = "optimal" if (is_feasible and solver_ok) else "infeasible"
 
     # Compute node inventories and costs before and after transfers.
     outbound_vec = np.zeros(n_nodes, dtype=float)

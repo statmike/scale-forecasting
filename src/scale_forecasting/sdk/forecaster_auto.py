@@ -366,6 +366,22 @@ class ForecasterAutoMixin:
             f_wrap = cls_target(sess_cfg)
             f_wrap._auto_session = sess
             res.forecaster = f_wrap
+        elif res.forecaster is None and data is not None:
+            import pandas as pd
+
+            if isinstance(data, pd.DataFrame):
+                from ..autoforecast.blueprint import build_config
+
+                bp = build_config(
+                    data,
+                    horizon=horizon,
+                    tier=tier,
+                    where=where,
+                    only_available_models=True,
+                )
+                f_wrap = cls_target(bp.config)
+                f_wrap._data = data.copy()
+                res.forecaster = f_wrap
         return res
 
     @classmethod

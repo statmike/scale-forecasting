@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pickle
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -112,18 +114,114 @@ def _carried(aligned: pd.DataFrame, keys: list[str], name: str, dtype: str) -> p
 
 
 def _weighted_blend(vals: np.ndarray, weights: np.ndarray) -> np.ndarray:
-    """Row-wise weighted mean over the *present* (non-NaN) models, weights renormalized per row.
+    """Row-wise weighted combination over present (finite) models.
 
-    ``vals`` is ``(n_rows, n_models)``; ``weights`` is ``(n_models,)``. A row where no weighted
-    model is present (all NaN, or the present weights sum to zero) yields NaN — the caller drops it.
-    Same renormalize-over-present rule as `ensemble_run._apply_weights`, so the OOF-scored
-    consensus applies the identical blend the future prediction does (for the shared weights).
+    When all weights are non-negative, renormalizes weights over the present subset per row
+    (convex mean). When any weight is negative (e.g. unconstrained Ridge regression), applies
+    the direct finite-masked linear dot product ``X @ w`` without dividing by potentially
+    near-zero canceling weight sums (P0-40).
     """
     present = np.isfinite(vals)
-    wrow = present * weights
+    w_arr = np.asarray(weights, dtype=float)
+    has_negative = bool(np.any(w_arr < 0.0))
+    wrow = np.where(present, w_arr, 0.0)
+    num = np.sum(np.where(present, vals, 0.0) * wrow, axis=1)
+    if has_negative:
+        has_any = np.any(present & (wrow != 0.0), axis=1)
+        return np.where(has_any, num, np.nan)
     denom = wrow.sum(axis=1)
-    num = np.nansum(np.where(present, vals, 0.0) * weights, axis=1)
     return np.where(denom > 0.0, num / np.where(denom > 0.0, denom, 1.0), np.nan)
+
+
+def _predict_with_estimator(
+    vals: np.ndarray,
+    estimator: Any,
+    fallback_weights: np.ndarray,
+) -> np.ndarray:
+    """Predict stacked values via ``estimator.predict(X)`` on complete rows, fallback on partial."""
+    complete = np.all(np.isfinite(vals), axis=1)
+    out = _weighted_blend(vals, fallback_weights)
+    if np.any(complete) and hasattr(estimator, "predict"):
+        preds = np.asarray(estimator.predict(vals[complete]), dtype=float)
+        if preds.shape[0] == int(np.sum(complete)):
+            out = out.copy()
+            out[complete] = preds
+    return out
+
+
+def apply_learned_weights(
+    base_df: pd.DataFrame,
+    wmap: dict[str, float],
+    run_id: str,
+    strategy: str,
+    *,
+    artifact_bytes: bytes | None = None,
+) -> list[dict[str, Any]]:
+    """Blend base predictions by learned weights (or ``XGBRegressor.predict``) into rows (pure)."""
+    model_type = f"ensemble_{strategy}"
+    rows: list[dict[str, Any]] = []
+    if base_df.empty:
+        return rows
+    models = [m for m in wmap if m in set(base_df["model_type"].unique())]
+    if not models:
+        return rows
+    weights = np.array([wmap[m] for m in models], dtype=float)
+    has_negative = bool(np.any(weights < 0.0))
+    estimator: Any = None
+    if strategy == "xgb" and artifact_bytes is not None:
+        loaded = pickle.loads(artifact_bytes)
+        if hasattr(loaded, "predict") and getattr(loaded, "n_features_in_", len(models)) == len(
+            models
+        ):
+            estimator = loaded
+
+    def _blend(value_col: str, target_index: Any = None, *, use_estimator: bool = False) -> Any:
+        if value_col not in base_df.columns:
+            empty_idx = target_index if target_index is not None else pd.MultiIndex.from_tuples([])
+            return empty_idx, np.full(len(empty_idx), np.nan, dtype=float)
+        wide = base_df.pivot_table(
+            index=["ts_id", "forecast_date"],
+            columns="model_type",
+            values=value_col,
+            dropna=False,
+        )
+        wide = (
+            wide.reindex(index=target_index, columns=models)
+            if target_index is not None
+            else wide.reindex(columns=models)
+        )
+        vals = wide.to_numpy(dtype=float)
+        if use_estimator and estimator is not None:
+            return wide.index, _predict_with_estimator(vals, estimator, weights)
+        return wide.index, _weighted_blend(vals, weights)
+
+    index, yhat = _blend("yhat", use_estimator=True)
+    _, lower = _blend("yhat_lower", index)
+    _, upper = _blend("yhat_upper", index)
+    for (ts_id, forecast_date), yh, lo, up in zip(index, yhat, lower, upper, strict=True):
+        if np.isnan(yh):
+            continue
+        lo_out = None if np.isnan(lo) else float(lo)
+        up_out = None if np.isnan(up) else float(up)
+        if has_negative and lo_out is not None and up_out is not None and lo_out > up_out:
+            lo_out, up_out = up_out, lo_out
+        if estimator is not None:
+            lo_out = None
+            up_out = None
+        rows.append(
+            {
+                "run_id": run_id,
+                "ts_id": ts_id,
+                "model_type": model_type,
+                "compute_engine": "ensemble",
+                "forecast_date": forecast_date,
+                "yhat": float(yh),
+                "yhat_lower": lo_out,
+                "yhat_upper": up_out,
+                "quantiles": None,
+            }
+        )
+    return rows
 
 
 def combine_oof(
@@ -131,6 +229,7 @@ def combine_oof(
     cfg: RunConfig,
     learned_weights: dict[str, dict[str, float]] | None = None,
     *,
+    learned_artifacts: Mapping[str, bytes] | None = None,
     similarity_matrix: pd.DataFrame | np.ndarray | None = None,
 ) -> pd.DataFrame:
     """Blend base-model OOF forecasts into ensemble OOF, per requested strategy (pure).
@@ -205,6 +304,7 @@ def combine_oof(
             cfg,
             fold_ids=folds_arr,
             similarity_matrix=sim_mat,
+            learned_artifacts=learned_artifacts,
         )
         if yhat is None:
             continue
@@ -251,6 +351,7 @@ def _blend_oof_strategy(
     *,
     fold_ids: np.ndarray | None = None,
     similarity_matrix: pd.DataFrame | np.ndarray | None = None,
+    learned_artifacts: Mapping[str, bytes] | None = None,
 ) -> np.ndarray | None:
     """The blended yhat for one strategy over the OOF value matrix, or ``None`` to skip it.
 
@@ -310,6 +411,12 @@ def _blend_oof_strategy(
     if not wmap:  # learned strategy not fitted (e.g. backtest off) → nothing to score
         return None
     weights = np.array([wmap.get(m, 0.0) for m in models], dtype=float)
+    if strategy == "xgb" and learned_artifacts and strategy in learned_artifacts:
+        estimator = pickle.loads(learned_artifacts[strategy])
+        if hasattr(estimator, "predict") and getattr(
+            estimator, "n_features_in_", len(models)
+        ) == len(models):
+            return _predict_with_estimator(vals, estimator, weights)
     return _weighted_blend(vals, weights)
 
 

@@ -19,13 +19,20 @@ from __future__ import annotations
 
 import ast
 import builtins
+import contextlib
+import io
 import math
 import multiprocessing
+import os
+import pickle
 import statistics
+import subprocess
+import sys
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any
+from typing import Any, NoReturn
 
 import numpy as np
 import pandas as pd
@@ -44,8 +51,10 @@ __all__ = [
     "PROHIBITED_MODULES",
     "SandboxValidationResult",
     "compile_candidate_symbol",
+    "evaluate_model_candidate_in_sandbox",
     "execute_in_sandbox",
     "validate_candidate_ast",
+    "verify_candidate_in_sandbox",
     "verify_no_future_leakage",
 ]
 
@@ -205,8 +214,35 @@ _PROHIBITED_DUNDER_ATTRS: frozenset[str] = frozenset(
     }
 )
 
+_ALLOWED_DUNDER_ATTRS: frozenset[str] = frozenset({"__init__"})
 _MAX_AST_NODES: int = 2500
 _CHILD_STARTUP_TIMEOUT_S: float = 30.0
+_SAFE_CHILD_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "OPENBLAS_NUM_THREADS",
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+        "VIRTUAL_ENV",
+        "PYTHONPATH",
+        "PYTHONHOME",
+    }
+)
+_FORKSERVER_PRELOAD: tuple[str, ...] = (
+    "numpy",
+    "pandas",
+    "scipy",
+    "scale_forecasting.evolve.sandbox",
+)
+
+_forkserver_lock = threading.Lock()
+_forkserver_ctx: Any = None
 
 
 @dataclass(frozen=True)
@@ -302,7 +338,16 @@ def validate_candidate_ast(code: str) -> SandboxValidationResult:
                     violations.append(f"Prohibited file/network I/O method call '.{attr_name}()'.")
 
         elif isinstance(node, ast.Attribute):
-            if node.attr in _PROHIBITED_DUNDER_ATTRS or node.attr in _PROHIBITED_IO_METHODS:
+            is_blocked_dunder = (
+                node.attr.startswith("__")
+                and node.attr.endswith("__")
+                and node.attr not in _ALLOWED_DUNDER_ATTRS
+            )
+            if (
+                is_blocked_dunder
+                or node.attr in _PROHIBITED_DUNDER_ATTRS
+                or node.attr in _PROHIBITED_IO_METHODS
+            ):
                 violations.append(f"Prohibited attribute access '.{node.attr}'.")
 
         elif isinstance(node, ast.Name) and node.id in ("__builtins__", "__import__"):
@@ -418,28 +463,308 @@ def compile_candidate_symbol(code: str, entrypoint: str) -> Any:
     return env[entrypoint]
 
 
-def _sandbox_child_worker(conn: Any, cpu_limit_s: int) -> None:
-    """Execute untrusted candidate compilation + invocation inside an isolated child process."""
+def _scrub_child_environment() -> None:
+    """Strip secrets and cloud credentials from ``os.environ`` inside sandbox child workers."""
+    for key in tuple(os.environ):
+        if key not in _SAFE_CHILD_ENV_KEYS:
+            os.environ.pop(key, None)
+
+
+def _build_stripped_env() -> dict[str, str]:
+    """Build a minimal non-secret environment mapping for subprocess sandbox fallbacks."""
+    return {k: v for k, v in os.environ.items() if k in _SAFE_CHILD_ENV_KEYS}
+
+
+def _apply_child_rlimits(cpu_limit_s: int) -> None:
+    """Apply ``RLIMIT_CPU`` and ``RLIMIT_FSIZE=0`` inside isolated sandbox child workers."""
     try:
         import resource
 
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        used_cpu = math.ceil(usage.ru_utime + usage.ru_stime)
         _soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
-        target_soft = max(2, cpu_limit_s)
+        target_soft = used_cpu + max(2, int(cpu_limit_s))
         if hard == resource.RLIM_INFINITY or target_soft <= hard:
             resource.setrlimit(resource.RLIMIT_CPU, (target_soft, hard))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
     except (ImportError, OSError, ValueError) as exc:
-        _log.debug("RLIMIT_CPU could not be applied in sandbox worker: %r", exc)
+        _log.debug("Resource limits could not be applied in sandbox worker: %r", exc)
 
+
+def _execute_sandbox_action(action: str, payload: Any) -> tuple[str, Any]:
+    """Run one sandboxed compile/verify/evaluate action inside an already-isolated child."""
+    if action == "call":
+        code, entrypoint, args, kwargs = payload
+        try:
+            symbol = compile_candidate_symbol(code, entrypoint)
+            return "OK", symbol(*args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001 - propagate exact error across process boundary
+            _log.debug("Sandbox child worker caught error: %s: %s", type(exc).__name__, exc)
+            return "ERR", (type(exc).__name__, str(exc))
+
+    if action == "verify":
+        code, entrypoint, target, df, target_col, time_col, id_col, horizon, freq = payload
+        try:
+            symbol = compile_candidate_symbol(code, entrypoint)
+        except BaseException as exc:  # noqa: BLE001 - report compile failures explicitly
+            _log.debug("Sandbox verify compile error: %s: %s", type(exc).__name__, exc)
+            return "COMPILE_ERR", (type(exc).__name__, str(exc))
+        try:
+            causal_ok = True
+            if target in ("features", "model"):
+                causal_ok = verify_no_future_leakage(
+                    symbol,
+                    df,
+                    target_col=target_col,
+                    time_col=time_col,
+                    id_col=id_col,
+                    horizon=horizon,
+                    freq=freq,
+                )
+            return "OK", bool(causal_ok)
+        except BaseException as exc:  # noqa: BLE001 - propagate runtime errors across boundary
+            _log.debug("Sandbox verify causality error: %s: %s", type(exc).__name__, exc)
+            return "ERR", (type(exc).__name__, str(exc))
+
+    if action == "model_eval":
+        code, entrypoint, series_tasks, freq, horizon = payload
+        try:
+            model_cls = compile_candidate_symbol(code, entrypoint)
+            ctx = ModelContext(freq=freq, horizon=horizon)
+            preds: list[np.ndarray] = []
+            for y_tr, eff_h in series_tasks:
+                inst = model_cls({}, ctx)
+                inst.fit(y_tr)
+                pred_df = inst.predict(eff_h)
+                yh = pd.to_numeric(pred_df["yhat"], errors="coerce").to_numpy(dtype=float)[:eff_h]
+                preds.append(yh)
+            return "OK", preds
+        except BaseException as exc:  # noqa: BLE001 - propagate model errors across boundary
+            _log.debug("Sandbox model-eval worker error: %s: %s", type(exc).__name__, exc)
+            return "ERR", (type(exc).__name__, str(exc))
+
+    return "ERR", ("ValueError", f"Unknown sandbox action: {action!r}")
+
+
+def _sandbox_dispatch_worker(conn: Any, cpu_limit_s: int) -> None:
+    """Child entrypoint for multiprocessing-isolated candidate execution."""
     conn.send(("READY", None))
     if not conn.poll(_CHILD_STARTUP_TIMEOUT_S):
         return
-    code, entrypoint, args, kwargs = conn.recv()
+    action, payload = conn.recv()
+    _scrub_child_environment()
+    _apply_child_rlimits(cpu_limit_s)
+    with contextlib.redirect_stdout(io.StringIO()):
+        status, result = _execute_sandbox_action(action, payload)
+    conn.send((status, result))
+
+
+def _run_stdio_worker() -> None:
+    """Child entrypoint for the ``subprocess.Popen`` fallback (e.g. ``<stdin>`` hosts)."""
+    out_stream = sys.stdout.buffer
+    action, cpu_limit_s, payload = pickle.loads(sys.stdin.buffer.read())
+    _scrub_child_environment()
+    _apply_child_rlimits(cpu_limit_s)
+    with contextlib.redirect_stdout(io.StringIO()):
+        status, result = _execute_sandbox_action(action, payload)
+    out_stream.write(pickle.dumps((status, result), protocol=pickle.HIGHEST_PROTOCOL))
+    out_stream.flush()
+
+
+def _get_sandbox_mp_context() -> Any | None:
+    """Return a pre-warmed ``forkserver`` (or ``spawn``) context when ``__main__`` is import-safe.
+
+    Returns ``None`` when ``__main__.__file__`` is a non-file pseudo-path (such as ``<stdin>``)
+    so the caller routes through the ``subprocess.Popen`` fallback without crashing on re-import.
+    """
+    global _forkserver_ctx
+    main_mod = sys.modules.get("__main__")
+    main_file = getattr(main_mod, "__file__", None)
+    if isinstance(main_file, str) and not os.path.isfile(main_file):
+        return None
+    available = multiprocessing.get_all_start_methods()
+    if "forkserver" in available:
+        with _forkserver_lock:
+            if _forkserver_ctx is None:
+                ctx = multiprocessing.get_context("forkserver")
+                ctx.set_forkserver_preload(list(_FORKSERVER_PRELOAD))
+                _forkserver_ctx = ctx
+            return _forkserver_ctx
+    return multiprocessing.get_context("spawn")
+
+
+def _run_in_subprocess_fallback(
+    action: str,
+    payload: Any,
+    entrypoint: str,
+    timeout_seconds: float,
+) -> tuple[str, Any]:
+    """Execute a sandbox action in a fresh stripped-env subprocess (for ``<stdin>`` callers)."""
+    eff_timeout = max(0.5, float(timeout_seconds))
+    cpu_limit_s = max(2, math.ceil(eff_timeout) + 2)
+    blob = pickle.dumps((action, cpu_limit_s, payload), protocol=pickle.HIGHEST_PROTOCOL)
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "from scale_forecasting.evolve.sandbox import _run_stdio_worker; _run_stdio_worker()",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=_build_stripped_env(),
+        close_fds=True,
+    )
     try:
-        symbol = compile_candidate_symbol(code, entrypoint)
-        result = symbol(*args, **kwargs)
-        conn.send(("OK", result))
-    except BaseException as exc:  # noqa: BLE001 - propagate exact error across process boundary
-        conn.send(("ERR", (type(exc).__name__, str(exc))))
+        stdout_bytes, _stderr_bytes = proc.communicate(
+            input=blob, timeout=eff_timeout + _CHILD_STARTUP_TIMEOUT_S
+        )
+    except subprocess.TimeoutExpired as exc:
+        proc.kill()
+        proc.communicate()
+        raise TimeoutError(
+            f"Candidate '{entrypoint}' exceeded sandbox timeout ({timeout_seconds:.1f}s)."
+        ) from exc
+    if not stdout_bytes:
+        raise TimeoutError(
+            f"Candidate '{entrypoint}' terminated in sandbox (exitcode={proc.returncode})."
+        )
+    status, res_payload = pickle.loads(stdout_bytes)
+    return str(status), res_payload
+
+
+def _run_in_sandbox_process(
+    action: str,
+    payload: Any,
+    *,
+    entrypoint: str,
+    timeout_seconds: float,
+) -> tuple[str, Any]:
+    """Execute ``action`` inside a killable OS child process with stripped env and CPU/file caps."""
+    eff_timeout = max(0.5, float(timeout_seconds))
+    ctx = _get_sandbox_mp_context()
+    if ctx is None:
+        return _run_in_subprocess_fallback(action, payload, entrypoint, eff_timeout)
+
+    parent_conn, child_conn = ctx.Pipe(duplex=True)
+    proc = ctx.Process(
+        target=_sandbox_dispatch_worker,
+        args=(child_conn, max(2, math.ceil(eff_timeout) + 2)),
+        daemon=True,
+    )
+    proc.start()
+    child_conn.close()
+    try:
+        if not parent_conn.poll(_CHILD_STARTUP_TIMEOUT_S):
+            proc.kill()
+            proc.join(timeout=5.0)
+            raise TimeoutError(f"Sandbox worker startup timed out for candidate '{entrypoint}'.")
+        try:
+            tag, _ = parent_conn.recv()
+        except EOFError as exc:
+            proc.join(timeout=2.0)
+            raise RuntimeError(
+                f"Sandbox worker exited during startup for '{entrypoint}' "
+                f"(exitcode={proc.exitcode})."
+            ) from exc
+        if tag != "READY":
+            raise RuntimeError(f"Unexpected sandbox handshake token: {tag!r}")
+
+        parent_conn.send((action, payload))
+        if not parent_conn.poll(eff_timeout):
+            proc.kill()
+            proc.join(timeout=5.0)
+            raise TimeoutError(
+                f"Candidate '{entrypoint}' exceeded sandbox timeout ({timeout_seconds:.1f}s)."
+            )
+        try:
+            status, res_payload = parent_conn.recv()
+        except EOFError as exc:
+            proc.join(timeout=2.0)
+            raise TimeoutError(
+                f"Candidate '{entrypoint}' terminated in sandbox (CPU/resource limit or crash, "
+                f"exitcode={proc.exitcode})."
+            ) from exc
+        return str(status), res_payload
+    finally:
+        parent_conn.close()
+        if proc.is_alive():
+            proc.kill()
+        proc.join(timeout=5.0)
+
+
+def _raise_sandbox_error(payload: Any) -> NoReturn:
+    """Re-raise serialized child-worker exceptions using standard Python error types."""
+    exc_type, exc_msg = payload
+    if exc_type == "ConfigError":
+        raise ConfigError(exc_msg)
+    if exc_type == "ValueError":
+        raise ValueError(exc_msg)
+    if exc_type == "TypeError":
+        raise TypeError(exc_msg)
+    raise RuntimeError(f"{exc_type}: {exc_msg}")
+
+
+def verify_candidate_in_sandbox(
+    code: str,
+    entrypoint: str,
+    target: str,
+    df: pd.DataFrame,
+    *,
+    target_col: str = "y",
+    time_col: str = "ds",
+    id_col: str = "ts_id",
+    horizon: int = 7,
+    freq: str = "D",
+    timeout_seconds: float = 10.0,
+) -> tuple[str, Any]:
+    """Compile and run Pre-Gate causality checks inside a killable isolated subprocess.
+
+    Returns ``("OK", causal_ok)`` or ``("COMPILE_ERR", reason)``. Raises
+    ``TimeoutError`` if compilation or causality checks exceed ``timeout_seconds``.
+    """
+    validation = validate_candidate_ast(code)
+    if not validation.valid:
+        raise ConfigError(f"Candidate failed AST security sandbox: {validation.reason}")
+
+    status, payload = _run_in_sandbox_process(
+        "verify",
+        (code, entrypoint, target, df, target_col, time_col, id_col, horizon, freq),
+        entrypoint=entrypoint,
+        timeout_seconds=timeout_seconds,
+    )
+    if status == "OK":
+        return "OK", bool(payload)
+    if status == "COMPILE_ERR":
+        exc_type, exc_msg = payload
+        return "COMPILE_ERR", f"{exc_type}: {exc_msg}"
+    exc_type, exc_msg = payload
+    raise RuntimeError(f"{exc_type}: {exc_msg}")
+
+
+def evaluate_model_candidate_in_sandbox(
+    code: str,
+    entrypoint: str,
+    series_tasks: list[tuple[pd.Series, int]],
+    *,
+    freq: str,
+    horizon: int,
+    timeout_seconds: float = 10.0,
+) -> list[np.ndarray]:
+    """Compile and evaluate a ``BaseModel`` candidate inside a killable isolated subprocess."""
+    validation = validate_candidate_ast(code)
+    if not validation.valid:
+        raise ConfigError(f"Candidate failed AST security sandbox: {validation.reason}")
+
+    status, payload = _run_in_sandbox_process(
+        "model_eval",
+        (code, entrypoint, series_tasks, freq, horizon),
+        entrypoint=entrypoint,
+        timeout_seconds=timeout_seconds,
+    )
+    if status == "OK":
+        return list(payload)
+    _raise_sandbox_error(payload)
 
 
 def execute_in_sandbox(
@@ -454,56 +779,15 @@ def execute_in_sandbox(
     if not validation.valid:
         raise ConfigError(f"Candidate failed AST security sandbox: {validation.reason}")
 
-    eff_timeout = max(0.5, float(timeout_seconds))
-    ctx = multiprocessing.get_context("spawn")
-    parent_conn, child_conn = ctx.Pipe(duplex=True)
-    proc = ctx.Process(
-        target=_sandbox_child_worker,
-        args=(child_conn, max(2, math.ceil(eff_timeout) + 2)),
-        daemon=True,
+    status, payload = _run_in_sandbox_process(
+        "call",
+        (code, entrypoint, args, kwargs),
+        entrypoint=entrypoint,
+        timeout_seconds=timeout_seconds,
     )
-    proc.start()
-    child_conn.close()
-    try:
-        if not parent_conn.poll(_CHILD_STARTUP_TIMEOUT_S):
-            proc.kill()
-            proc.join(timeout=5.0)
-            raise TimeoutError(f"Sandbox worker startup timed out for candidate '{entrypoint}'.")
-        tag, _ = parent_conn.recv()
-        if tag != "READY":
-            raise RuntimeError(f"Unexpected sandbox handshake token: {tag!r}")
-
-        parent_conn.send((code, entrypoint, args, kwargs))
-        if not parent_conn.poll(eff_timeout):
-            proc.kill()
-            proc.join(timeout=5.0)
-            raise TimeoutError(
-                f"Candidate '{entrypoint}' exceeded sandbox timeout ({timeout_seconds:.1f}s)."
-            )
-        try:
-            status, payload = parent_conn.recv()
-        except EOFError as exc:
-            proc.join(timeout=2.0)
-            raise TimeoutError(
-                f"Candidate '{entrypoint}' terminated in sandbox (CPU/resource limit or crash, "
-                f"exitcode={proc.exitcode})."
-            ) from exc
-    finally:
-        parent_conn.close()
-        if proc.is_alive():
-            proc.kill()
-        proc.join(timeout=5.0)
-
     if status == "OK":
         return payload
-    exc_type, exc_msg = payload
-    if exc_type == "ConfigError":
-        raise ConfigError(exc_msg)
-    if exc_type == "ValueError":
-        raise ValueError(exc_msg)
-    if exc_type == "TypeError":
-        raise TypeError(exc_msg)
-    raise RuntimeError(f"{exc_type}: {exc_msg}")
+    _raise_sandbox_error(payload)
 
 
 def verify_no_future_leakage(
@@ -538,25 +822,85 @@ def verify_no_future_leakage(
             s_df = work[work[id_col].astype(str) == first_id].reset_index(drop=True)
             if len(s_df) <= h + 2:
                 return False
-            y_clean = pd.Series(
-                pd.to_numeric(s_df[target_col], errors="coerce").fillna(0.0).to_numpy(dtype=float),
-                index=pd.to_datetime(s_df[time_col]) if time_col in s_df.columns else None,
-            )
+            idx_dt = pd.to_datetime(s_df[time_col]) if time_col in s_df.columns else None
+            y_raw = pd.to_numeric(s_df[target_col], errors="coerce").to_numpy(dtype=float)
+            y_clean = pd.Series(np.where(np.isfinite(y_raw), y_raw, 0.0), index=idx_dt)
+
+            # Build covariate matrix (existing numeric covariates or synthetic probe) to test
+            # future-X causal step isolation alongside class-level state contamination.
+            num_cov_cols = [
+                col
+                for col in s_df.columns
+                if col not in (id_col, time_col, target_col)
+                and pd.api.types.is_numeric_dtype(s_df[col])
+            ]
+            if num_cov_cols:
+                x_full = (
+                    s_df[num_cov_cols]
+                    .apply(pd.to_numeric, errors="coerce")
+                    .fillna(0.0)
+                    .set_axis(idx_dt if idx_dt is not None else s_df.index, axis=0)
+                )
+            else:
+                x_full = pd.DataFrame(
+                    {"_probe_x": np.arange(len(s_df), dtype=float)},
+                    index=idx_dt if idx_dt is not None else s_df.index,
+                )
+            x_tr = x_full.iloc[:-h].copy()
+            x_fut_clean = x_full.iloc[-h:].copy()
+            y_tr_clean = y_clean.iloc[:-h].copy()
+            y_tr_snapshot = y_tr_clean.to_numpy(dtype=float).copy()
+
             ctx = ModelContext(freq=freq, horizon=h)
             m_clean = fn({}, ctx)
-            m_clean.fit(y_clean.iloc[:-h])
-            p_clean = m_clean.predict(h)["yhat"].to_numpy(dtype=float)
+            accepts_x = True
+            try:
+                m_clean.fit(y_tr_clean, X=x_tr)
+                p_clean = m_clean.predict(h, X=x_fut_clean)["yhat"].to_numpy(dtype=float)
+            except TypeError:
+                accepts_x = False
+                m_clean = fn({}, ctx)
+                m_clean.fit(y_tr_clean)
+                p_clean = m_clean.predict(h)["yhat"].to_numpy(dtype=float)
 
-            # Fit a second instance on a perturbed full copy (only training prefix passed) to verify
-            # no shared class-state mutation and deterministic finite output.
-            y_pert = y_clean.copy()
-            y_pert.iloc[-h:] = y_pert.iloc[-h:] + 1e6
-            m_pert = fn({}, ctx)
-            m_pert.fit(y_pert.iloc[:-h])
-            p_pert = m_pert.predict(h)["yhat"].to_numpy(dtype=float)
+            if len(p_clean) != h or not np.all(np.isfinite(p_clean)):
+                return False
+            if not np.array_equal(y_tr_clean.to_numpy(dtype=float), y_tr_snapshot):
+                return False
+
+            # 1. Future-covariate lookahead probe: perturbing X[t+h] must not shift yhat[0..h-2].
+            if accepts_x and h >= 2:
+                x_fut_pert = x_fut_clean.copy()
+                x_fut_pert.iloc[-1, :] = x_fut_pert.iloc[-1, :] + 1e6
+                p_fut_pert = m_clean.predict(h, X=x_fut_pert)["yhat"].to_numpy(dtype=float)
+                if len(p_fut_pert) != h or not np.all(np.isfinite(p_fut_pert)):
+                    return False
+                if not np.allclose(
+                    p_clean[:-1], p_fut_pert[:-1], atol=1e-12, rtol=1e-9, equal_nan=False
+                ):
+                    return False
+
+            # 2. Adversary future-contaminated fit on a perturbed full series (distinct y values)
+            # followed by a fresh clean instance to catch class-level mutable state leakage.
+            y_adv = y_clean.copy()
+            y_adv.iloc[-h:] = y_adv.iloc[-h:] + 1e6
+            m_adv = fn({}, ctx)
+            if accepts_x:
+                m_adv.fit(y_adv, X=x_full.copy())
+            else:
+                m_adv.fit(y_adv)
+
+            m_repeat = fn({}, ctx)
+            if accepts_x:
+                m_repeat.fit(y_clean.iloc[:-h].copy(), X=x_tr.copy())
+                p_repeat = m_repeat.predict(h, X=x_fut_clean.copy())["yhat"].to_numpy(dtype=float)
+            else:
+                m_repeat.fit(y_clean.iloc[:-h].copy())
+                p_repeat = m_repeat.predict(h)["yhat"].to_numpy(dtype=float)
             return bool(
-                np.all(np.isfinite(p_clean))
-                and np.allclose(p_clean, p_pert, atol=1e-12, rtol=1e-9, equal_nan=False)
+                len(p_repeat) == h
+                and np.all(np.isfinite(p_repeat))
+                and np.allclose(p_clean, p_repeat, atol=1e-12, rtol=1e-9, equal_nan=False)
             )
         except Exception as exc:  # noqa: BLE001 - any failure inside candidate model rejects it
             _log.debug("Model causality verification failed: %r", exc)

@@ -595,8 +595,8 @@ def optimize_scenario(
         # Compute profit distribution across `noise_paths` for CVaR_(cvar_alpha)
         # Downside profit risk increases with unit margin (price - cost) and promo fixed spend
         unit_margin_m = price_m - cost_vec[:, None]
-        path_Demand = np.maximum(0.0, opt_yhat[None, :, :] + noise_paths)
-        path_profits = np.sum(unit_margin_m[None, :, :] * path_Demand, axis=(1, 2)) - promo_spend
+        path_demand = np.maximum(0.0, opt_yhat[None, :, :] + noise_paths)
+        path_profits = np.sum(unit_margin_m[None, :, :] * path_demand, axis=(1, 2)) - promo_spend
         tail_frac = max(1.0 - eff_cvar_alpha, 0.01)
         n_tail = max(1, round(tail_frac * n_cvar_paths))
         sorted_profits = np.sort(path_profits)

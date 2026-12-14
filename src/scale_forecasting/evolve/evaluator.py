@@ -31,10 +31,9 @@ from .ratchet_metrics import (
 )
 from .ratchet_metrics import compute_ratchet_stats as _compute_ratchet_stats
 from .sandbox import (
-    compile_candidate_symbol,
     execute_in_sandbox,
     validate_candidate_ast,
-    verify_no_future_leakage,
+    verify_candidate_in_sandbox,
 )
 from .target_scorers import (
     compute_policy_oof_weights,
@@ -185,71 +184,91 @@ class EvolutionEvaluator:
                 target_col=self.target_col,
             )
 
-            # Run run_auto_session() on the Inner Evolution Panel with full-content LRU cache
-            panel_digest = hashlib.sha256(
-                pd.util.hash_pandas_object(self.inner_df, index=True).to_numpy().tobytes()
-            ).hexdigest()[:16]
-            cache_key = (
-                panel_digest,
-                tuple(self.inner_df.columns),
-                self.ts_id_col,
-                self.date_col,
-                self.target_col,
-                self.horizon,
-                freq,
-                self.tier,
-                self.where,
-            )
-            with _baseline_session_cache_lock:
-                cached_session = _baseline_session_cache.get(cache_key)
-                if cached_session is not None:
-                    _baseline_session_cache.move_to_end(cache_key)
-            if cached_session is None:
-                fast_models = ["naive_seasonal", "naive_drift", "holtwinters"]
-                exog_only_cols = [
-                    c
-                    for c in self.lockdown_future_exog_df.columns
-                    if c not in (self.ts_id_col, self.date_col, self.target_col)
-                    and pd.api.types.is_numeric_dtype(self.lockdown_future_exog_df[c])
-                ]
-                fut_exog_arg = (
-                    self.lockdown_future_exog_df[[self.ts_id_col, self.date_col, *exog_only_cols]]
-                    if exog_only_cols
-                    else None
-                )
-                cached_session = run_auto_session(
+            if self.target in ("features", "model", "similarity_kernel"):
+                from ..policy.panel_profiler import inspect_panel_for_auto
+
+                self.profile = inspect_panel_for_auto(
                     self.inner_df,
-                    future_df=fut_exog_arg,
-                    tier="wide_field",
-                    where="local",
-                    models=fast_models,
-                    baselines=["naive_seasonal"],
-                    hpo=False,
-                    calibration=False,
-                    explainability=False,
-                    n_folds=1,
-                    autofocus=False,
-                    horizon=self.horizon,
                     ts_id_col=self.ts_id_col,
                     date_col=self.date_col,
                     target_col=self.target_col,
                     freq=freq,
+                    horizon=self.horizon,
+                )
+                self.session = None
+                self.config = None
+                self.forecaster = None
+                self.profile_dict = self.profile.to_dict()
+                self.oof_df = pd.DataFrame()
+                self.raw_predictions_df = pd.DataFrame()
+            else:
+                # Run run_auto_session() on the Inner Evolution Panel with full-content LRU cache
+                panel_digest = hashlib.sha256(
+                    pd.util.hash_pandas_object(self.inner_df, index=True).to_numpy().tobytes()
+                ).hexdigest()[:16]
+                cache_key = (
+                    panel_digest,
+                    tuple(self.inner_df.columns),
+                    self.ts_id_col,
+                    self.date_col,
+                    self.target_col,
+                    self.horizon,
+                    freq,
+                    self.tier,
+                    self.where,
                 )
                 with _baseline_session_cache_lock:
-                    _baseline_session_cache[cache_key] = cached_session
-                    _baseline_session_cache.move_to_end(cache_key)
-                    while len(_baseline_session_cache) > _MAX_BASELINE_CACHE_ENTRIES:
-                        _baseline_session_cache.popitem(last=False)
-            self.session = cached_session
-            champ_rec = self.session.champion_record()
-            self.config = (
-                champ_rec.config if champ_rec is not None else self.session.blueprint.config
-            )
-            self.forecaster = None
-            self.profile = self.session.profile
-            self.profile_dict = self.profile.to_dict()
-            self.oof_df = self.session.oof_df.copy()
-            self.raw_predictions_df = self.session.raw_predictions_df.copy()
+                    cached_session = _baseline_session_cache.get(cache_key)
+                    if cached_session is not None:
+                        _baseline_session_cache.move_to_end(cache_key)
+                if cached_session is None:
+                    fast_models = ["naive_seasonal", "naive_drift", "holtwinters"]
+                    exog_only_cols = [
+                        c
+                        for c in self.lockdown_future_exog_df.columns
+                        if c not in (self.ts_id_col, self.date_col, self.target_col)
+                        and pd.api.types.is_numeric_dtype(self.lockdown_future_exog_df[c])
+                    ]
+                    fut_exog_arg = (
+                        self.lockdown_future_exog_df[
+                            [self.ts_id_col, self.date_col, *exog_only_cols]
+                        ]
+                        if exog_only_cols
+                        else None
+                    )
+                    cached_session = run_auto_session(
+                        self.inner_df,
+                        future_df=fut_exog_arg,
+                        tier="wide_field",
+                        where="local",
+                        models=fast_models,
+                        baselines=["naive_seasonal"],
+                        hpo=False,
+                        calibration=False,
+                        explainability=False,
+                        n_folds=1,
+                        autofocus=False,
+                        horizon=self.horizon,
+                        ts_id_col=self.ts_id_col,
+                        date_col=self.date_col,
+                        target_col=self.target_col,
+                        freq=freq,
+                    )
+                    with _baseline_session_cache_lock:
+                        _baseline_session_cache[cache_key] = cached_session
+                        _baseline_session_cache.move_to_end(cache_key)
+                        while len(_baseline_session_cache) > _MAX_BASELINE_CACHE_ENTRIES:
+                            _baseline_session_cache.popitem(last=False)
+                self.session = cached_session
+                champ_rec = self.session.champion_record()
+                self.config = (
+                    champ_rec.config if champ_rec is not None else self.session.blueprint.config
+                )
+                self.forecaster = None
+                self.profile = self.session.profile
+                self.profile_dict = self.profile.to_dict()
+                self.oof_df = self.session.oof_df.copy()
+                self.raw_predictions_df = self.session.raw_predictions_df.copy()
 
         self.simplex_sum: float | None = self._resolve_evaluator_simplex_sum()
         self.hierarchy_spec: HierarchySpec | None = self._resolve_evaluator_hierarchy_spec()
@@ -370,22 +389,31 @@ class EvolutionEvaluator:
                         .pivot(index=d_col, columns="ts_id", values="y_true")
                     )
                     b_mat = piv[list(bottom_ids)].to_numpy(dtype=float)
+                    from scipy.optimize import nnls
+
                     for mid_id in mid_ids:
                         y_m = piv[mid_id].to_numpy(dtype=float)
+                        valid_rows = np.all(np.isfinite(b_mat), axis=1) & np.isfinite(y_m)
                         matched_row: np.ndarray | None = None
-                        if n_b <= 12:
-                            for mask_int in range(1, 1 << n_b):
-                                row_cand = np.array(
-                                    [(mask_int >> j) & 1 for j in range(n_b)], dtype=float
+                        if np.any(valid_rows):
+                            b_valid = b_mat[valid_rows]
+                            y_valid = y_m[valid_rows]
+                            try:
+                                nnls_sol, _ = nnls(b_valid, y_valid)
+                                cand_row = np.asarray(
+                                    np.clip(np.round(nnls_sol), 0.0, 1.0), dtype=float
                                 )
-                                if np.allclose(b_mat @ row_cand, y_m, atol=1e-4, equal_nan=True):
-                                    matched_row = row_cand
-                                    break
+                                if np.allclose(b_valid @ cand_row, y_valid, atol=1e-3, rtol=1e-3):
+                                    matched_row = cand_row
+                            except (ValueError, RuntimeError):
+                                matched_row = None
+                            if matched_row is None:
+                                ls_sol, _, _, _ = np.linalg.lstsq(b_valid, y_valid, rcond=None)
+                                matched_row = np.asarray(
+                                    np.clip(np.round(ls_sol), 0.0, 1.0), dtype=float
+                                )
                         if matched_row is None:
-                            ls_sol, _, _, _ = np.linalg.lstsq(b_mat, y_m, rcond=None)
-                            matched_row = np.asarray(
-                                np.clip(np.round(ls_sol), 0.0, 1.0), dtype=float
-                            )
+                            matched_row = np.zeros(n_b, dtype=float)
                         s_rows.append(matched_row)
                     for idx_b in range(n_b):
                         e_row = np.zeros(n_b, dtype=float)
@@ -495,6 +523,8 @@ class EvolutionEvaluator:
         *,
         is_lockdown: bool,
         lockdown_truth_df: pd.DataFrame | None = None,
+        candidate_code: str | None = None,
+        entrypoint: str | None = None,
     ) -> tuple[list[float], list[float]]:
         return score_features_ridge(
             self,
@@ -502,6 +532,9 @@ class EvolutionEvaluator:
             feature_fn,
             is_lockdown=is_lockdown,
             lockdown_truth_df=lockdown_truth_df,
+            candidate_code=candidate_code,
+            entrypoint=entrypoint,
+            timeout_seconds=self.timeout_seconds,
         )
 
     def _score_ensemble_weights_inner(self, weights: Any) -> tuple[list[float], list[float]]:
@@ -522,9 +555,21 @@ class EvolutionEvaluator:
         return score_naive_baseline_lockdown(self)
 
     def _eval_model_class(
-        self, model_cls: type[BaseModel], *, is_lockdown: bool
+        self,
+        model_cls: type[BaseModel] | None,
+        *,
+        is_lockdown: bool,
+        candidate_code: str | None = None,
+        entrypoint: str | None = None,
     ) -> tuple[list[float], list[float]]:
-        return score_model_class(self, model_cls, is_lockdown=is_lockdown)
+        return score_model_class(
+            self,
+            model_cls,
+            is_lockdown=is_lockdown,
+            candidate_code=candidate_code,
+            entrypoint=entrypoint,
+            timeout_seconds=self.timeout_seconds,
+        )
 
     def _eval_similarity_kernel(
         self,
@@ -533,6 +578,8 @@ class EvolutionEvaluator:
         *,
         is_lockdown: bool,
         lockdown_truth_df: pd.DataFrame | None = None,
+        candidate_code: str | None = None,
+        entrypoint: str | None = None,
     ) -> tuple[list[float], list[float]]:
         return score_similarity_kernel(
             self,
@@ -540,6 +587,9 @@ class EvolutionEvaluator:
             kernel_fn,
             is_lockdown=is_lockdown,
             lockdown_truth_df=lockdown_truth_df,
+            candidate_code=candidate_code,
+            entrypoint=entrypoint,
+            timeout_seconds=self.timeout_seconds,
         )
 
     def evaluate_candidate_inner(
@@ -581,9 +631,47 @@ class EvolutionEvaluator:
                 wall_seconds=time.monotonic() - t0,
             )
 
+        # Pre-Gate 2: Isolated Subprocess Compilation + Temporal Causality Verification (P0-07)
         try:
-            symbol = compile_candidate_symbol(code, spec.entrypoint)
-        except Exception as exc:  # noqa: BLE001 - compilation failure rejected cleanly
+            verify_status, verify_payload = verify_candidate_in_sandbox(
+                code,
+                spec.entrypoint,
+                self.target,
+                self.inner_df,
+                target_col=self.target_col,
+                time_col=self.date_col,
+                id_col=self.ts_id_col,
+                horizon=self.horizon,
+                freq=str(self.profile_dict.get("freq", "D")),
+                timeout_seconds=self.timeout_seconds,
+            )
+        except TimeoutError as exc:
+            _log.debug("Candidate %s (gen %d) sandbox timeout: %r", cand_id, generation, exc)
+            return CandidateEvaluation(
+                candidate_id=cand_id,
+                generation=generation,
+                target=self.target,
+                backend=self.backend,
+                code=code,
+                ast_valid=True,
+                causal_valid=False,
+                inner_cv_score=float("inf"),
+                baseline_score=self.baseline_score,
+                inner_fva_pct=0.0,
+                dm_stat=0.0,
+                dm_pvalue=1.0,
+                worst_decile_fva_pct=-1.0,
+                gate1_passed=False,
+                gate2_passed=False,
+                lockdown_baseline_score=self.lockdown_baseline_score,
+                lockdown_candidate_score=float("inf"),
+                gate3_passed=False,
+                promoted=False,
+                status="rejected_runtime",
+                rejection_reason=f"Candidate sandbox timeout: {exc}",
+                wall_seconds=time.monotonic() - t0,
+            )
+        except Exception as exc:  # noqa: BLE001 - compilation/sandbox failure rejected cleanly
             _log.debug("Candidate %s (gen %d) compilation failed: %r", cand_id, generation, exc)
             return CandidateEvaluation(
                 candidate_id=cand_id,
@@ -610,18 +698,33 @@ class EvolutionEvaluator:
                 wall_seconds=time.monotonic() - t0,
             )
 
-        # Pre-Gate 2: Temporal Causality / Future-Leakage Detector
-        causal_ok = True
-        if self.target in ("features", "model"):
-            causal_ok = verify_no_future_leakage(
-                symbol,
-                self.inner_df,
-                target_col=self.target_col,
-                time_col=self.date_col,
-                id_col=self.ts_id_col,
-                horizon=self.horizon,
-                freq=str(self.profile_dict.get("freq", "D")),
+        if verify_status == "COMPILE_ERR":
+            return CandidateEvaluation(
+                candidate_id=cand_id,
+                generation=generation,
+                target=self.target,
+                backend=self.backend,
+                code=code,
+                ast_valid=True,
+                causal_valid=False,
+                inner_cv_score=float("inf"),
+                baseline_score=self.baseline_score,
+                inner_fva_pct=0.0,
+                dm_stat=0.0,
+                dm_pvalue=1.0,
+                worst_decile_fva_pct=-1.0,
+                gate1_passed=False,
+                gate2_passed=False,
+                lockdown_baseline_score=self.lockdown_baseline_score,
+                lockdown_candidate_score=float("inf"),
+                gate3_passed=False,
+                promoted=False,
+                status="rejected_compile",
+                rejection_reason=f"Candidate compilation error: {verify_payload}",
+                wall_seconds=time.monotonic() - t0,
             )
+
+        causal_ok = bool(verify_payload)
         if not causal_ok:
             return CandidateEvaluation(
                 candidate_id=cand_id,
@@ -652,11 +755,15 @@ class EvolutionEvaluator:
                 wall_seconds=time.monotonic() - t0,
             )
 
-        # Inner Walk-Forward CV Evaluation
+        # Inner Walk-Forward CV Evaluation (every target executes in isolated killable subprocess)
         try:
             if self.target == "features":
                 s_cand, p_cand = self._eval_features_ridge(
-                    self.inner_df, feature_fn=symbol, is_lockdown=False
+                    self.inner_df,
+                    feature_fn=None,
+                    is_lockdown=False,
+                    candidate_code=code,
+                    entrypoint=spec.entrypoint,
                 )
             elif self.target == "ensemble":
                 w_cand = execute_in_sandbox(
@@ -676,10 +783,19 @@ class EvolutionEvaluator:
                     )
                 s_cand, p_cand = self._score_ensemble_weights_inner(w_cand)
             elif self.target == "model":
-                s_cand, p_cand = self._eval_model_class(symbol, is_lockdown=False)
+                s_cand, p_cand = self._eval_model_class(
+                    None,
+                    is_lockdown=False,
+                    candidate_code=code,
+                    entrypoint=spec.entrypoint,
+                )
             elif self.target == "similarity_kernel":
                 s_cand, p_cand = self._eval_similarity_kernel(
-                    self.inner_df, kernel_fn=symbol, is_lockdown=False
+                    self.inner_df,
+                    kernel_fn=None,
+                    is_lockdown=False,
+                    candidate_code=code,
+                    entrypoint=spec.entrypoint,
                 )
             else:
                 # target == "policy"
@@ -773,13 +889,14 @@ class EvolutionEvaluator:
         t0 = time.monotonic()
         spec = get_target_seed(self.target)
         try:
-            symbol = compile_candidate_symbol(cand_eval.code, spec.entrypoint)
             if self.target == "features":
                 s_lock, _ = self._eval_features_ridge(
                     self.inner_df,
-                    feature_fn=symbol,
+                    feature_fn=None,
                     is_lockdown=True,
                     lockdown_truth_df=self.lockdown_truth_df,
+                    candidate_code=cand_eval.code,
+                    entrypoint=spec.entrypoint,
                 )
                 lock_cand_score = float(np.mean(s_lock)) if s_lock else float("inf")
             elif self.target == "ensemble":
@@ -792,14 +909,21 @@ class EvolutionEvaluator:
                 )
                 lock_cand_score = self._score_ensemble_weights_lockdown(w_cand)
             elif self.target == "model":
-                s_lock, _ = self._eval_model_class(symbol, is_lockdown=True)
+                s_lock, _ = self._eval_model_class(
+                    None,
+                    is_lockdown=True,
+                    candidate_code=cand_eval.code,
+                    entrypoint=spec.entrypoint,
+                )
                 lock_cand_score = float(np.mean(s_lock)) if s_lock else float("inf")
             elif self.target == "similarity_kernel":
                 s_lock, _ = self._eval_similarity_kernel(
                     self.inner_df,
-                    kernel_fn=symbol,
+                    kernel_fn=None,
                     is_lockdown=True,
                     lockdown_truth_df=self.lockdown_truth_df,
+                    candidate_code=cand_eval.code,
+                    entrypoint=spec.entrypoint,
                 )
                 lock_cand_score = float(np.mean(s_lock)) if s_lock else float("inf")
             else:

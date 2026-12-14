@@ -344,6 +344,13 @@ def assemble_goal_seek_result(ctx: Mapping[str, Any]) -> GoalSeekResult | pd.Dat
     coh_err = float(np.max(np.abs(a_eq @ b_alloc_flat - c_eq)))
     target_eq_rhs = eq_rhs[n_lock_eq:]
     target_tot_val = float(np.sum(target_eq_rhs)) if target_eq_rhs else float(np.sum(c_eq))
+    use_revenue_weights = bool(ctx.get("use_revenue_weights", False))
+    if use_revenue_weights:
+        y_base_metric = s_mat @ (b_hat * price_mat)
+        y_alloc_metric = s_mat @ (b_alloc * price_mat)
+    else:
+        y_base_metric = y_base_all
+        y_alloc_metric = y_alloc_all
     out_df.attrs["hierarchy_spec"] = resolved_spec
     out_df.attrs["target_node"] = eff_target_node
     out_df.attrs["target_total"] = target_tot_val
@@ -356,8 +363,8 @@ def assemble_goal_seek_result(ctx: Mapping[str, Any]) -> GoalSeekResult | pd.Dat
             summary=sum_df,
             target_node=eff_target_node,
             target_total=target_tot_val,
-            baseline_total=float(np.sum(y_base_all[target_node_idx, active_t_indices])),
-            allocated_total=float(np.sum(y_alloc_all[target_node_idx, active_t_indices])),
+            baseline_total=float(np.sum(y_base_metric[target_node_idx, active_t_indices])),
+            allocated_total=float(np.sum(y_alloc_metric[target_node_idx, active_t_indices])),
             coherence_max_abs_error=coh_err,
             active_bound_count=int(np.sum(out_df["bound_active"])),
             locked_count=int(np.sum(out_df["is_locked"])),

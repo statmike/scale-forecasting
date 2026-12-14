@@ -19,6 +19,7 @@ from .ensemble_blending import (
 )
 from .ensemble_blending import project_blended_hierarchy as _project_blended_hierarchy
 from .ratchet_metrics import series_wape as _series_wape
+from .sandbox import evaluate_model_candidate_in_sandbox, execute_in_sandbox
 
 
 def score_features_ridge(
@@ -28,6 +29,9 @@ def score_features_ridge(
     *,
     is_lockdown: bool,
     lockdown_truth_df: pd.DataFrame | None = None,
+    candidate_code: str | None = None,
+    entrypoint: str | None = None,
+    timeout_seconds: float = 10.0,
 ) -> tuple[list[float], list[float]]:
     """Evaluate causal feature synthesis using Ridge lag + exogenous regression."""
     h = ev.horizon
@@ -51,11 +55,18 @@ def score_features_ridge(
         masked_panel = (
             pd.concat(masked_parts, ignore_index=True) if masked_parts else panel_df.copy()
         )
-        feat_df = (
-            feature_fn(masked_panel.copy(), ev.profile_dict)
-            if feature_fn is not None
-            else masked_panel.copy()
-        )
+        if candidate_code is not None and entrypoint is not None:
+            feat_df = execute_in_sandbox(
+                candidate_code,
+                entrypoint,
+                masked_panel.copy(),
+                ev.profile_dict,
+                timeout_seconds=timeout_seconds,
+            )
+        elif feature_fn is not None:
+            feat_df = feature_fn(masked_panel.copy(), ev.profile_dict)
+        else:
+            feat_df = masked_panel.copy()
         evolved_cols = [
             c
             for c in feat_df.columns
@@ -117,11 +128,18 @@ def score_features_ridge(
     ]
     combined_input = pd.concat([panel_df, masked_lock], ignore_index=True)
     combined_input = combined_input.sort_values([ev.ts_id_col, ev.date_col]).reset_index(drop=True)
-    feat_full = (
-        feature_fn(combined_input.copy(), ev.profile_dict)
-        if feature_fn is not None
-        else combined_input.copy()
-    )
+    if candidate_code is not None and entrypoint is not None:
+        feat_full = execute_in_sandbox(
+            candidate_code,
+            entrypoint,
+            combined_input.copy(),
+            ev.profile_dict,
+            timeout_seconds=timeout_seconds,
+        )
+    elif feature_fn is not None:
+        feat_full = feature_fn(combined_input.copy(), ev.profile_dict)
+    else:
+        feat_full = combined_input.copy()
     evolved_cols = [
         c
         for c in feat_full.columns
@@ -405,7 +423,13 @@ def score_naive_baseline_lockdown(ev: Any) -> float:
 
 
 def score_model_class(
-    ev: Any, model_cls: Any, *, is_lockdown: bool
+    ev: Any,
+    model_cls: Any,
+    *,
+    is_lockdown: bool,
+    candidate_code: str | None = None,
+    entrypoint: str | None = None,
+    timeout_seconds: float = 10.0,
 ) -> tuple[list[float], list[float]]:
     """Evaluate a candidate ``EvolvedForecaster(BaseModel)`` on inner CV or Lockdown Fold."""
     series_losses: list[float] = []
@@ -413,6 +437,7 @@ def score_model_class(
     freq_str = str(getattr(ev.profile, "freq", None) or "D")
     ctx = ModelContext(freq=freq_str, horizon=ev.horizon)
 
+    tasks: list[tuple[pd.Series, int, np.ndarray]] = []
     if not is_lockdown:
         for _, grp in ev.inner_df.groupby(ev.ts_id_col, sort=True):
             grp_s = grp.sort_values(ev.date_col).reset_index(drop=True)
@@ -423,36 +448,47 @@ def score_model_class(
                 index=pd.to_datetime(grp_s[ev.date_col].iloc[:-eff_h]),
             )
             y_val = y_all[-eff_h:]
-            m = model_cls({}, ctx)
-            m.fit(y_tr)
-            pred_df = m.predict(eff_h)
-            yh = pd.to_numeric(pred_df["yhat"], errors="coerce").to_numpy(dtype=float)[:eff_h]
-            series_losses.append(_series_wape(y_val, yh))
-            denom_pt = max(1e-6, float(np.mean(np.abs(y_val))))
-            point_losses.extend((np.abs(y_val - yh) / denom_pt).tolist())
+            tasks.append((y_tr, eff_h, y_val))
+    else:
+        for tid, grp_lock in ev.lockdown_truth_df.groupby(ev.ts_id_col, sort=True):
+            grp_in = ev.inner_df[ev.inner_df[ev.ts_id_col].astype(str) == str(tid)].sort_values(
+                ev.date_col
+            )
+            if grp_in.empty:
+                continue
+            y_tr = pd.Series(
+                pd.to_numeric(grp_in[ev.target_col], errors="coerce").to_numpy(dtype=float),
+                index=pd.to_datetime(grp_in[ev.date_col]),
+            )
+            y_lock = pd.to_numeric(
+                grp_lock.sort_values(ev.date_col)[ev.target_col], errors="coerce"
+            ).to_numpy(dtype=float)
+            tasks.append((y_tr, len(y_lock), y_lock))
+
+    if candidate_code is not None and entrypoint is not None:
+        preds_list = evaluate_model_candidate_in_sandbox(
+            candidate_code,
+            entrypoint,
+            [(y_tr, eff_h) for y_tr, eff_h, _ in tasks],
+            freq=freq_str,
+            horizon=ev.horizon,
+            timeout_seconds=timeout_seconds,
+        )
+        for (_, eff_h, y_true_arr), yh in zip(tasks, preds_list, strict=True):
+            yh_arr = np.asarray(yh, dtype=float)[:eff_h]
+            series_losses.append(_series_wape(y_true_arr, yh_arr))
+            denom_pt = max(1e-6, float(np.mean(np.abs(y_true_arr))))
+            point_losses.extend((np.abs(y_true_arr - yh_arr) / denom_pt).tolist())
         return series_losses, point_losses
 
-    for tid, grp_lock in ev.lockdown_truth_df.groupby(ev.ts_id_col, sort=True):
-        grp_in = ev.inner_df[ev.inner_df[ev.ts_id_col].astype(str) == str(tid)].sort_values(
-            ev.date_col
-        )
-        if grp_in.empty:
-            continue
-        y_tr = pd.Series(
-            pd.to_numeric(grp_in[ev.target_col], errors="coerce").to_numpy(dtype=float),
-            index=pd.to_datetime(grp_in[ev.date_col]),
-        )
-        y_lock = pd.to_numeric(
-            grp_lock.sort_values(ev.date_col)[ev.target_col], errors="coerce"
-        ).to_numpy(dtype=float)
-        eff_h = len(y_lock)
+    for y_tr, eff_h, y_true_arr in tasks:
         m = model_cls({}, ctx)
         m.fit(y_tr)
         pred_df = m.predict(eff_h)
         yh = pd.to_numeric(pred_df["yhat"], errors="coerce").to_numpy(dtype=float)[:eff_h]
-        series_losses.append(_series_wape(y_lock, yh))
-        denom_pt = max(1e-6, float(np.mean(np.abs(y_lock))))
-        point_losses.extend((np.abs(y_lock - yh) / denom_pt).tolist())
+        series_losses.append(_series_wape(y_true_arr, yh))
+        denom_pt = max(1e-6, float(np.mean(np.abs(y_true_arr))))
+        point_losses.extend((np.abs(y_true_arr - yh) / denom_pt).tolist())
     return series_losses, point_losses
 
 
@@ -463,6 +499,9 @@ def score_similarity_kernel(
     *,
     is_lockdown: bool,
     lockdown_truth_df: pd.DataFrame | None = None,
+    candidate_code: str | None = None,
+    entrypoint: str | None = None,
+    timeout_seconds: float = 10.0,
 ) -> tuple[list[float], list[float]]:
     """Evaluate a candidate similarity kernel via analog/k-NN cross-series pooling."""
     series_records: list[tuple[np.ndarray, np.ndarray]] = []
@@ -560,10 +599,21 @@ def score_similarity_kernel(
     features_mat = np.vstack(feat_rows)
     cont_mat = np.vstack(cont_rows)
 
-    if kernel_fn is None:
+    if kernel_fn is None and candidate_code is None:
         sim_mat = np.ones((n_series, n_series), dtype=float) / max(1, n_series)
     else:
-        raw_sim = kernel_fn(features_mat.copy(), ev.profile_dict)
+        if candidate_code is not None and entrypoint is not None:
+            raw_sim = execute_in_sandbox(
+                candidate_code,
+                entrypoint,
+                features_mat.copy(),
+                ev.profile_dict,
+                timeout_seconds=timeout_seconds,
+            )
+        elif kernel_fn is not None:
+            raw_sim = kernel_fn(features_mat.copy(), ev.profile_dict)
+        else:
+            raise ValueError("No similarity kernel callable or candidate_code provided.")
         sim_arr = np.asarray(raw_sim, dtype=float)
         if sim_arr.ndim != 2 or sim_arr.shape != (n_series, n_series):
             raise ValueError(
@@ -576,9 +626,10 @@ def score_similarity_kernel(
 
     series_losses: list[float] = []
     point_losses: list[float] = []
+    is_candidate_kernel = kernel_fn is not None or candidate_code is not None
     for idx_i, (_, y_val) in enumerate(series_records):
         eff_h = len(y_val)
-        if kernel_fn is None:
+        if not is_candidate_kernel:
             w_row = sim_mat[idx_i]
             w_sum = max(1e-9, float(np.sum(w_row)))
             z_pool = (w_row / w_sum) @ cont_mat[:, :eff_h]
@@ -601,20 +652,136 @@ def score_similarity_kernel(
 
 
 def compute_policy_oof_weights(oof_df: pd.DataFrame, evolved_w: Any) -> dict[str, float]:
-    """Derive normalized non-NaN model weights from ``oof_df`` guided by ``AutoPolicyWeights``."""
+    """Derive normalized non-NaN model weights guided by all 19 ``AutoPolicyWeights`` fields."""
     decay = max(0.1, min(0.99, float(evolved_w.pass_decay_factor)))
+    interm_min = max(0.0, float(evolved_w.intermittent_share_min))
+    log1p_corr_min = max(0.0, float(evolved_w.log1p_level_vol_corr_min))
+    log1p_growth_min = max(0.1, float(evolved_w.log1p_growth_ratio_min))
+    resid_hetero_min = max(0.0, float(evolved_w.resid_hetero_min))
+    break_min = max(0.0, float(evolved_w.structural_break_share_min))
+    spike_min = max(0.0, float(evolved_w.outlier_spike_share_min))
+    decay_ratio_min = max(0.1, float(evolved_w.direct_horizon_decay_ratio_min))
+    acf1_min = max(0.0, float(evolved_w.resid_acf1_escalate_min))
+    fva_min = max(0.0, float(evolved_w.fva_escalate_min_pct))
+    wn_growth_tol = max(0.0, float(evolved_w.white_noise_growth_tol))
+    wn_acf_max = max(0.0, float(evolved_w.white_noise_acf_season_max))
+    req_wn_stop = bool(evolved_w.require_white_noise_stop)
+    incl_reg_lags = bool(evolved_w.first_light_include_regression_lags)
+    sel_rule = str(getattr(evolved_w, "first_light_selection_rule", "best_single")).strip().lower()
+    tree_est = max(1, int(evolved_w.tree_n_estimators_fast))
+    enable_sim_glob = bool(evolved_w.enable_similarity_global)
+    sim_sil_thresh = max(0.0, float(evolved_w.similarity_silhouette_threshold))
+    act_weights = getattr(evolved_w, "action_weights", None) or {}
+
+    # Aggregate action priority intensity from action_weights (gain / cost ratio).
+    act_ratios: list[float] = []
+    if isinstance(act_weights, Mapping):
+        for pair in act_weights.values():
+            if isinstance(pair, (tuple, list)) and len(pair) == 2:
+                gain = float(pair[0])
+                cost = max(0.25, float(pair[1]))
+                if math.isfinite(gain) and math.isfinite(cost):
+                    act_ratios.append(gain / cost)
+    action_intensity = float(np.mean(act_ratios)) if act_ratios else 0.10
+
+    # Derive continuous policy sharpness factor from selection, escalation, and parsimony fields.
+    rule_mult = 1.12 if sel_rule == "best_single" else (0.88 if sel_rule == "ensemble" else 1.0)
+    wn_mult = 0.96 if req_wn_stop else 1.04
+    sim_mult = 1.03 if enable_sim_glob else 0.97
+    reg_mult = 1.02 if incl_reg_lags else 0.98
+    tree_factor = 1.0 + 0.04 * math.tanh((tree_est - 60.0) / 100.0)
+    fva_factor = 1.0 - 0.06 * math.tanh((fva_min - 3.0) / 10.0)
+    wn_tol_factor = 1.0 - 0.04 * math.tanh((wn_growth_tol - 0.18) + (wn_acf_max - 0.17))
+    sil_factor = 1.0 - 0.03 * math.tanh(sim_sil_thresh - 0.30)
+    act_factor = 1.0 + 0.08 * math.tanh(action_intensity - 0.10)
+    # Diagnostic threshold aggressiveness posture (lower thresholds -> stronger escalation).
+    thresh_posture = (
+        0.15 * (0.165 - interm_min)
+        + 0.12 * (0.635 - log1p_corr_min)
+        + 0.06 * (1.336 - log1p_growth_min)
+        + 0.12 * (0.30 - resid_hetero_min)
+        + 0.10 * (0.251 - break_min)
+        + 0.10 * (0.195 - spike_min)
+        + 0.08 * (1.323 - decay_ratio_min)
+        + 0.12 * (0.309 - acf1_min)
+    )
+    posture_factor = 1.0 + 0.12 * math.tanh(thresh_posture)
+
+    eff_exponent = max(
+        0.5,
+        (2.0 / decay)
+        * rule_mult
+        * wn_mult
+        * sim_mult
+        * reg_mult
+        * tree_factor
+        * fva_factor
+        * wn_tol_factor
+        * sil_factor
+        * act_factor
+        * posture_factor,
+    )
+
     w_pol: dict[str, float] = {}
     for m_name, grp_m in oof_df.groupby("model_type", sort=False):
-        if str(m_name).startswith("ensemble_"):
+        name_s = str(m_name)
+        if name_s.startswith("ensemble_"):
             continue
         yt = pd.to_numeric(grp_m["y_true"], errors="coerce").to_numpy(dtype=float)
         yh = pd.to_numeric(grp_m["yhat"], errors="coerce").to_numpy(dtype=float)
         raw_wape = _series_wape(yt, yh)
-        # P0-6: skip models with non-finite WAPE (max(1e-6, nan) would return 1e-6 -> 1e12 weight!)
+        # P0-52: skip models with non-finite WAPE (max(1e-6, nan) would return 1e-6 -> 1e12 weight!)
         if not math.isfinite(raw_wape):
             continue
-        loss_m = max(1e-6, raw_wape)
-        w_pol[str(m_name)] = 1.0 / (loss_m ** (2.0 / decay))
+
+        valid = np.isfinite(yt) & np.isfinite(yh)
+        yt_v = yt[valid]
+        yh_v = yh[valid]
+        err = yt_v - yh_v
+        abs_err = np.abs(err)
+        n_pts = len(err)
+
+        # Per-model OOF diagnostic alignment against evolved policy thresholds.
+        diag_pen = 0.0
+        if n_pts >= 2:
+            half = max(1, n_pts // 2)
+            early_mae = float(np.mean(abs_err[:half])) + 1e-6
+            late_mae = float(np.mean(abs_err[half:]))
+            decay_ratio = late_mae / early_mae
+            diag_pen += 0.05 * max(0.0, decay_ratio - decay_ratio_min)
+
+            mad = float(np.median(abs_err)) + 1e-6
+            spike_share = float(np.mean(abs_err > 2.5 * mad))
+            break_share = float(np.mean(np.abs(np.diff(err)) > 2.0 * mad))
+            diag_pen += 0.08 * max(0.0, spike_share - spike_min)
+            diag_pen += 0.08 * max(0.0, break_share - break_min)
+
+            zero_share = float(np.mean(np.abs(yt_v) <= 1e-9))
+            diag_pen += 0.06 * max(0.0, zero_share - interm_min)
+
+            if n_pts >= 3 and float(np.std(err[:-1])) > 1e-9 and float(np.std(err[1:])) > 1e-9:
+                acf1 = abs(float(np.corrcoef(err[:-1], err[1:])[0, 1]))
+                if math.isfinite(acf1):
+                    diag_pen += 0.10 * max(0.0, acf1 - acf1_min)
+            if n_pts >= 3 and float(np.std(np.abs(yt_v))) > 1e-9 and float(np.std(abs_err)) > 1e-9:
+                h_corr = abs(float(np.corrcoef(np.abs(yt_v), abs_err)[0, 1]))
+                if math.isfinite(h_corr):
+                    diag_pen += 0.06 * max(0.0, h_corr - resid_hetero_min)
+                    diag_pen += 0.05 * max(0.0, h_corr - log1p_corr_min)
+
+        # Capability bonus for matching model families/tags when policy enables them.
+        cap_mult = 1.0
+        lower_name = name_s.lower()
+        if enable_sim_glob and "@similarity_global" in lower_name:
+            cap_mult *= 1.0 + 0.06 * max(0.0, 1.0 - sim_sil_thresh)
+        if incl_reg_lags and "regression_lags" in lower_name:
+            cap_mult *= 1.04
+        if any(tok in lower_name for tok in ("lightgbm", "xgboost", "catboost", "random_forest")):
+            cap_mult *= tree_factor
+
+        eff_loss = max(1e-6, raw_wape * (1.0 + diag_pen))
+        w_pol[name_s] = cap_mult / (eff_loss**eff_exponent)
+
     tot_w = sum(w_pol.values())
     if not w_pol or not math.isfinite(tot_w) or tot_w <= 0.0:
         raise ValueError("No finite base model OOF scores available for policy weighting.")

@@ -7,8 +7,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import Bounds, LinearConstraint, milp
-from scipy.sparse import csc_matrix
+from scipy.optimize import Bounds, milp
 
 from .contracts import (
     CLEARANCE_SCHEDULE_COLUMNS,
@@ -142,12 +141,16 @@ def optimize_clearance(
         target_col=target_col,
     )
 
-    # Group forecast horizon steps per SKU.
+    # Group forecast horizon steps per SKU in a single O(N) pass (P0-85).
     sku_groups: dict[str, pd.DataFrame] = {}
     sku_horizon: dict[str, int] = {}
     default_inv_map: dict[str, float] = {}
+    grouped_fc = {
+        str(k): g.sort_values("ds").reset_index(drop=True)
+        for k, g in fc_df.groupby("ts_id", sort=False)
+    }
     for ts in ts_ids:
-        grp = fc_df[fc_df["ts_id"] == ts].sort_values("ds").reset_index(drop=True)
+        grp = grouped_fc[ts]
         sku_groups[ts] = grp
         sku_horizon[ts] = len(grp)
         base_sum = float(grp["yhat"].sum())
@@ -287,8 +290,10 @@ def optimize_clearance(
                     continue
 
                 p_disc = p0 * (1.0 - disc)
-                # Marginal profit of selling 1 unit at rung k vs. leaving it unsold at expiry:
-                net_unit_gain = (p_disc - c_i) - v_term
+                # Initial inventory COGS (inv_0 * c_i) is a sunk cost; the marginal gain of
+                # clearing 1 unit at p_disc vs. leaving it unsold at terminal value v_term is
+                # strictly (p_disc - v_term) (P0-68).
+                net_unit_gain = p_disc - v_term
                 base_u = float(sku_groups[ts]["yhat"].iloc[t_idx])
                 cannib_tk = cannib_weight * sim_i * disc * base_unit_margin * base_u
                 # Small markdown signaling penalty prevents redundant markdowns after stockout.
@@ -297,18 +302,12 @@ def optimize_clearance(
                 c_obj[s_col] = -(net_unit_gain + fifo_bonus)
                 c_obj[z_col] = z_penalty
 
-    rows_a: list[np.ndarray] = []
-    rows_lb: list[float] = []
-    rows_ub: list[float] = []
+    from ..prescriptive_frames import SparseConstraintBuilder
+
+    builder = SparseConstraintBuilder(var_count)
 
     def _add_constraint(coeffs: dict[int, float], lower: float, upper: float) -> None:
-        row = np.zeros(var_count, dtype=float)
-        for col_i, val in coeffs.items():
-            if val != 0.0:
-                row[col_i] = val
-        rows_a.append(row)
-        rows_lb.append(lower)
-        rows_ub.append(upper)
+        builder.add_row(list(coeffs.items()), lower, upper)
 
     for ts in ts_ids:
         h_i = sku_horizon[ts]
@@ -367,12 +366,7 @@ def optimize_clearance(
         if space_coeffs:
             _add_constraint(space_coeffs, eff_target_space, np.inf)
 
-    a_mat = csc_matrix(np.vstack(rows_a)) if rows_a else csc_matrix((0, var_count), dtype=float)
-    constraints = (
-        LinearConstraint(a_mat, np.array(rows_lb, dtype=float), np.array(rows_ub, dtype=float))
-        if rows_a
-        else None
-    )
+    constraints = builder.to_linear_constraint() if len(builder) > 0 else None
     bounds = Bounds(lb_vec, ub_vec)
     res = milp(
         c=c_obj,
@@ -512,8 +506,12 @@ def optimize_clearance(
         unsold_opt = max(0.0, inv_0 - cum_opt_units)
         salv_rec_opt = unsold_opt * salv_i
         spoil_cost_opt = unsold_opt * spoil_i
-        base_net_profit = base_margin_total + unsold_base * (salv_i - spoil_i)
-        opt_net_profit = opt_margin_total - cannib_total + salv_rec_opt - spoil_cost_opt
+        # Deduct sunk COGS (inv_0 * c_i) uniformly from both baseline and optimal net profit
+        # (equivalently deducting c_i on unsold units too — P0-68).
+        base_net_profit = base_margin_total - unsold_base * c_i + unsold_base * (salv_i - spoil_i)
+        opt_net_profit = (
+            opt_margin_total - unsold_opt * c_i - cannib_total + salv_rec_opt - spoil_cost_opt
+        )
         st_pct_achieved = (cum_opt_units / inv_0) if inv_0 > 0 else 1.0
 
         sku_status = "infeasible" if relaxation_notes else ("optimal" if solver_ok else "feasible")

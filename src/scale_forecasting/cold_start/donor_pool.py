@@ -944,7 +944,7 @@ def build_cold_start_donor_pool(
         min_obs=eff_min_obs,
         donors=tuple(donors),
         pooled_residual_quantiles=pooled_qs,
-        attribute_Hierarchy=fallback_levels,
+        attribute_hierarchy=fallback_levels,
         group_archetypes=group_archetypes,
         group_oof_lift_pct=group_oof_lift,
         group_kappa=group_kappa,

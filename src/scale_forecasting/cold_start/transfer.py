@@ -158,8 +158,8 @@ def forecast_cold_start_series(
     if donor_pool is not None and donor_pool.donors:
         all_candidates = [d for d in donor_pool.donors if d.ts_id != tid]
         fallback_levels = (
-            donor_pool.attribute_Hierarchy
-            if donor_pool.attribute_Hierarchy
+            donor_pool.attribute_hierarchy
+            if donor_pool.attribute_hierarchy
             else _build_fallback_levels(static_covariates, hierarchy_cols, set(target_attrs.keys()))
         )
         attr_donors, attr_group, attr_level = _match_donors_hierarchical(

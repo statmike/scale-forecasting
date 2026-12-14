@@ -274,13 +274,24 @@ def reconcile_oof(
                 parts.append(ct_all)
             continue
 
+        hist_date_col = (
+            cfg.data.date_col
+            if cfg is not None
+            and history_df is not None
+            and cfg.data.date_col in history_df.columns
+            else (
+                dcol
+                if history_df is not None and dcol in history_df.columns
+                else ("ds" if history_df is not None and "ds" in history_df.columns else dcol)
+            )
+        )
         g_mat = reconcile_matrix(
             spec,
             method,
             history_df=history_df,
             residuals_df=fit_oof,
             middle_level=middle_level,
-            date_col="ds",
+            date_col=hist_date_col,
             ts_id_col=ts_id_col,
             target_col=target_col,
         )
@@ -366,13 +377,22 @@ def reconcile_cells(
                     base_pred_src = base_cell.predictions.attrs.get(
                         "unreconciled_predictions", base_cell.predictions
                     )
+                    pred_dcol = (
+                        "ds"
+                        if "ds" in base_pred_src.columns
+                        else (
+                            "forecast_date"
+                            if "forecast_date" in base_pred_src.columns
+                            else date_col
+                        )
+                    )
                     rec_pred, _ = reconcile_series_temporal(
                         hist_s,
                         base_pred_src,
                         cfg,
                         method=method,
                         oof_df=base_cell.oof,
-                        date_col="ds",
+                        date_col=pred_dcol,
                         target_col=target_col,
                     )
                     rec_oof = base_cell.oof
@@ -490,6 +510,11 @@ def reconcile_cells(
         all_preds = pd.concat(pred_frames, ignore_index=True)
         all_oof = pd.concat(oof_frames, ignore_index=True) if oof_frames else pd.DataFrame()
 
+        pred_dcol_h = (
+            "ds"
+            if "ds" in all_preds.columns
+            else ("forecast_date" if "forecast_date" in all_preds.columns else date_col)
+        )
         for method in cfg.hierarchy.reconciliation_methods:
             if method == "cross_temporal_mint" or use_cross_temporal_fallback:
                 from .cross_temporal import reconcile_cross_temporal
@@ -505,7 +530,7 @@ def reconcile_cells(
                     spatial_temporal_weight=cfg.hierarchy.spatial_temporal_weight,
                     stamp_method=True,
                     return_aggregations=False,
-                    date_col="ds",
+                    date_col=pred_dcol_h,
                     ts_id_col=id_col,
                     target_col=target_col,
                 )
@@ -537,7 +562,7 @@ def reconcile_cells(
                     history_df=history_df,
                     oof_df=all_oof if not all_oof.empty else None,
                     middle_level=cfg.hierarchy.middle_level,
-                    date_col="ds",
+                    date_col=pred_dcol_h,
                     ts_id_col=id_col,
                     target_col=target_col,
                     stamp_method=True,

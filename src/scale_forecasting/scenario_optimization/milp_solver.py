@@ -6,8 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
-from scipy.optimize import Bounds, LinearConstraint, milp
-from scipy.sparse import csc_matrix
+from scipy.optimize import Bounds, milp
 
 from ..errors import GoalSeekInfeasibleError, get_logger
 
@@ -199,31 +198,34 @@ def _solve_phase1_milp(
     else:
         c_obj = -gm_coeff
 
-    # Assemble linear constraints:
-    # Base constraints: one-hot price choice, max_promo_days, min_cooldown_days, max_promo_budget
-    base_rows: list[np.ndarray] = []
-    base_lb: list[float] = []
-    base_ub: list[float] = []
+    # Assemble sparse linear constraints via COO->CSC SparseConstraintBuilder (P0-83).
+    from ..prescriptive_frames import SparseConstraintBuilder
+
+    base_builder = SparseConstraintBuilder(n_vars)
+    all_builder = SparseConstraintBuilder(n_vars)
+
+    def _add_base_row(entries: list[tuple[int, float]], lo_v: float, hi_v: float) -> None:
+        base_builder.add_row(entries, lo_v, hi_v)
+        all_builder.add_row(entries, lo_v, hi_v)
 
     # 1. One-hot price choice per (i, h): sum_k w_{i,h,k} == 1
     for i in range(n_bottom):
         for h in range(h_steps):
             start_idx, k_len = w_offsets[(i, h)]
-            row = np.zeros(n_vars, dtype=float)
-            row[start_idx : start_idx + k_len] = 1.0
-            base_rows.append(row)
-            base_lb.append(1.0)
-            base_ub.append(1.0)
+            _add_base_row(
+                [(start_idx + offset_k, 1.0) for offset_k in range(k_len)],
+                1.0,
+                1.0,
+            )
 
     # 2. Max promo days per SKU i: sum_h z_{i,h} <= max_promo_per_sku[i]
     for i in range(n_bottom):
         if max_promo_per_sku[i] < h_steps:
-            row = np.zeros(n_vars, dtype=float)
-            for h in range(h_steps):
-                row[_z_idx(i, h)] = 1.0
-            base_rows.append(row)
-            base_lb.append(-np.inf)
-            base_ub.append(float(max_promo_per_sku[i]))
+            _add_base_row(
+                [(_z_idx(i, h), 1.0) for h in range(h_steps)],
+                -np.inf,
+                float(max_promo_per_sku[i]),
+            )
 
     # 3. Minimum cooldown days between promo pulses: sum_{tau=h}^{h+cooldown_days} z_{i,tau} <= 1
     if cooldown_days >= 1:
@@ -231,63 +233,59 @@ def _solve_phase1_milp(
             for h in range(h_steps):
                 end_h = min(h_steps, h + int(cooldown_days) + 1)
                 if end_h - h >= 2:
-                    row = np.zeros(n_vars, dtype=float)
-                    for tau in range(h, end_h):
-                        row[_z_idx(i, tau)] = 1.0
-                    base_rows.append(row)
-                    base_lb.append(-np.inf)
-                    base_ub.append(1.0)
+                    _add_base_row(
+                        [(_z_idx(i, tau), 1.0) for tau in range(h, end_h)],
+                        -np.inf,
+                        1.0,
+                    )
 
     # 4. Max promo budget: sum_{i,h} promo_cost_i * z_{i,h} <= max_promo_budget
     if max_promo_budget is not None:
-        row = np.zeros(n_vars, dtype=float)
-        for i in range(n_bottom):
-            for h in range(h_steps):
-                row[_z_idx(i, h)] = promo_cost_vec[i]
-        base_rows.append(row)
-        base_lb.append(-np.inf)
-        base_ub.append(float(max_promo_budget))
+        _add_base_row(
+            [
+                (_z_idx(i, h), float(promo_cost_vec[i]))
+                for i in range(n_bottom)
+                for h in range(h_steps)
+            ],
+            -np.inf,
+            float(max_promo_budget),
+        )
 
     # Optional portfolio guardrails (margin floor, unit bounds)
-    extra_rows: list[np.ndarray] = []
-    extra_lb: list[float] = []
-    extra_ub: list[float] = []
-
     if min_margin_pct is not None:
-        # Portfolio gross margin >= min_margin_pct * portfolio revenue
-        # <=> (gm_coeff - m * rev_coeff) @ x >= m * const_rev - const_gm
         m_val = float(min_margin_pct)
         row_m = gm_coeff - m_val * rev_coeff
         rhs_m = m_val * const_rev - const_gm
-        extra_rows.append(row_m)
-        extra_lb.append(float(rhs_m))
-        extra_ub.append(np.inf)
+        nz_m = np.flatnonzero(row_m)
+        all_builder.add_row(
+            [(int(c_idx), float(row_m[c_idx])) for c_idx in nz_m],
+            float(rhs_m),
+            np.inf,
+        )
 
     if min_gross_margin is not None:
-        extra_rows.append(gm_coeff.copy())
-        extra_lb.append(float(min_gross_margin) - const_gm)
-        extra_ub.append(np.inf)
+        nz_gm = np.flatnonzero(gm_coeff)
+        all_builder.add_row(
+            [(int(c_idx), float(gm_coeff[c_idx])) for c_idx in nz_gm],
+            float(min_gross_margin) - const_gm,
+            np.inf,
+        )
 
     if min_total_units is not None or max_total_units is not None:
         u_lo = float(min_total_units) - const_units if min_total_units is not None else -np.inf
         u_hi = float(max_total_units) - const_units if max_total_units is not None else np.inf
-        extra_rows.append(unit_coeff.copy())
-        extra_lb.append(u_lo)
-        extra_ub.append(u_hi)
-
-    all_rows = base_rows + extra_rows
-    all_lb = base_lb + extra_lb
-    all_ub = base_ub + extra_ub
+        nz_u = np.flatnonzero(unit_coeff)
+        all_builder.add_row(
+            [(int(c_idx), float(unit_coeff[c_idx])) for c_idx in nz_u],
+            u_lo,
+            u_hi,
+        )
 
     res = milp(
         c=c_obj,
         integrality=integrality,
         bounds=Bounds(lb, ub),
-        constraints=LinearConstraint(
-            csc_matrix(np.vstack(all_rows)),
-            np.asarray(all_lb, dtype=float),
-            np.asarray(all_ub, dtype=float),
-        ),
+        constraints=all_builder.to_linear_constraint(),
     )
 
     status = "optimal"
@@ -311,11 +309,7 @@ def _solve_phase1_milp(
             c=c_pen,
             integrality=integrality,
             bounds=Bounds(lb, ub),
-            constraints=LinearConstraint(
-                csc_matrix(np.vstack(base_rows)),
-                np.asarray(base_lb, dtype=float),
-                np.asarray(base_ub, dtype=float),
-            ),
+            constraints=base_builder.to_linear_constraint(),
         )
 
     rel_p_out = np.zeros((n_bottom, h_steps), dtype=float)

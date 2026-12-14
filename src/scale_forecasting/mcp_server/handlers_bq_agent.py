@@ -5,7 +5,8 @@ Fixes P0-03:
   ``run_scans=False``), because it executes BigQuery DDL, patches metadata, and
   upserts Dataplex Glossaries and DataAgents.
 - ``mode="bigquery_agent"`` / ``"auto"`` coerces ``auto_ensure_agent=False``
-  whenever ``not allow_launch`` so read-only chat never mutates GCP resources.
+  and ``stateful=False`` whenever ``not allow_launch`` so read-only chat never
+  mutates GCP resources or creates persistent conversations.
 """
 
 from __future__ import annotations
@@ -109,11 +110,12 @@ def handle_bq_agent_tool(
 
         require_extra("gcp", purpose="BigQuery Conversational Analytics Agent")
         eff_auto_ensure = bool(args.get("auto_ensure_agent", True)) and allow_launch
+        eff_stateful = bool(args.get("stateful", True)) and allow_launch
         resp = ask_registry(
             question,
             run_id=str(args.get("run_id", "latest")),
             conversation_id=conv_id,
-            stateful=bool(args.get("stateful", True)),
+            stateful=eff_stateful,
             auto_ensure_agent=eff_auto_ensure,
             project_id=str(proj_arg) if proj_arg else None,
             dataset_id=str(ds_arg) if ds_arg else None,

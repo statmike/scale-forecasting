@@ -38,9 +38,11 @@ from .series_reads import (
     read_series_history,
 )
 from .tables import resolve_settings
+from .time_parse import parse_ts
 
 __all__ = [
     "RECENT_RUNS_COLUMNS",
+    "parse_ts",
     "read_anomalies_view",
     "read_arm_comparison",
     "read_backtest_coverage",

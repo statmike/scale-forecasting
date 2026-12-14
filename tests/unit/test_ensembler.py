@@ -119,24 +119,24 @@ def test_ridge_returns_weight_per_model() -> None:
     assert set(weights["ridge"]) == set(cfg.models)
 
 
-def test_xgb_weights_are_normalized_importances_not_coefficients() -> None:
-    """The third learned strategy, and the one whose weights mean something different.
+def test_xgb_learns_fitted_estimator_and_linear_surrogate_weights() -> None:
+    """``xgb`` fits an ``XGBRegressor`` meta-learner used directly for predictions (P0-40).
 
-    ``nnls`` and ``ridge`` return regression coefficients; ``xgb`` returns the meta-learner's
-    **normalized feature importances**. That distinction is why it is asserted separately:
-    importances are non-negative and sum to one by construction, so a blend built from them is
-    always a convex combination, where a ridge coefficient can legitimately be negative. A change
-    that started returning raw importances, or coefficients, would still produce a plausible
-    weight per model and quietly change what the ensemble is.
+    The stored artifact is the fitted ``XGBRegressor`` (called via ``predict(X)`` during OOF and
+    forecast stacking), while ``weights['xgb']`` records its finite least-squares linear projection
+    surrogate rather than raw split-count ``feature_importances_``.
     """
     cfg = _cfg(["xgb"])
-    weights, artifacts, _ = fit_learned(_oof(cfg.models), cfg)
+    oof = _oof(cfg.models)
+    weights, artifacts, _ = fit_learned(oof, cfg)
 
     w = weights["xgb"]
     assert set(w) == set(cfg.models)
-    assert all(v >= 0.0 for v in w.values())
-    assert sum(w.values()) == pytest.approx(1.0)
+    assert all(np.isfinite(v) for v in w.values())
     assert artifacts["xgb"]
+    blended = combine_oof(oof, cfg, weights, learned_artifacts=artifacts)
+    assert not blended.empty
+    assert (blended["model_type"] == "ensemble_xgb").all()
 
 
 def test_xgbs_artifact_is_the_fitted_model_where_the_others_are_a_dict() -> None:

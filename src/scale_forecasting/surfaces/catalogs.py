@@ -60,7 +60,7 @@ ALL_EXTRA_MODULES: Mapping[str, tuple[str, ...]] = MappingProxyType(
         ),
         "all": tuple(
             dict.fromkeys(
-                [
+                (
                     *EXTRA_MODULES["gcp"],
                     *EXTRA_MODULES["notebook"],
                     *EXTRA_MODULES["spark"],
@@ -71,7 +71,7 @@ ALL_EXTRA_MODULES: Mapping[str, tuple[str, ...]] = MappingProxyType(
                     *_MODELS_DL_MODULES,
                     *_MODELS_FOUNDATION_MODULES,
                     *_MODELS_AUTOML_MODULES,
-                ]
+                )
             )
         ),
     }

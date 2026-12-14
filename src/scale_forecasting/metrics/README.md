@@ -3,7 +3,7 @@
 This subpackage implements the **21 evaluation metrics** computed for every `(series, model)` cell during rolling-origin backtesting, along with the [`BaseMetric`](./base_metric.py) interface and the [`METRIC_NAMES`](./__init__.py) catalogue that drives BigQuery schema generation and leaderboard ranking.
 
 ```mermaid
-flowchart LR
+flowchart TD
     oof["Out-of-Fold Predictions<br/>y_true · yhat<br/>lower · upper · y_train"]
     cat["compute_metrics() (__init__.py)<br/>Evaluates all 21 registered metrics"]
 

@@ -7,8 +7,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import Bounds, LinearConstraint, milp
-from scipy.sparse import csc_matrix
+from scipy.optimize import Bounds, milp
 
 from .contracts import (
     CONTRACT_VOLUME_COLUMNS,
@@ -146,8 +145,12 @@ def optimize_contract_volume(
     base_portfolio_units = 0.0
     max_portfolio_units = 0.0
 
+    grouped_fc = {
+        str(k): g.sort_values("ds").reset_index(drop=True)
+        for k, g in fc_df.groupby("ts_id", sort=False)
+    }
     for ts in ts_ids:
-        grp = fc_df[fc_df["ts_id"] == ts].sort_values("ds").reset_index(drop=True)
+        grp = grouped_fc[ts]
         sku_groups[ts] = grp
         h_i = len(grp)
         mat = np.zeros((h_i, n_rungs), dtype=float)
@@ -155,12 +158,17 @@ def optimize_contract_volume(
             base_u = float(grp["yhat"].iloc[t_idx])
             for k_idx, disc in enumerate(ladder):
                 mat[t_idx, k_idx] = _demand_at_discount(base_u, disc, elast_map[ts])
-        if inv_map is not None and inv_map[ts] < float(mat[:, -1].sum()):
-            scale = float(inv_map[ts]) / max(float(mat[:, -1].sum()), 1e-9)
-            mat = mat * min(1.0, scale)
+        # Keep d_hat unscaled and enforce per-SKU inventory caps via explicit sales variables
+        # so 0% baseline demand is never shrunk by max-discount demand ratios (P0-70).
         d_hat[ts] = mat
-        base_portfolio_units += float(mat[:, 0].sum())
-        max_portfolio_units += float(mat[:, -1].sum())
+        raw_base_sum = float(mat[:, 0].sum())
+        raw_max_sum = float(mat[:, -1].sum())
+        if inv_map is not None:
+            base_portfolio_units += min(inv_map[ts], raw_base_sum)
+            max_portfolio_units += min(inv_map[ts], raw_max_sum)
+        else:
+            base_portfolio_units += raw_base_sum
+            max_portfolio_units += raw_max_sum
 
     # Normalize contract_tiers into sorted list of (target_units, rebate_usd).
     tiers: list[tuple[float, float]] = []
@@ -216,15 +224,21 @@ def optimize_contract_volume(
 
     # Build MILP variables:
     # - binary z_{ts, t, k} in {0, 1} for discount selection
+    # - continuous s_{ts, t, k} in [0, d_hat[ts][t, k]] for inventory-capped sales (if inv_map)
     # - binary u_m in {0, 1} for contract tier m achievement
     # - continuous shortfall xi >= 0 for Take-or-Pay commitment
+    use_inv_sales = inv_map is not None
     idx_z: dict[tuple[str, int, int], int] = {}
+    idx_s: dict[tuple[str, int, int], int] = {}
     var_count = 0
     for ts in ts_ids:
         for t_idx in range(len(sku_groups[ts])):
             for k_idx in range(n_rungs):
                 idx_z[(ts, t_idx, k_idx)] = var_count
                 var_count += 1
+                if use_inv_sales:
+                    idx_s[(ts, t_idx, k_idx)] = var_count
+                    var_count += 1
     idx_u: list[int] = []
     for _ in range(n_tiers):
         idx_u.append(var_count)
@@ -245,9 +259,15 @@ def optimize_contract_volume(
                 col = idx_z[(ts, t_idx, k_idx)]
                 integrality[col] = 1.0
                 dem_tk = float(d_hat[ts][t_idx, k_idx])
-                margin_tk = (p0 * (1.0 - disc) - c_i) * dem_tk
-                # Negate for minimization:
-                c_obj[col] = -margin_tk + 1e-4 * disc
+                unit_m = p0 * (1.0 - disc) - c_i
+                if use_inv_sales:
+                    s_col = idx_s[(ts, t_idx, k_idx)]
+                    integrality[s_col] = 0.0
+                    ub_vec[s_col] = dem_tk
+                    c_obj[s_col] = -unit_m
+                    c_obj[col] = 1e-4 * disc
+                else:
+                    c_obj[col] = -(unit_m * dem_tk) + 1e-4 * disc
 
     for m_idx, (_, reb_val) in enumerate(tiers):
         u_col = idx_u[m_idx]
@@ -258,20 +278,14 @@ def optimize_contract_volume(
     ub_vec[idx_xi] = max(eff_q_min, max_portfolio_units, 1.0) * 2.0
     c_obj[idx_xi] = penalty_rate
 
-    rows_a: list[np.ndarray] = []
-    rows_lb: list[float] = []
-    rows_ub: list[float] = []
+    from ..prescriptive_frames import SparseConstraintBuilder
+
+    builder = SparseConstraintBuilder(var_count)
 
     def _add_row(coeffs: dict[int, float], lower: float, upper: float) -> None:
-        row = np.zeros(var_count, dtype=float)
-        for c_i, val in coeffs.items():
-            if val != 0.0:
-                row[c_i] = val
-        rows_a.append(row)
-        rows_lb.append(lower)
-        rows_ub.append(upper)
+        builder.add_row(list(coeffs.items()), lower, upper)
 
-    # 1. One discount rung per (ts, t).
+    # 1. One discount rung per (ts, t), plus inventory caps when initial_inventory is supplied.
     for ts in ts_ids:
         for t_idx in range(len(sku_groups[ts])):
             _add_row(
@@ -279,37 +293,59 @@ def optimize_contract_volume(
                 1.0,
                 1.0,
             )
+            if use_inv_sales:
+                for k_idx in range(n_rungs):
+                    dem_tk = float(d_hat[ts][t_idx, k_idx])
+                    if dem_tk > 0.0:
+                        _add_row(
+                            {
+                                idx_s[(ts, t_idx, k_idx)]: 1.0,
+                                idx_z[(ts, t_idx, k_idx)]: -dem_tk,
+                            },
+                            -np.inf,
+                            0.0,
+                        )
+        if use_inv_sales and inv_map is not None:
+            _add_row(
+                {
+                    idx_s[(ts, t_idx, k_idx)]: 1.0
+                    for t_idx in range(len(sku_groups[ts]))
+                    for k_idx in range(n_rungs)
+                },
+                -np.inf,
+                float(inv_map[ts]),
+            )
 
-    # 2. At most one rebate tier selected, and portfolio units >= sum_m tau_m * u_m.
-    if n_tiers > 0:
-        _add_row(dict.fromkeys(idx_u, 1.0), -np.inf, 1.0)
-        tier_link: dict[int, float] = {
+    def _volume_coeffs() -> dict[int, float]:
+        if use_inv_sales:
+            return {
+                idx_s[(ts, t_idx, k_idx)]: 1.0
+                for ts in ts_ids
+                for t_idx in range(len(sku_groups[ts]))
+                for k_idx in range(n_rungs)
+            }
+        return {
             idx_z[(ts, t_idx, k_idx)]: float(d_hat[ts][t_idx, k_idx])
             for ts in ts_ids
             for t_idx in range(len(sku_groups[ts]))
             for k_idx in range(n_rungs)
         }
+
+    # 2. At most one rebate tier selected, and portfolio units >= sum_m tau_m * u_m.
+    if n_tiers > 0:
+        _add_row(dict.fromkeys(idx_u, 1.0), -np.inf, 1.0)
+        tier_link = _volume_coeffs()
         for m_idx, (tau_m, _) in enumerate(tiers):
             tier_link[idx_u[m_idx]] = -float(tau_m)
         _add_row(tier_link, 0.0, np.inf)
 
     # 3. Take-or-Pay minimum volume constraint: portfolio_units + xi >= eff_q_min.
     if eff_q_min > 0.0:
-        top_link: dict[int, float] = {
-            idx_z[(ts, t_idx, k_idx)]: float(d_hat[ts][t_idx, k_idx])
-            for ts in ts_ids
-            for t_idx in range(len(sku_groups[ts]))
-            for k_idx in range(n_rungs)
-        }
+        top_link = _volume_coeffs()
         top_link[idx_xi] = 1.0
         _add_row(top_link, eff_q_min, np.inf)
 
-    a_mat = csc_matrix(np.vstack(rows_a)) if rows_a else csc_matrix((0, var_count), dtype=float)
-    constraints = (
-        LinearConstraint(a_mat, np.array(rows_lb, dtype=float), np.array(rows_ub, dtype=float))
-        if rows_a
-        else None
-    )
+    constraints = builder.to_linear_constraint() if len(builder) > 0 else None
     res = milp(
         c=c_obj,
         integrality=integrality,
@@ -329,6 +365,8 @@ def optimize_contract_volume(
         grp = sku_groups[ts]
         p0 = price_map[ts]
         c_i = cost_map[ts]
+        rem_base_inv = float(inv_map[ts]) if inv_map is not None else float("inf")
+        rem_opt_inv = float(inv_map[ts]) if inv_map is not None else float("inf")
         base_u_i = 0.0
         opt_u_i = 0.0
         base_m_i = 0.0
@@ -344,8 +382,12 @@ def optimize_contract_volume(
             disc = float(ladder[best_k])
             discs_i.append(disc)
             opt_p = p0 * (1.0 - disc)
-            b_u = float(d_hat[ts][t_idx, 0])
-            o_u = float(d_hat[ts][t_idx, best_k])
+            b_u = min(float(d_hat[ts][t_idx, 0]), rem_base_inv)
+            rem_base_inv = (
+                max(0.0, rem_base_inv - b_u) if np.isfinite(rem_base_inv) else rem_base_inv
+            )
+            o_u = min(float(d_hat[ts][t_idx, best_k]), rem_opt_inv)
+            rem_opt_inv = max(0.0, rem_opt_inv - o_u) if np.isfinite(rem_opt_inv) else rem_opt_inv
             b_m = (p0 - c_i) * b_u
             o_m = (opt_p - c_i) * o_u
 

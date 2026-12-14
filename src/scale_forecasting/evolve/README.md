@@ -5,7 +5,7 @@ While `Forecaster.auto()` (`auto.py` and `auto_policy.py`) ships with **pre-cali
 Every evolutionary run builds directly on either `Forecaster.auto()` (reusing its `PanelAutoProfile` and cached model bank) **or** any existing manual run / pool of prior runs (`f.evolve()`, `Forecaster.evolve(from_runs=[...])`, or `Forecaster.evolve(from_run_ids=[...])` with **zero base-model re-fitting**), and is governed by an AST security sandbox, a $+10^6$ temporal lookahead perturbation probe, and a **3-Gate Anti-Overfitting Ratchet** that must beat the reigning `#1` single model or built-in `ensemble_*` strategy.
 
 ```mermaid
-flowchart LR
+flowchart TD
     input["Time-Series Panel or<br/>Prior Run Pool (from_runs / from_run_ids)"]
 
     subgraph baseline["1. Baseline &amp; Pool Alignment (evaluator.py)"]

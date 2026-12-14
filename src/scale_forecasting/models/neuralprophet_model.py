@@ -401,16 +401,20 @@ class NeuralProphetModel(BaseModel):
         extra heads without lags are extra output units on the same tiny network.
         """
         mode = str(params.get("training_mode", "local"))
-        return int(params.get("n_lags", 0) or 0) > 0 or mode in ("global", "hybrid")
+        return int(params.get("n_lags", 0) or 0) > 0 or mode in (
+            "global",
+            "hybrid",
+            "similarity_global",
+        )
 
     @classmethod
     def validate_params(cls, params: dict[str, Any], *, max_horizon: int) -> None:
         """Validate ``training_mode`` and autoregression direct-head reach."""
         mode = params.get("training_mode", "local")
-        if mode not in ("local", "global", "hybrid"):
+        if mode not in ("local", "global", "hybrid", "similarity_global"):
             raise ConfigError(
                 f"model_params.neuralprophet.training_mode={mode!r} is invalid; "
-                "supported modes: ['local', 'global', 'hybrid']."
+                "supported modes: ['local', 'global', 'hybrid', 'similarity_global']."
             )
         n_lags = int(params.get("n_lags", 0) or 0)
         if n_lags <= 0:

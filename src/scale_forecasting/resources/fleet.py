@@ -402,7 +402,7 @@ def _bounds(slot: ResourceSlot, unit: UnitShape) -> dict[str, int]:
 #
 # Spark is absent from this map on purpose. A Spark executor running N concurrent tasks really is
 # bounded by its heap, so there the memory term decides something.
-_UNENFORCED_AXES: Mapping[str, frozenset[str]] = MappingProxyType({"ray": frozenset({"memory"})})
+_UNENFORCED_AXES: Mapping[str, frozenset[str]] = MappingProxyType({"ray": frozenset(("memory",))})
 
 
 def enforced_bounds(slot: ResourceSlot, unit: UnitShape, runtime: str) -> dict[str, int]:

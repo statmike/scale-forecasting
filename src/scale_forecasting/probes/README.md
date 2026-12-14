@@ -5,7 +5,7 @@ Because `run_jobs` and `run_registry` rows are written by the launching driver a
 The `probes` subpackage bridges **what the BigQuery registry recorded** and **what the live Google Cloud runtimes (Dataproc Serverless, Dataproc GCE Clusters, Ray on Vertex AI, Vertex AI `CustomJob`, Compute Engine Single-VM, Google Kubernetes Engine, Vertex AI AutoML Tabular Workflows, and BigQuery Jobs) report right now**.
 
 ```mermaid
-flowchart LR
+flowchart TD
     reg[("BigQuery Registry<br/>run_registry · run_jobs<br/>forecast_metadata")]
     rt["Live Cloud Runtimes (runtimes.py)<br/>Dataproc Batches · Dataproc Jobs/Clusters<br/>Vertex Ray · Vertex CustomJob · GCE · GKE · Vertex AutoML · BigQuery"]
 

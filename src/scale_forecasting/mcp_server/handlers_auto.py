@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ..errors import ScaleForecastError
-from .validation import resolve_safe_write_path
+from .validation import resolve_safe_read_path, resolve_safe_write_path
 
 
 def handle_auto_tool(
@@ -45,15 +45,28 @@ def handle_auto_tool(
             data_input = ds_bench.panel_df
             if "horizon" not in args:
                 horizon_auto = ds_bench.spec.horizon
+        elif args.get("source_table"):
+            data_input = str(args["source_table"])
         else:
-            cand_path = Path(src_arg)
-            if not cand_path.is_file():
-                cand_path = repo_root / src_arg
-            if cand_path.is_file():
+            raw_cand = Path(src_arg).expanduser()
+            looks_like_path = (
+                "/" in src_arg
+                or "\\" in src_arg
+                or src_arg.startswith((".", "~"))
+                or raw_cand.suffix.lower() in (".csv", ".parquet", ".json", ".txt", ".tsv")
+                or raw_cand.exists()
+                or (repo_root / src_arg).exists()
+            )
+            if looks_like_path:
+                safe_read = resolve_safe_read_path(
+                    src_arg,
+                    repo_root=repo_root,
+                    allowed_suffixes=frozenset({".csv", ".parquet"}),
+                )
                 data_input = (
-                    pd.read_parquet(cand_path)
-                    if cand_path.suffix.lower() == ".parquet"
-                    else pd.read_csv(cand_path)
+                    pd.read_parquet(safe_read)
+                    if safe_read.suffix.lower() == ".parquet"
+                    else pd.read_csv(safe_read)
                 )
             else:
                 data_input = src_arg
@@ -78,10 +91,20 @@ def handle_auto_tool(
         )
         written_cfg_path: str | None = None
         if args.get("write_config_path"):
-            written_cfg_path = str(bp.to_file(str(args["write_config_path"])))
+            safe_cfg_out = resolve_safe_write_path(
+                str(args["write_config_path"]),
+                repo_root=repo_root,
+                allowed_suffixes=frozenset({".json"}),
+            )
+            written_cfg_path = str(bp.to_file(str(safe_cfg_out)))
         emitted_airflow_path: str | None = None
         if args.get("emit_airflow_path"):
-            emitted_airflow_path = str(args["emit_airflow_path"])
+            safe_dag_out = resolve_safe_write_path(
+                str(args["emit_airflow_path"]),
+                repo_root=repo_root,
+                allowed_suffixes=frozenset({".py"}),
+            )
+            emitted_airflow_path = str(safe_dag_out)
             bp.emit_airflow_dag(
                 written_cfg_path,
                 out_path=emitted_airflow_path,
@@ -111,15 +134,25 @@ def handle_auto_tool(
         from ..sdk import Forecaster
 
         where_run = str(args.get("where", "local"))
-        if (args.get("source_table") or where_run not in ("local", "auto")) and not allow_launch:
+        evolve_target = args.get("evolve_target")
+        evolve_from_run_ids = args.get("evolve_from_run_ids")
+        evolve_backend = str(args.get("evolve_backend", "alphaevolve"))
+        needs_cloud_evolve = bool(evolve_from_run_ids) or (
+            bool(evolve_target) and evolve_backend.strip().lower() != "mock"
+        )
+        if (
+            args.get("source_table") or where_run not in ("local", "auto") or needs_cloud_evolve
+        ) and not allow_launch:
             return {
                 "allowed": False,
                 "message": (
-                    "Cloud auto-forecast execution is locked by default. Start the MCP "
-                    "server with `python -m scale_forecasting.mcp --allow-launch` to submit "
-                    "cloud runs."
+                    "Cloud auto-forecast and managed evolution execution are locked by default. "
+                    "Start the MCP server with `python -m scale_forecasting.mcp --allow-launch` "
+                    "to submit cloud runs or billed evolution jobs."
                 ),
             }
+        if not allow_launch and where_run == "auto":
+            where_run = "local"
 
         src_run = str(
             args.get("benchmark") or args.get("source_table") or args.get("source", "playground")
@@ -146,24 +179,18 @@ def handle_auto_tool(
         elif args.get("source_table"):
             panel_run = str(args["source_table"])
         else:
-            c_path = Path(src_run)
-            if not c_path.is_file():
-                c_path = repo_root / src_run
-            if not c_path.is_file():
-                raise FileNotFoundError(
-                    f"Offline source {src_run!r} not found; pass 'playground', a benchmark "
-                    f"in {list(BENCHMARK_NAMES)}, or a valid CSV/Parquet file path."
-                )
+            c_path = resolve_safe_read_path(
+                src_run,
+                repo_root=repo_root,
+                allowed_suffixes=frozenset({".csv", ".parquet"}),
+            )
             panel_run = (
                 pd.read_parquet(c_path)
                 if c_path.suffix.lower() == ".parquet"
                 else pd.read_csv(c_path)
             )
 
-        evolve_target = args.get("evolve_target")
-        evolve_from_run_ids = args.get("evolve_from_run_ids")
         if evolve_target or evolve_from_run_ids:
-            evolve_backend = str(args.get("evolve_backend", "alphaevolve"))
             evolve_max_evals = int(args.get("evolve_max_evaluations", 10))
             evolve_model_name = str(args.get("evolve_model_name", "gemini-3.8-flash"))
             eff_target = str(evolve_target or "ensemble")

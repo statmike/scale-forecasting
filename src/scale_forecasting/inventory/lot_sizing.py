@@ -5,8 +5,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from scipy.optimize import Bounds, LinearConstraint, milp
-from scipy.sparse import csc_matrix
+from scipy.optimize import Bounds, milp
 
 from .policy_inputs import normal_loss as _normal_loss
 
@@ -154,64 +153,57 @@ def _solve_discrete_lot_sizing_milp(
         ub[3 * n_skus + i] = np.inf
         obj[3 * n_skus + i] = priority_w * 2.50 + s_vec[i] * 0.05
 
-    rows_A: list[np.ndarray] = []
-    rows_lb: list[float] = []
-    rows_ub: list[float] = []
+    from ..prescriptive_frames import SparseConstraintBuilder
+
+    builder = SparseConstraintBuilder(n_vars)
 
     # 1. Linking constraint: n_i - n_max_i * u_i <= 0
     for i in range(n_skus):
-        row = np.zeros(n_vars, dtype=float)
-        row[i] = -max(n_max_vec[i], 0.0)
-        row[n_skus + i] = 1.0
-        rows_A.append(row)
-        rows_lb.append(-np.inf)
-        rows_ub.append(0.0)
+        builder.add_row(
+            ((i, -max(float(n_max_vec[i]), 0.0)), (n_skus + i, 1.0)),
+            -np.inf,
+            0.0,
+        )
 
     # 2. Target deviation identity: base_i * u_i + step_i * n_i - d_pos_i + d_neg_i == q_cont_i
     for i in range(n_skus):
-        row = np.zeros(n_vars, dtype=float)
-        row[i] = base_vec[i]
-        row[n_skus + i] = step_vec[i]
-        row[2 * n_skus + i] = -1.0
-        row[3 * n_skus + i] = 1.0
-        rows_A.append(row)
-        rows_lb.append(float(q_cont[i]))
-        rows_ub.append(float(q_cont[i]))
+        rhs_q = float(q_cont[i])
+        builder.add_row(
+            (
+                (i, float(base_vec[i])),
+                (n_skus + i, float(step_vec[i])),
+                (2 * n_skus + i, -1.0),
+                (3 * n_skus + i, 1.0),
+            ),
+            rhs_q,
+            rhs_q,
+        )
 
     # 3. Working-capital budget constraint: sum_i c_i * (base_i * u_i + step_i * n_i) <= max_budget
     if max_budget is not None:
-        row_b = np.zeros(n_vars, dtype=float)
+        entries_b: list[tuple[int, float]] = []
         for i in range(n_skus):
-            row_b[i] = c_vec[i] * base_vec[i]
-            row_b[n_skus + i] = c_vec[i] * step_vec[i]
-        rows_A.append(row_b)
-        rows_lb.append(-np.inf)
-        rows_ub.append(float(max_budget))
+            entries_b.append((i, float(c_vec[i] * base_vec[i])))
+            entries_b.append((n_skus + i, float(c_vec[i] * step_vec[i])))
+        builder.add_row(entries_b, -np.inf, float(max_budget))
 
     # 4. Warehouse volume constraint: sum_i v_i * (base_i * u_i + step_i * n_i) <= max_volume
     if max_volume is not None:
-        row_v = np.zeros(n_vars, dtype=float)
+        entries_v: list[tuple[int, float]] = []
         for i in range(n_skus):
-            row_v[i] = v_vec[i] * base_vec[i]
-            row_v[n_skus + i] = v_vec[i] * step_vec[i]
-        rows_A.append(row_v)
-        rows_lb.append(-np.inf)
-        rows_ub.append(float(max_volume))
+            entries_v.append((i, float(v_vec[i] * base_vec[i])))
+            entries_v.append((n_skus + i, float(v_vec[i] * step_vec[i])))
+        builder.add_row(entries_v, -np.inf, float(max_volume))
 
     # 5. Total units constraint: sum_i (base_i * u_i + step_i * n_i) <= max_total_units
     if max_total_units is not None:
-        row_u = np.zeros(n_vars, dtype=float)
+        entries_u: list[tuple[int, float]] = []
         for i in range(n_skus):
-            row_u[i] = base_vec[i]
-            row_u[n_skus + i] = step_vec[i]
-        rows_A.append(row_u)
-        rows_lb.append(-np.inf)
-        rows_ub.append(float(max_total_units))
+            entries_u.append((i, float(base_vec[i])))
+            entries_u.append((n_skus + i, float(step_vec[i])))
+        builder.add_row(entries_u, -np.inf, float(max_total_units))
 
-    A_mat = csc_matrix(np.vstack(rows_A))
-    constraints = LinearConstraint(
-        A_mat, np.asarray(rows_lb, dtype=float), np.asarray(rows_ub, dtype=float)
-    )
+    constraints = builder.to_linear_constraint()
     bounds = Bounds(lb, ub)
 
     res_milp = milp(c=obj, integrality=integrality, bounds=bounds, constraints=constraints)

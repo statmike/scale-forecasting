@@ -326,20 +326,12 @@ def optimize_inventory_portfolio(
 
         uc = float(_resolve_sku_param(unit_cost, tid, sku_ov, "unit_cost", 10.0))
         uv = float(_resolve_sku_param(unit_volume, tid, sku_ov, "unit_volume", 1.0))
-        hc = float(
-            _resolve_sku_param(
-                holding_cost, tid, sku_ov, "holding_cost", float(r["expected_holding_cost"])
-            )
-        )
-        if "holding_cost" not in sku_ov and not isinstance(holding_cost, Mapping):
-            hc = float(holding_cost)
-        sc = float(
-            _resolve_sku_param(
-                stockout_cost, tid, sku_ov, "stockout_cost", float(r["expected_stockout_cost"])
-            )
-        )
-        if "stockout_cost" not in sku_ov and not isinstance(stockout_cost, Mapping):
-            sc = float(stockout_cost)
+        # Fall back to scalar unit-rate defaults (1.0 / 9.0), never total expected dollar columns
+        # (`expected_holding_cost` / `expected_stockout_cost` — P0-73).
+        default_hc = float(holding_cost) if isinstance(holding_cost, (int, float)) else 1.0
+        default_sc = float(stockout_cost) if isinstance(stockout_cost, (int, float)) else 9.0
+        hc = float(_resolve_sku_param(holding_cost, tid, sku_ov, "holding_cost", default_hc))
+        sc = float(_resolve_sku_param(stockout_cost, tid, sku_ov, "stockout_cost", default_sc))
 
         # Resolve MOQ from either `vendor_moq` or `min_order_qty`
         moq_val_a = float(

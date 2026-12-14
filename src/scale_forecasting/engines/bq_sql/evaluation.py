@@ -70,12 +70,22 @@ def build_eval_query(
     # single named source is what makes the two agree by construction instead of by review.
     cutoff = _cutoff_expr(cfg, source, back_steps, snapshot_millis=snapshot_millis)
     gap = cfg.backtest.gap
-    step_expr = f"DATE_DIFF(DATE(f.forecast_timestamp), c.cutoff_date, {unit})"
+    is_subdaily = unit == "HOUR"
+    if is_subdaily:
+        f_date_expr = "TIMESTAMP(f.forecast_timestamp)"
+        s_date_expr = f"TIMESTAMP(s.{datec})"
+        step_expr = (
+            f"TIMESTAMP_DIFF(TIMESTAMP(f.forecast_timestamp), TIMESTAMP(c.cutoff_date), {unit})"
+        )
+    else:
+        f_date_expr = "DATE(f.forecast_timestamp)"
+        s_date_expr = f"s.{datec}"
+        step_expr = f"DATE_DIFF(DATE(f.forecast_timestamp), c.cutoff_date, {unit})"
     embargo = f"\nWHERE {step_expr} > {gap}" if gap else ""
     offset = f" - {gap}" if gap else ""
     return (
         f"SELECT\n"
-        f"  f.{idc} AS ts_id, DATE(f.forecast_timestamp) AS forecast_date,\n"
+        f"  f.{idc} AS ts_id, {f_date_expr} AS forecast_date,\n"
         f"  s.{targetc} AS y_true, f.forecast_value AS yhat,\n"
         f"  f.prediction_interval_lower_bound AS yhat_lower,\n"
         f"  f.prediction_interval_upper_bound AS yhat_upper,\n"
@@ -83,7 +93,7 @@ def build_eval_query(
         f"  {step_expr}{offset} AS horizon_step\n"
         f"FROM {forecast} f\n"
         f"JOIN `{source}`{snap} s\n"
-        f"  ON s.{idc} = f.{idc} AND s.{datec} = DATE(f.forecast_timestamp)\n"
+        f"  ON s.{idc} = f.{idc} AND {s_date_expr} = {f_date_expr}\n"
         f"CROSS JOIN (SELECT {cutoff} AS cutoff_date) c{embargo}\n"
         f"ORDER BY ts_id, forecast_date;"
     )
@@ -344,6 +354,8 @@ def build_detect_anomalies_query(
         )
     prob = float(anomaly_prob_threshold)
     idc, datec, targetc = cfg.data.ts_id_col, cfg.data.date_col, cfg.data.target_col
+    _, unit = _freq(cfg)
+    ds_cast = "TIMESTAMP" if unit == "HOUR" else "DATE"
     base_name = base_model_name(model_name)
 
     if base_name == "timesfm":
@@ -368,7 +380,7 @@ def build_detect_anomalies_query(
         return (
             f"SELECT\n"
             f"  {idc} AS ts_id,\n"
-            f"  DATE(time_series_timestamp) AS ds,\n"
+            f"  {ds_cast}(time_series_timestamp) AS ds,\n"
             f"  CAST(time_series_data AS FLOAT64) AS y,\n"
             f"  is_anomaly,\n"
             f"  anomaly_probability,\n"
@@ -393,7 +405,7 @@ def build_detect_anomalies_query(
     return (
         f"SELECT\n"
         f"  {idc} AS ts_id,\n"
-        f"  DATE({datec}) AS ds,\n"
+        f"  {ds_cast}({datec}) AS ds,\n"
         f"  CAST({targetc} AS FLOAT64) AS y,\n"
         f"  is_anomaly,\n"
         f"  anomaly_probability,\n"
@@ -433,6 +445,8 @@ def build_detect_change_points_query(
     source = source_ref(cfg, dataset)
     idc, datec, targetc = cfg.data.ts_id_col, cfg.data.date_col, cfg.data.target_col
     _, unit = _freq(cfg)
+    ts_cast = "TIMESTAMP" if unit == "HOUR" else "DATE"
+    diff_fn = "TIMESTAMP_DIFF" if unit == "HOUR" else "DATE_DIFF"
     snap = _snapshot_clause(snapshot_millis)
     sfilter = _series_filter(cfg, source, idc, snapshot_millis=snapshot_millis)
     where_clause = f" WHERE {sfilter}" if sfilter else ""
@@ -442,11 +456,11 @@ def build_detect_change_points_query(
         f"WITH _gaps AS (\n"
         f"  SELECT\n"
         f"    {idc} AS ts_id,\n"
-        f"    DATE(LAG({datec}) OVER (PARTITION BY {idc} ORDER BY {datec})) AS last_before,\n"
-        f"    DATE({datec}) AS first_after,\n"
-        f"    DATE_DIFF(\n"
-        f"      DATE({datec}),\n"
-        f"      DATE(LAG({datec}) OVER (PARTITION BY {idc} ORDER BY {datec})),\n"
+        f"    {ts_cast}(LAG({datec}) OVER (PARTITION BY {idc} ORDER BY {datec})) AS last_before,\n"
+        f"    {ts_cast}({datec}) AS first_after,\n"
+        f"    {diff_fn}(\n"
+        f"      {ts_cast}({datec}),\n"
+        f"      {ts_cast}(LAG({datec}) OVER (PARTITION BY {idc} ORDER BY {datec})),\n"
         f"      {unit}\n"
         f"    ) - 1 AS missing_steps\n"
         f"  FROM `{source}`{snap}{where_clause}\n"
@@ -454,8 +468,8 @@ def build_detect_change_points_query(
         f"_cp AS (\n"
         f"  SELECT\n"
         f"    {idc} AS ts_id,\n"
-        f"    DATE(begin_timestamp) AS begin_date,\n"
-        f"    DATE(end_timestamp) AS end_date,\n"
+        f"    {ts_cast}(begin_timestamp) AS begin_date,\n"
+        f"    {ts_cast}(end_timestamp) AS end_date,\n"
         f"    metrics.count AS window_count,\n"
         f"    metrics.avg AS window_avg,\n"
         f"    metrics.min AS window_min,\n"

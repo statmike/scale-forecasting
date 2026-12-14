@@ -136,6 +136,13 @@ def submit_gke(
         profile=profile,
         infra=infra,
     )
+    if not wait and plan.ephemeral_cluster and not keep_cluster:
+        raise ConfigError(
+            "wait=False (--no-wait) is not supported on ephemeral GKE clusters unless "
+            "keep_cluster=True: GKE clusters have no server-side idle TTL, so immediate "
+            "launcher exit would leak billing resources. Pass wait=True, keep_cluster=True, "
+            "or target a standing compute.gke_cluster_name."
+        )
 
     # Record sizing telemetry on the run header (best-effort).
     if plan.resource_plan is not None:
@@ -285,6 +292,8 @@ def submit_gke(
 
     head_svc_name: str | None = None
     worker_deploy_name: str | None = None
+    auth_secret_name: str | None = None
+    submitted_ok = False
 
     try:
         if not (cluster_obj is not None):
@@ -297,6 +306,9 @@ def submit_gke(
                     settings=settings,
                     labels=labels,
                 )
+                if ray_manifests.get("auth_secret") is not None:
+                    auth_secret_name = ray_manifests["auth_secret"]["metadata"]["name"]
+                    k8s.create_secret(plan.namespace, ray_manifests["auth_secret"])
                 if ray_manifests["head_service"] is not None:
                     head_svc_name = ray_manifests["head_service"]["metadata"]["name"]
                     k8s.create_service(plan.namespace, ray_manifests["head_service"])
@@ -313,6 +325,7 @@ def submit_gke(
                 )
                 k8s.create_job(plan.namespace, job_manifest)
 
+            submitted_ok = True
             if not wait:
                 return run_id, plan.job_name, handle
 
@@ -404,7 +417,8 @@ def submit_gke(
                 f"{timeout_s}s"
             )
     finally:
-        if wait and cluster_obj is not None:
+        should_cleanup_k8s = (wait or not submitted_ok) and cluster_obj is not None
+        if should_cleanup_k8s:
             try:
                 with _k8s_client_cls(cluster_obj, session=session) as k8s_clean:
                     for label_c, fn_c in (
@@ -425,6 +439,12 @@ def submit_gke(
                             if head_svc_name
                             else None,
                         ),
+                        (
+                            "secret",
+                            (lambda: k8s_clean.delete_secret(plan.namespace, auth_secret_name))
+                            if auth_secret_name
+                            else None,
+                        ),
                     ):
                         if fn_c is None:
                             continue
@@ -434,19 +454,19 @@ def submit_gke(
                             _log.warning("gke teardown %s cleanup failed: %r", label_c, exc)
             except Exception as exc:  # noqa: BLE001 - best-effort K8s client cleanup
                 _log.warning("gke teardown K8s client unavailable: %r", exc)
-            if created_ephemeral_cluster and not keep_cluster:
-                _log.info(
-                    "gke teardown: deleting ephemeral cluster %s in %s",
-                    plan.cluster_name,
-                    landed_location,
-                )
-                _delete_gke_cluster(
-                    settings.project_id,
-                    landed_location,
-                    plan.cluster_name,
-                    wait=True,
-                    session=session,
-                )
+        if created_ephemeral_cluster and not keep_cluster and (wait or not submitted_ok):
+            _log.info(
+                "gke teardown: deleting ephemeral cluster %s in %s",
+                plan.cluster_name,
+                landed_location,
+            )
+            _delete_gke_cluster(
+                settings.project_id,
+                landed_location,
+                plan.cluster_name,
+                wait=True,
+                session=session,
+            )
 
 
 def _build_parser() -> argparse.ArgumentParser:

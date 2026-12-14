@@ -367,3 +367,456 @@ def test_reads_short_circuits_empty_filters_and_validates_level() -> None:
     assert reads.read_feature_attributions("run-1", ts_ids=[], settings=settings) == []
     with pytest.raises(ValueError, match="level must be 'global' or 'local'"):
         reads.read_feature_attributions("run-1", level="invalid", settings=settings)
+
+
+def test_mcp_auto_tools_block_path_traversal_and_cloud_evolve_without_allow_launch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-02 & P0-03: MCP auto handlers enforce workspace read bounds and allow_launch gate."""
+    from scale_forecasting.mcp_server.server import McpServer
+    from scale_forecasting.sdk import Forecaster
+
+    server = McpServer(allow_launch=False)
+    for tool_name in ("build_auto_config", "run_auto_forecast"):
+        resp = server.call_tool(tool_name, {"source": "/etc/hosts"})
+        assert resp.get("isError") is True
+        assert "access denied" in resp["content"][0]["text"].lower()
+
+    def _forbid_evolve(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("Forecaster.evolve must not run when allow_launch=False")
+
+    monkeypatch.setattr(Forecaster, "evolve", _forbid_evolve)
+    res_alpha = server.call_tool(
+        "run_auto_forecast",
+        {
+            "source": "playground",
+            "where": "local",
+            "evolve_target": "ensemble",
+            "evolve_backend": "alphaevolve",
+        },
+    )
+    assert json.loads(res_alpha["content"][0]["text"])["allowed"] is False
+
+    res_runs = server.call_tool(
+        "run_auto_forecast",
+        {
+            "source": "playground",
+            "where": "local",
+            "evolve_from_run_ids": ["run-abc123"],
+            "evolve_backend": "mock",
+        },
+    )
+    assert json.loads(res_runs["content"][0]["text"])["allowed"] is False
+
+
+def test_sql_parameterization_and_hourly_bq_eval_query() -> None:
+    """P0-10 & P0-24: ensemble_runner binds @models and hourly BQ eval uses TIMESTAMP_DIFF."""
+    from scale_forecasting.engines.bq_sql.evaluation import build_eval_query
+    from scale_forecasting.ensemble_runner.queries import base_read_sql, cross_run_copy_sql
+
+    payload = "'theta') OR 1=1 --"
+    read_sql = base_read_sql("proj.ds", "backtest_oof", "*", payload, "")
+    assert "IN UNNEST(@models)" in read_sql
+    assert "OR 1=1" not in read_sql
+
+    copy_sql = cross_run_copy_sql("proj.ds", "backtest_oof", payload, "src.ts_id")
+    assert "IN UNNEST(@models)" in copy_sql
+    assert "OR 1=1" not in copy_sql
+
+    cfg = RunConfig(
+        run_name="hourly-eval-check",
+        data={"source_table": "hourly_tbl", "freq": "h", "horizon": 24},
+        models=["arima_plus"],
+        backtest={"enabled": True, "n_folds": 2},
+    )
+    eval_sql = build_eval_query(
+        cfg,
+        model_name="arima_plus",
+        dataset="proj.ds",
+        registry_dataset="proj.reg",
+        back_steps=24,
+        fold_id=0,
+    )
+    assert "TIMESTAMP_DIFF(TIMESTAMP(f.forecast_timestamp), TIMESTAMP(c.cutoff_date), HOUR)" in (
+        eval_sql
+    )
+    assert "DATE_DIFF(DATE(" not in eval_sql
+
+
+def test_gke_secret_manifest_cluster_rollback_and_nowait_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-13 & P0-19: RAY_AUTH_TOKEN uses K8s Secret, create-wait rolls back, no-wait blocked."""
+    from scale_forecasting.errors import EngineError
+    from scale_forecasting.gke import cluster_api
+    from scale_forecasting.gke import submit as gke_submit_mod
+    from scale_forecasting.gke.manifests import build_k8s_ray_manifests
+    from scale_forecasting.gke.plan import GkeJobPlan
+
+    plan = GkeJobPlan(
+        job_name="sf-sec-job",
+        gke_mode="ray",
+        cluster_name="sf-sec-cluster",
+        ephemeral_cluster=True,
+        namespace="default",
+        machine_type="n2-standard-4",
+        accelerator_type="",
+        accelerator_count=0,
+        worker_count=2,
+        requested_workers=2,
+        hardware="cpu",
+        gpu_type=None,
+        image_uri="us-central1-docker.pkg.dev/your-gcp-project-id/r/img:latest",
+        package_uri="gs://your-bucket/pkg.zip",
+        service_account="runner@your-gcp-project-id.iam.gserviceaccount.com",
+    )
+    manifests = build_k8s_ray_manifests(
+        plan, driver_args=["--config-uri", "gs://your-bucket/c.json"], settings=_dummy_settings()
+    )
+    assert manifests["auth_secret"]["kind"] == "Secret"
+    job_env = {
+        item["name"]: item
+        for item in manifests["job"]["spec"]["template"]["spec"]["containers"][0]["env"]
+    }
+    assert "value" not in job_env["RAY_AUTH_TOKEN"]
+    assert job_env["RAY_AUTH_TOKEN"]["valueFrom"]["secretKeyRef"]["key"] == "token"
+
+    rolled_back: list[str] = []
+    fake_sess = SimpleNamespace(
+        post=lambda *_a, **_kw: SimpleNamespace(status_code=200, json=lambda: {"name": "op-1"})
+    )
+    monkeypatch.setattr(cluster_api, "get_gke_cluster", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        cluster_api,
+        "_wait_gke_operation",
+        lambda *_a, **_kw: (_ for _ in ()).throw(EngineError("timeout")),
+    )
+    monkeypatch.setattr(
+        cluster_api,
+        "delete_gke_cluster",
+        lambda _p, _loc, name, **_kw: rolled_back.append(name),
+    )
+    with pytest.raises(EngineError, match="timeout"):
+        cluster_api.create_gke_cluster(
+            "your-gcp-project-id", "us-central1-a", plan, session=fake_sess
+        )
+    assert rolled_back == ["sf-sec-cluster"]
+
+    cfg = RunConfig(
+        run_name="gke-nowait-guard",
+        data={"source_table": "synthetic_daily_series"},
+        models=["naive_seasonal"],
+        compute={"families": {"statistical": {"runtime": "gke"}}},
+    )
+    fake_infra = SimpleNamespace(
+        code_bucket="your-bucket",
+        container_image="us-central1-docker.pkg.dev/your-gcp-project-id/r/img:latest",
+        compute_sa="runner@your-gcp-project-id.iam.gserviceaccount.com",
+        subnetwork_uri="",
+        batch_job_wait_seconds=600,
+        stall_grace_seconds=0,
+    )
+    monkeypatch.setattr(
+        gke_submit_mod,
+        "staging",
+        SimpleNamespace(
+            stage_code=lambda _b: ("gs://your-bucket/pkg.zip", "h"),
+            stage_config=lambda _c, _r, _b: "gs://your-bucket/cfg.json",
+        ),
+    )
+    monkeypatch.setattr(gke_submit_mod, "profile_for_run", lambda *_a, **_kw: None)
+    monkeypatch.setattr(gke_submit_mod, "plan_gke_job", lambda *_a, **_kw: plan)
+    with pytest.raises(ConfigError, match="wait=False"):
+        gke_submit_mod.submit_gke(
+            cfg, settings=_dummy_settings(), infra=fake_infra, wait=False, keep_cluster=False
+        )
+
+
+def test_similarity_global_validators_and_ensembler_signed_weights() -> None:
+    """P0-36 & P0-40: Global models accept similarity_global; signed blend avoids explosion."""
+    from scale_forecasting.ensembler.blend import _weighted_blend
+    from scale_forecasting.models import get_model
+
+    for name in ("tide", "tft", "neuralprophet", "vertex_tft"):
+        get_model(name).validate_params({"training_mode": "similarity_global"}, max_horizon=7)
+
+    vals = np.array([[100.0, 105.0]])
+    weights = np.array([1.0, -0.999999999999])
+    out = _weighted_blend(vals, weights)
+    assert abs(float(out[0]) - (-5.0)) < 1e-4
+
+
+def test_temporal_mint_iman_conover_goal_seek_and_solver_math_regressions() -> None:
+    """P0-59, P0-66, P0-68, P0-70, P0-72, P0-73, P0-74, P0-75, P0-76, P0-78, P0-82 regressions."""
+    from scale_forecasting.aci import aci_df
+    from scale_forecasting.commercial.assortment import optimize_assortment
+    from scale_forecasting.commercial.clearance_markdown import optimize_clearance
+    from scale_forecasting.commercial.contract_volume import optimize_contract_volume
+    from scale_forecasting.copula.sampling import sample_copula_uniforms
+    from scale_forecasting.goal_seek import allocate_forecast_target
+    from scale_forecasting.goal_seek.qp_solver import solve_constrained_qp
+    from scale_forecasting.inventory.portfolio import optimize_inventory_portfolio
+    from scale_forecasting.inventory.rebalancing import optimize_rebalancing
+    from scale_forecasting.reconciliation.temporal import (
+        build_temporal_hierarchy,
+        reconcile_temporal_matrix,
+    )
+    from scale_forecasting.scenarios.shocks import parse_single_shock
+
+    # P0-59: Scale-invariant temporal MinT at y ~ 1e6
+    spec = build_temporal_hierarchy(freq="D", horizon=7, aggregations=(1, 7))
+    rng = np.random.default_rng(7)
+    g_mat = reconcile_temporal_matrix(
+        spec,
+        method="mint_shrink",
+        residuals_by_k={1: rng.normal(0.0, 1e5, size=40), 7: rng.normal(0.0, 3e5, size=20)},
+    )
+    assert float(np.max(np.abs(g_mat @ spec.summing_matrix - np.eye(spec.m)))) < 1e-6
+
+    # P0-66: Joint Iman-Conover preserves cross-series correlation
+    u = sample_copula_uniforms(
+        np.array([[1.0, 0.5], [0.5, 1.0]]),
+        2000,
+        "iman_conover",
+        corr_n=np.array([[1.0, 0.9], [0.9, 1.0]]),
+        rng=np.random.default_rng(123),
+    )
+    assert float(np.corrcoef(u[:, 0, 0], u[:, 1, 0])[0, 1]) > 0.80
+
+    # P0-68: Sunk-cost COGS clearance markdown clears profitably at $10 vs $2 salvage
+    dates4 = pd.date_range("2025-01-01", periods=4, freq="D")
+    fc4 = pd.DataFrame({"ts_id": ["sku1"] * 4, "ds": dates4, "yhat": [10.0] * 4})
+    clr = optimize_clearance(
+        fc4,
+        initial_inventory={"sku1": 100.0},
+        base_price={"sku1": 15.0},
+        unit_cost={"sku1": 12.0},
+        salvage_value={"sku1": 2.0},
+        discount_ladder=(0.0, 0.3333),
+        price_elasticity=-4.0,
+    )
+    assert float(clr.schedule_df["optimal_discount_pct"].max()) > 0.25
+
+    # P0-70: Contract volume does not slash 0% baseline under sufficient initial_inventory
+    cv = optimize_contract_volume(
+        pd.DataFrame(
+            {
+                "ts_id": ["sku1"] * 5,
+                "ds": pd.date_range("2025-01-01", periods=5),
+                "yhat": [20.0] * 5,
+            }
+        ),
+        base_price={"sku1": 50.0},
+        unit_cost={"sku1": 20.0},
+        discount_ladder=(0.0, 0.30),
+        price_elasticity=-3.0,
+        initial_inventory={"sku1": 120.0},
+        min_contract_volume=100.0,
+    )
+    assert cv.baseline_portfolio_units == pytest.approx(100.0)
+
+    # P0-72: Assortment preserves loss-leader unit_cost > base_price
+    assort = optimize_assortment(
+        pd.DataFrame(
+            {
+                "ts_id": ["ll"] * 4 + ["ok"] * 4,
+                "ds": list(dates4) * 2,
+                "yhat": [25.0] * 8,
+            }
+        ),
+        base_price={"ll": 10.0, "ok": 20.0},
+        unit_cost={"ll": 12.0, "ok": 10.0},
+    )
+    ll_row = assort.assortment_df[assort.assortment_df["ts_id"] == "ll"].iloc[0]
+    assert float(ll_row["unit_cost"]) == pytest.approx(12.0)
+    assert float(ll_row["unit_margin"]) == pytest.approx(-2.0)
+
+    # P0-73: Inventory portfolio falls back to unit holding rate, not total dollars
+    dates10 = pd.date_range("2025-01-01", periods=10, freq="D")
+    fc_inv = pd.DataFrame(
+        {
+            "ts_id": ["a"] * 10 + ["b"] * 10,
+            "ds": list(dates10) * 2,
+            "yhat": [500.0] * 20,
+            "yhat_lower": [400.0] * 20,
+            "yhat_upper": [600.0] * 20,
+        }
+    )
+    r_full = optimize_inventory_portfolio(fc_inv, holding_cost=1.0, stockout_cost=10.0)
+    r_part = optimize_inventory_portfolio(fc_inv, holding_cost={"a": 1.0}, stockout_cost=10.0)
+    assert float(r_part.loc[r_part["ts_id"] == "b", "expected_holding_cost"].iloc[0]) == (
+        pytest.approx(float(r_full.loc[r_full["ts_id"] == "b", "expected_holding_cost"].iloc[0]))
+    )
+
+    # P0-74: Rebalancing enforces min_transfer_qty natively in MILP
+    reb = optimize_rebalancing(
+        pd.DataFrame(
+            {
+                "ts_id": ["s__A"] * 4 + ["s__B"] * 4,
+                "ds": list(dates4) * 2,
+                "yhat": [25.0] * 8,
+            }
+        ),
+        initial_inventory={"s__A": 130.0, "s__B": 70.0},
+        target_position={"s__A": 100.0, "s__B": 100.0},
+        safety_stock=0.0,
+        min_transfer_qty=40.0,
+        min_network_fill_rate=0.95,
+    )
+    assert reb.is_feasible is False
+    assert reb.status == "infeasible"
+
+    # P0-75 & P0-76: Goal-seek exact Schur-complement QP & revenue discrepancy
+    w_cov = np.array([[4.0, 3.6, 0.0], [3.6, 4.0, 0.0], [0.0, 0.0, 4.0]])
+    x_qp = solve_constrained_qp(
+        b_hat_flat=np.array([10.0, 10.0, 10.0]),
+        w_blocks=[w_cov],
+        a_eq=np.array([[1.0, 1.0, 1.0]]),
+        c_eq=np.array([50.0]),
+        lo_flat=np.array([20.0, 0.0, 0.0]),
+        hi_flat=np.array([20.0, 100.0, 100.0]),
+    )
+    np.testing.assert_allclose(x_qp, [20.0, 19.15966387, 10.84033613], atol=1e-4)
+
+    gs_rev = allocate_forecast_target(
+        pd.DataFrame(
+            {
+                "ts_id": ["s1"] * 3 + ["s2"] * 3,
+                "ds": list(pd.date_range("2025-01-01", periods=3)) * 2,
+                "yhat": [10.0] * 6,
+                "price": [100.0] * 6,
+            }
+        ),
+        target_total=10000.0,
+        target_metric="revenue",
+        return_result=True,
+    )
+    assert gs_rev.max_target_discrepancy < 1e-4
+
+    # P0-78: +1% shock parses to 1.01
+    assert parse_single_shock({"op": "pct", "value": 1.0})[0]["value"] == pytest.approx(1.01)
+    assert parse_single_shock({"pct": 1.0})[0]["value"] == pytest.approx(1.01)
+
+    # P0-82: ACI warmup is strictly causal and NaN actuals are not counted as covered
+    n_aci = 20
+    ds_aci = pd.date_range("2025-01-01", periods=n_aci, freq="D")
+    y_a = np.full(n_aci, 101.0)
+    y_b = y_a.copy()
+    y_b[4] = 1100.0
+    r_a = aci_df(
+        pd.DataFrame({"ts_id": ["s1"] * n_aci, "ds": ds_aci, "y_true": y_a, "yhat": 100.0})
+    )
+    r_b = aci_df(
+        pd.DataFrame({"ts_id": ["s1"] * n_aci, "ds": ds_aci, "y_true": y_b, "yhat": 100.0})
+    )
+    assert float(r_a["aci_upper"].iloc[0]) == pytest.approx(float(r_b["aci_upper"].iloc[0]))
+
+    y_nan = np.full(n_aci, np.nan)
+    y_nan[:4] = 101.0
+    r_nan = aci_df(
+        pd.DataFrame({"ts_id": ["s1"] * n_aci, "ds": ds_aci, "y_true": y_nan, "yhat": 100.0})
+    )
+    assert not (r_nan.loc[r_nan["y_true"].isna(), "aci_covered"] == 1).any()
+
+
+def test_public_api_compat_and_immutability_wave_2c() -> None:
+    """Wave 2C: Backward-compatible exports and deeply frozen constants."""
+    from types import MappingProxyType
+
+    from scale_forecasting import compute_fallback, config, gke_submit, metrics
+    from scale_forecasting.inventory import contracts as inv_contracts
+    from scale_forecasting.registry import metadata
+    from scale_forecasting.registry import reads as reg_reads
+
+    assert hasattr(config, "ReconciliationMethod")
+    assert hasattr(config, "VariantPolicy")
+    assert callable(gke_submit.ephemeral_cluster_name)
+    assert hasattr(metadata, "METRIC_COLUMN_DESCRIPTIONS")
+    assert callable(reg_reads.parse_ts)
+    assert isinstance(metrics.METRIC_DIRECTION, MappingProxyType)
+    assert isinstance(next(iter(compute_fallback.US_ZONES.values())), tuple)
+    assert isinstance(next(iter(inv_contracts.DEFAULT_PREPACK_BUNDLES.values())), MappingProxyType)
+
+
+def test_evolve_sandbox_kills_infinite_loops_scrubs_env_and_blocks_dunders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-07 & P0-08: Sandbox kills module/runtime loops, scrubs env, and rejects dunder escapes."""
+    import time
+
+    from scale_forecasting.evolve import sandbox
+
+    for bad_code in (
+        "def f(x):\n    return x.__reduce__()\n",
+        "def f(x):\n    return x.__getattribute__('y')\n",
+        "from . import targets\ndef f(x):\n    return x\n",
+        "import scale_forecasting.evolve.client as c\ndef f(x):\n    return x\n",
+    ):
+        assert sandbox.validate_candidate_ast(bad_code).valid is False
+
+    # Module-level infinite loop during exec() must be killed within timeout without hanging.
+    t0 = time.monotonic()
+    with pytest.raises(TimeoutError):
+        sandbox.execute_in_sandbox(
+            "while True:\n    pass\ndef f(x):\n    return x\n",
+            "f",
+            1,
+            timeout_seconds=0.8,
+        )
+    assert time.monotonic() - t0 < 8.0
+
+    # Runtime infinite loop inside entrypoint must also be killed cleanly.
+    t1 = time.monotonic()
+    with pytest.raises(TimeoutError):
+        sandbox.execute_in_sandbox(
+            "def f(x):\n    while True:\n        x += 1\n",
+            "f",
+            1,
+            timeout_seconds=0.8,
+        )
+    assert time.monotonic() - t1 < 8.0
+
+    # Child environment scrubbing strips secret keys while preserving basic computation.
+    monkeypatch.setenv("SF_SECRET_CANARY", "super-secret-token")
+    stripped = sandbox._build_stripped_env()
+    assert "SF_SECRET_CANARY" not in stripped
+    assert sandbox.execute_in_sandbox("def f(x):\n    return x * 2\n", "f", 21) == 42
+
+
+def test_mcp_review_run_export_traversal_and_bq_agent_stateless_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-02 & P0-03: review_run blocks export traversal; bq_agent forces stateless read-only."""
+    from scale_forecasting.bq_agent import client as bq_client_mod
+    from scale_forecasting.mcp_server.server import McpServer
+
+    server = McpServer(allow_launch=False)
+    resp = server.call_tool(
+        "review_run",
+        {"run_id": "run-123", "export_report_path": "/etc/passwd"},
+    )
+    assert resp.get("isError") is True
+    assert "access denied" in resp["content"][0]["text"].lower()
+
+    seen: dict[str, Any] = {}
+
+    def _fake_ask_registry(question: str, **kwargs: Any) -> Any:
+        seen["question"] = question
+        seen.update(kwargs)
+        return SimpleNamespace(to_dict=lambda: {"answer": "ok"})
+
+    monkeypatch.setattr(bq_client_mod, "ask_registry", _fake_ask_registry)
+    res = server.call_tool(
+        "ask_forecast_registry",
+        {
+            "mode": "bigquery_agent",
+            "question": "Which model won?",
+            "stateful": True,
+            "auto_ensure_agent": True,
+            "project_id": "your-gcp-project-id",
+            "dataset_id": "sf_registry",
+        },
+    )
+    assert res.get("isError") is not True
+    assert seen["auto_ensure_agent"] is False
+    assert seen["stateful"] is False

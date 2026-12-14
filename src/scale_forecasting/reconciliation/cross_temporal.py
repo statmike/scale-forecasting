@@ -496,17 +496,62 @@ def reconcile_cross_temporal(
                 for cyc in range(tspec.n_macro_periods)
             ]
         )
-        # Assemble base (n_nodes x n_temp_total) matrix from both spatial and temporal estimates.
-        y_full_ct = (hier_spec.summing_matrix @ b_tilde_padded) @ tspec.full_summing_matrix.T
-        for _iter in range(6):
-            y_cs_proj = p_cs @ y_full_ct
+        # Assemble the incoherent base (n_nodes x n_temp_total) cross-temporal matrix combining
+        # base node forecasts at k=1 with independent coarse temporal forecasts at k>1, then run
+        # Di Fonzo & Girolimetto alternating projection between S_cs and S_temp (P0-60).
+        base_piv = (
+            m_preds.pivot_table(index=ts_id_col, columns=dcol, values="yhat", aggfunc="first")
+            .reindex(index=list(hier_spec.node_ids), columns=dates)
+            .to_numpy(dtype=float)
+        )
+        y_init_h = hier_spec.summing_matrix @ b_tilde_h
+        y_base_h = np.where(np.isfinite(base_piv), base_piv, y_init_h)
+        y_base_padded = np.vstack(
+            [
+                pad_base_forecast(y_base_h[n_idx], tspec.padded_horizon, base_season)
+                for n_idx in range(hier_spec.n_nodes)
+            ]
+        )
+        n_temp_full = int(tspec.full_summing_matrix.shape[0])
+        y_full_ct = np.zeros((hier_spec.n_nodes, n_temp_full), dtype=float)
+        for n_idx, nid in enumerate(hier_spec.node_ids):
+            node_pad = y_base_padded[n_idx]
+            for cyc in range(tspec.n_macro_periods):
+                cyc_offset = cyc * tspec.n_total_per_cycle
+                cyc_base = node_pad[cyc * tspec.m : (cyc + 1) * tspec.m]
+                for k_agg in tspec.aggregations:
+                    sl = tspec.level_slices[int(k_agg)]
+                    n_bk = sl.stop - sl.start
+                    if k_agg == 1:
+                        vals_k = cyc_base
+                    else:
+                        coarse_all = (
+                            temp_first_agg_map.get((nid, int(k_agg)))
+                            if isinstance(temp_first_agg_map, Mapping)
+                            else None
+                        )
+                        if coarse_all is not None and len(coarse_all) >= (cyc + 1) * n_bk:
+                            vals_k = np.asarray(
+                                coarse_all[cyc * n_bk : (cyc + 1) * n_bk], dtype=float
+                            )
+                        else:
+                            vals_k = aggregate_temporal_history(cyc_base, int(k_agg))
+                    y_full_ct[n_idx, cyc_offset + sl.start : cyc_offset + sl.stop] = vals_k
+
+        # Blend the projected incoherent base matrix with the alpha-weighted sequential consensus
+        # so explicit spatial_temporal_weight stays honored while coarse forecasts enter jointly.
+        y_anchor = (hier_spec.summing_matrix @ b_tilde_padded) @ tspec.full_summing_matrix.T
+        y_work = 0.5 * y_full_ct + 0.5 * y_anchor
+        for _iter in range(15):
+            y_cs_proj = p_cs @ y_work
             y_next = y_cs_proj @ p_temp.T
             if is_nonneg:
                 y_next = np.maximum(0.0, y_next)
-            if float(np.max(np.abs(y_next - y_full_ct))) < 1e-9:
-                y_full_ct = y_next
+            if float(np.max(np.abs(y_next - y_work))) < 1e-9:
+                y_work = y_next
                 break
-            y_full_ct = y_next
+            y_work = y_next
+        y_full_ct = y_work
         b_tilde_padded = y_full_ct[-hier_spec.n_bottom :, :][:, bot_row_indices]
         if is_nonneg:
             b_tilde_padded = np.maximum(0.0, b_tilde_padded)

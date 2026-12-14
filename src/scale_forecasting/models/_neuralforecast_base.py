@@ -599,7 +599,9 @@ class NeuralForecastBaseModel(BaseModel):
     @classmethod
     def validate_params(cls, params: dict[str, Any], *, max_horizon: int) -> None:
         mode = params.get("training_mode", "local")
-        allowed = ["local", "global"] + (["hybrid"] if cls.supports_hybrid else [])
+        allowed = ["local", "global", "similarity_global"] + (
+            ["hybrid"] if cls.supports_hybrid else []
+        )
         if mode not in allowed:
             raise ConfigError(
                 f"model_params.{cls.name}.training_mode={mode!r} is not supported by "

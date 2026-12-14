@@ -43,8 +43,8 @@ _DEFAULT_MAX_CACHED_PIPELINES = 4
 # Bounded LRU per-process foundation pipeline cache and re-entrant thread lock. Keeps active
 # foundation checkpoints resident across cells/folds while serializing `from_pretrained` (which
 # uses process-wide PyTorch `meta`-device hooks) and module inference across worker threads.
-_PIPELINE_CACHE: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
-_FOUNDATION_THREAD_LOCK = threading.RLock()
+_pipeline_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+_foundation_thread_lock = threading.RLock()
 
 
 def _has_c_compiler() -> bool:
@@ -178,9 +178,9 @@ def _release_accelerator_memory() -> None:
 
 def clear_foundation_cache() -> None:
     """Evict all cached foundation model pipelines and release host/device memory."""
-    with _FOUNDATION_THREAD_LOCK:
-        if _PIPELINE_CACHE:
-            _PIPELINE_CACHE.clear()
+    with _foundation_thread_lock:
+        if _pipeline_cache:
+            _pipeline_cache.clear()
             _release_accelerator_memory()
 
 
@@ -192,13 +192,13 @@ def get_or_load_foundation_pipeline(
 ) -> Any:
     """Return the cached foundation pipeline for ``cache_key``, or load with LRU eviction."""
     cap = max(1, int(max_entries))
-    with _FOUNDATION_THREAD_LOCK:
-        if cache_key in _PIPELINE_CACHE:
-            _PIPELINE_CACHE.move_to_end(cache_key)
-            return _PIPELINE_CACHE[cache_key]
+    with _foundation_thread_lock:
+        if cache_key in _pipeline_cache:
+            _pipeline_cache.move_to_end(cache_key)
+            return _pipeline_cache[cache_key]
         evicted = False
-        while len(_PIPELINE_CACHE) >= cap:
-            _PIPELINE_CACHE.popitem(last=False)
+        while len(_pipeline_cache) >= cap:
+            _pipeline_cache.popitem(last=False)
             evicted = True
         if evicted:
             _release_accelerator_memory()
@@ -212,12 +212,12 @@ def get_or_load_foundation_pipeline(
                 clear_foundation_cache()
                 obj = loader()
             except RuntimeError as exc:
-                if "out of memory" in str(exc).lower() and _PIPELINE_CACHE:
+                if "out of memory" in str(exc).lower() and _pipeline_cache:
                     clear_foundation_cache()
                     obj = loader()
                 else:
                     raise
-        _PIPELINE_CACHE[cache_key] = obj
+        _pipeline_cache[cache_key] = obj
         return obj
 
 
@@ -450,7 +450,7 @@ class FoundationBaseModel(BaseModel):
             X_futr=full_exog,
             static_covs=self.ctx.static_covariates if self.supports_static_covariates else None,
         )
-        with _FOUNDATION_THREAD_LOCK:
+        with _foundation_thread_lock:
             point_all, deciles_all = self._predict_batch_raw(
                 pipeline, [item], steps, is_panel=False
             )[0]
@@ -524,7 +524,7 @@ class FoundationBaseModel(BaseModel):
                 )
             )
 
-        with _FOUNDATION_THREAD_LOCK:
+        with _foundation_thread_lock:
             batch_preds = self._predict_batch_raw(pipeline, items, horizon, is_panel=True)
         t = self.ctx.transform
         out: dict[str, pd.DataFrame] = {}

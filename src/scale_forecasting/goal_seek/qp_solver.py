@@ -143,24 +143,59 @@ def _solve_constrained_qp(
             out[sl] = winv_t @ vec[sl]
         return out
 
-    # Compute unconstrained KKT solution on free variables.
+    # Solve Q_FF v = rhs_F blockwise across horizon steps (Q = block_diag(W_0^-1, ..., W_{H-1}^-1)).
+    def _solve_q_ff(free_vec: np.ndarray, rhs_free: np.ndarray) -> np.ndarray:
+        out_free = np.empty_like(rhs_free)
+        pos = 0
+        for t_idx, q_t in enumerate(w_inv_blocks):
+            f_t = free_vec[t_idx * n_b : (t_idx + 1) * n_b]
+            k_t = int(np.sum(f_t))
+            if k_t == 0:
+                continue
+            q_ff = q_t[np.ix_(f_t, f_t)]
+            rhs_t = rhs_free[pos : pos + k_t]
+            try:
+                out_free[pos : pos + k_t] = np.linalg.solve(q_ff, rhs_t)
+            except np.linalg.LinAlgError:
+                out_free[pos : pos + k_t] = np.linalg.lstsq(q_ff, rhs_t, rcond=None)[0]
+            pos += k_t
+        return out_free
+
+    def _schur_kkt_free_step(
+        active_free: np.ndarray,
+        x_locked_full: np.ndarray,
+    ) -> np.ndarray | None:
+        """Solve exact equality-constrained QP on ``active_free`` with Schur-complement shift.
+
+        Minimizes ``0.5 * (x - b_hat)^T Q (x - b_hat)`` s.t. ``A_F x_F = c - A_L x_L``:
+        ``x_F = b_hat_F - Q_FF^{-1} Q_FL (x_L - b_hat_L) + Q_FF^{-1} A_F^T lam`` (P0-75).
+        """
+        locked_now = ~active_free
+        c_rem = c_eq - a_eq[:, locked_now] @ x_locked_full[locked_now]
+        # Compute Q_FL (x_L - b_hat_L) blockwise.
+        delta_locked = np.zeros(n_total, dtype=float)
+        delta_locked[locked_now] = x_locked_full[locked_now] - b_hat_flat[locked_now]
+        q_fl_delta = _apply_winv(delta_locked)[active_free]
+        x_f0 = b_hat_flat[active_free] - _solve_q_ff(active_free, q_fl_delta)
+        a_f = a_eq[:, active_free]
+        qinv_af_t = np.column_stack([_solve_q_ff(active_free, a_f[r]) for r in range(n_eq)])
+        gram = a_f @ qinv_af_t
+        g_scale = max(float(np.trace(gram)) / max(1, n_eq), 1e-30)
+        res_rhs = c_rem - a_f @ x_f0
+        try:
+            lam_vec = np.linalg.lstsq(gram + 1e-12 * g_scale * np.eye(n_eq), res_rhs, rcond=None)[0]
+        except np.linalg.LinAlgError:
+            return None
+        x_cand = x_locked_full.copy()
+        x_cand[active_free] = x_f0 + qinv_af_t @ lam_vec
+        return x_cand
+
+    # Compute unconstrained KKT solution on free variables (including Schur-complement shift).
     free_mask = (hi_flat - lo_flat) > 1e-11
     x0 = np.clip(b_hat_flat.copy(), lo_flat, hi_flat)
     if np.any(free_mask) and n_eq > 0:
-        # Project out locked variables from c_eq.
-        locked_mask = ~free_mask
-        c_rem = c_eq - a_eq[:, locked_mask] @ x0[locked_mask]
-        a_free = a_eq[:, free_mask]
-        w_a_t = np.column_stack([_apply_w(a_eq[r]) for r in range(n_eq)])
-        w_a_free = w_a_t.copy()
-        w_a_free[locked_mask, :] = 0.0
-        gram = a_eq @ w_a_free
-        res_rhs = c_rem - a_free @ x0[free_mask]
-        try:
-            lam_vec = np.linalg.lstsq(gram + 1e-12 * np.eye(n_eq), res_rhs, rcond=None)[0]
-            x_kkt = x0 + w_a_free @ lam_vec
-        except np.linalg.LinAlgError:
-            x_kkt = x0.copy()
+        x_kkt_opt = _schur_kkt_free_step(free_mask, x0)
+        x_kkt = x_kkt_opt if x_kkt_opt is not None else x0.copy()
     else:
         x_kkt = x0.copy()
 
@@ -174,23 +209,14 @@ def _solve_constrained_qp(
     ):
         return np.clip(x_kkt, lo_flat, hi_flat)
 
-    # Iterative active-set covariance-weighted KKT projection.
+    # Iterative active-set covariance-weighted KKT projection with exact Schur-complement shifts.
     x_act = np.clip(x_kkt.copy(), lo_flat, hi_flat)
     act_free = free_mask.copy()
     for _ in range(12):
         if not np.any(act_free) or n_eq == 0:
             break
-        locked_now = ~act_free
-        c_rem_act = c_eq - a_eq[:, locked_now] @ x_act[locked_now]
-        w_a_act = np.column_stack([_apply_w(a_eq[r]) for r in range(n_eq)])
-        w_a_act[locked_now, :] = 0.0
-        gram_act = a_eq @ w_a_act
-        res_act = c_rem_act - a_eq[:, act_free] @ b_hat_flat[act_free]
-        try:
-            lam_act = np.linalg.lstsq(gram_act + 1e-12 * np.eye(n_eq), res_act, rcond=None)[0]
-            x_cand = x_act.copy()
-            x_cand[act_free] = b_hat_flat[act_free] + (w_a_act @ lam_act)[act_free]
-        except np.linalg.LinAlgError:
+        x_cand = _schur_kkt_free_step(act_free, x_act)
+        if x_cand is None:
             break
         viol_lo = act_free & (x_cand < lo_flat - 1e-9)
         viol_hi = act_free & (x_cand > hi_flat + 1e-9)
@@ -204,6 +230,8 @@ def _solve_constrained_qp(
     if (
         not use_smooth
         and n_eq > 0
+        and np.all(x_act >= lo_flat - 1e-9)
+        and np.all(x_act <= hi_flat + 1e-9)
         and float(np.max(np.abs(a_eq @ x_act - c_eq)))
         <= 1e-9 * max(1.0, float(np.max(np.abs(c_eq))))
     ):
@@ -323,17 +351,21 @@ def _solve_constrained_qp(
     )
 
     x_sol = x_init.copy()
-    x_sol[free_idx] = np.clip(res.x, lo_flat[free_idx], hi_flat[free_idx])
+    if res.x is not None and np.all(np.isfinite(res.x)):
+        x_sol[free_idx] = np.clip(res.x, lo_flat[free_idx], hi_flat[free_idx])
 
-    # Active-set water-filling polish to enforce exact equality to machine precision.
-    for _ in range(40):
-        for r in range(n_eq):
-            x_sol = _solve_bounded_simplex_projection(
-                x_sol, w_diag_flat, a_eq[r], float(c_eq[r]), lo_flat, hi_flat
-            )
+    # Only run diagonal water-filling polish if SLSQP left an equality residual above tolerance
+    # (never overwrite an exact converged non-diagonal covariance QP optimum — P0-75).
+    max_scale = max(1.0, float(np.max(np.abs(c_eq))) if n_eq > 0 else 1.0)
+    pre_polish_err = float(np.max(np.abs(a_eq @ x_sol - c_eq))) if n_eq > 0 else 0.0
+    if not res.success or pre_polish_err > 1e-8 * max_scale:
+        for _ in range(40):
+            for r in range(n_eq):
+                x_sol = _solve_bounded_simplex_projection(
+                    x_sol, w_diag_flat, a_eq[r], float(c_eq[r]), lo_flat, hi_flat
+                )
 
     max_eq_err = float(np.max(np.abs(a_eq @ x_sol - c_eq))) if n_eq > 0 else 0.0
-    max_scale = max(1.0, float(np.max(np.abs(c_eq))) if n_eq > 0 else 1.0)
     if max_eq_err > 1e-4 * max_scale:
         raise GoalSeekInfeasibleError(
             f"Goal-seek QP could not satisfy equality constraints within bounds "

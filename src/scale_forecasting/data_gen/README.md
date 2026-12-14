@@ -5,7 +5,7 @@ This subpackage provides **one unified, deterministic time-series generator** wi
 - **At 100- to 100,000-series scale in Google Cloud** by [`seed_spark.py`](./seed_spark.py) and the Terraform `seed` module ([`terraform/main/modules/seed/`](../../../terraform/main/modules/seed/main.tf)), populating both **BigLake Apache Iceberg** (`*_iceberg`) and **Native BigQuery** (`*_native`) tables from a single generation pass.
 
 ```mermaid
-flowchart LR
+flowchart TD
     spec["GenConfig<br/>history (default 1460) · freq ('D')<br/>holidays ('US') · with_exog · with_hierarchy"]
 
     subgraph gen["Single Deterministic Generator (generator.py)"]

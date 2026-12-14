@@ -96,17 +96,34 @@ def _fit_ridge(X: np.ndarray, y: np.ndarray, alpha: float = _RIDGE_ALPHA) -> np.
 
 
 def _fit_xgb(X: np.ndarray, y: np.ndarray, seed: int) -> tuple[np.ndarray, object]:
-    """Light XGBoost meta-learner; "weights" are its normalized feature importances."""
+    """Fit an ``XGBRegressor`` meta-learner and compute a linear projection surrogate.
+
+    Predictions use ``model.predict(X)`` directly when the fitted estimator artifact is supplied
+    (P0-40). The returned weight vector projects ``model.predict(X)`` onto ``X`` via regularized
+    least squares so fallback linear summaries preserve sign and scale rather than using raw
+    tree split counts (``feature_importances_``).
+    """
     try:
         from xgboost import XGBRegressor
     except ImportError as e:  # pragma: no cover - exercised only without the extra
         raise ConfigError("xgb ensemble needs xgboost; install the 'models' extra") from e
     model = XGBRegressor(n_estimators=200, max_depth=3, learning_rate=0.05, random_state=seed)
     model.fit(X, y)
-    importances = np.asarray(model.feature_importances_, dtype=float)
-    total = importances.sum()
-    weights = importances / total if total > 0 else np.full(X.shape[1], 1.0 / X.shape[1])
-    return weights, model
+    y_hat = np.asarray(model.predict(X), dtype=float)
+    n_models = X.shape[1]
+    xtx = X.T @ X
+    reg_scale = max(float(np.trace(xtx)) / max(1, n_models), 1.0) * 1e-6
+    try:
+        surrogate = np.asarray(
+            np.linalg.solve(xtx + reg_scale * np.eye(n_models), X.T @ y_hat),
+            dtype=float,
+        )
+    except np.linalg.LinAlgError:
+        surrogate, _, _, _ = np.linalg.lstsq(X, y_hat, rcond=None)
+        surrogate = np.asarray(surrogate, dtype=float)
+    if not np.all(np.isfinite(surrogate)):
+        surrogate = np.full(n_models, 1.0 / max(1, n_models), dtype=float)
+    return surrogate, model
 
 
 def fit_learned(

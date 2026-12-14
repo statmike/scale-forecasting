@@ -28,8 +28,8 @@ def base_read_sql(
     dataset: str,
     table: str,
     columns: str,
-    model_list: str,
-    ts_filter: str,
+    model_list: str = "",
+    ts_filter: str = "",
     extra: str = "",
     dedupe_by: str = "",
 ) -> str:
@@ -59,6 +59,7 @@ def base_read_sql(
     these two tables since P10, so every row from before it is NULL, and a NULL must lose to any
     real timestamp rather than sorting first and winning permanently.
     """
+    _ = model_list  # Bound strictly via BigQuery ArrayQueryParameter(@models).
     qualify = (
         ""
         if not dedupe_by
@@ -72,7 +73,7 @@ def base_read_sql(
     return (
         f"SELECT {columns}\n"
         f"FROM `{dataset}.{table}`\n"
-        f"WHERE run_id = @run_id AND model_type IN ({model_list}){extra}{ts_filter}{qualify}"
+        f"WHERE run_id = @run_id AND model_type IN UNNEST(@models){extra}{ts_filter}{qualify}"
     )
 
 
@@ -95,16 +96,19 @@ def _ready_series(
 
     dataset = settings.registry_dataset_ref
     models = list(cfg.models)
-    model_list = ", ".join(f"'{m}'" for m in models)
     sql = (
         "SELECT ts_id\n"
         f"FROM `{dataset}.forecast_predictions`\n"
-        f"WHERE run_id = @run_id AND model_type IN ({model_list})\n"
+        "WHERE run_id = @run_id AND model_type IN UNNEST(@models)\n"
         "GROUP BY ts_id\n"
-        f"HAVING COUNT(DISTINCT model_type) = {len(models)}"
+        "HAVING COUNT(DISTINCT model_type) = @n_models"
     )
     job_config = bigquery.QueryJobConfig(
-        query_parameters=[bigquery.ScalarQueryParameter("run_id", "STRING", run_id)]
+        query_parameters=[
+            bigquery.ScalarQueryParameter("run_id", "STRING", run_id),
+            bigquery.ArrayQueryParameter("models", "STRING", models),
+            bigquery.ScalarQueryParameter("n_models", "INT64", len(models)),
+        ]
     )
     rows = client.query(sql, job_config=job_config, job_id_prefix=job_id_prefix).result()
     return {str(r["ts_id"]) for r in rows}
@@ -113,24 +117,25 @@ def _ready_series(
 def cross_run_copy_sql(
     dataset: str,
     table: str,
-    model_list: str,
-    dedupe_by: str,
+    model_list: str = "",
+    dedupe_by: str = "",
 ) -> str:
     """Build an idempotent SQL ``INSERT INTO ... SELECT * REPLACE`` statement that consolidates
     deduplicated base-model rows from ``@source_run_ids`` into ``@target_run_id`` (pure).
 
-    Only base-model rows (``ensemble_id IS NULL``) matching ``model_list`` are copied, deduplicated
+    Only base-model rows (``ensemble_id IS NULL``) matching ``@models`` are copied, deduplicated
     across ``@source_run_ids`` with newest ``created_at`` winning per ``dedupe_by`` grain. Any
     ``(ts_id, model_type)`` cell already present under ``@target_run_id`` is skipped via ``NOT
     EXISTS`` so re-running cross-run ensembling with additional strategies never duplicates base
     rows.
     """
+    _ = model_list  # Bound strictly via BigQuery ArrayQueryParameter(@models).
     return (
         f"INSERT INTO `{dataset}.{table}`\n"
         f"SELECT * REPLACE (@target_run_id AS run_id, @created_at AS created_at)\n"
         f"FROM `{dataset}.{table}` AS src\n"
         f"WHERE src.run_id IN UNNEST(@source_run_ids)\n"
-        f"  AND src.model_type IN ({model_list})\n"
+        f"  AND src.model_type IN UNNEST(@models)\n"
         f"  AND src.ensemble_id IS NULL\n"
         f"  AND NOT EXISTS (\n"
         f"    SELECT 1 FROM `{dataset}.{table}` AS existing\n"

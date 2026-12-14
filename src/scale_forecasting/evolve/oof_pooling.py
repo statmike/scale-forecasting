@@ -172,7 +172,7 @@ def _extract_run_artifacts(
     if oof_raw.empty:
         if run_settings is None:
             run_settings = _resolve_default_settings(require_project=False)
-        oof_rows = read_oof(rid, limit=50000, settings=run_settings)
+        oof_rows = read_oof(rid, limit=None, settings=run_settings)
         oof_raw = pd.DataFrame(oof_rows) if oof_rows else pd.DataFrame()
     if pred_raw.empty and (
         hasattr(run_obj, "_config") or getattr(run_obj, "_oof_df", None) is None
@@ -180,7 +180,7 @@ def _extract_run_artifacts(
         try:
             if run_settings is None:
                 run_settings = _resolve_default_settings(require_project=False)
-            pred_rows = read_predictions(rid, limit=50000, settings=run_settings)
+            pred_rows = read_predictions(rid, limit=None, settings=run_settings)
             pred_raw = pd.DataFrame(pred_rows) if pred_rows else pd.DataFrame()
         except Exception as _exc:  # noqa: BLE001 - offline mock without BigQuery registry
             _log.debug("Handled fallback exception in %s: %s", __name__, _exc)

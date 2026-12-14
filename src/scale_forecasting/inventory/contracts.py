@@ -107,11 +107,11 @@ REBALANCING_NODE_COLUMNS: tuple[str, ...] = (
     "status",
 )
 
-DEFAULT_PREPACK_BUNDLES: Mapping[str, dict[str, int]] = MappingProxyType(
+DEFAULT_PREPACK_BUNDLES: Mapping[str, Mapping[str, int]] = MappingProxyType(
     {
-        "pack_core": {"S": 1, "M": 2, "L": 2, "XL": 1},
-        "pack_small": {"S": 2, "M": 2, "L": 1, "XL": 0},
-        "pack_large": {"S": 0, "M": 1, "L": 2, "XL": 2},
+        "pack_core": MappingProxyType({"S": 1, "M": 2, "L": 2, "XL": 1}),
+        "pack_small": MappingProxyType({"S": 2, "M": 2, "L": 1, "XL": 0}),
+        "pack_large": MappingProxyType({"S": 0, "M": 1, "L": 2, "XL": 2}),
     }
 )
 

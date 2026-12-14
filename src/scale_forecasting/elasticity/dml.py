@@ -110,7 +110,13 @@ def compute_promo_elasticity_decomposition(
             eff_holidays = getattr(feat_obj, "holidays", None)
         elif isinstance(cfg, Mapping):
             eff_holidays = cfg.get("features", {}).get("holidays")
-    _ = freq
+    eff_freq: str | None = freq
+    if eff_freq is None and cfg is not None:
+        data_obj = getattr(cfg, "data", None)
+        if data_obj is not None:
+            eff_freq = getattr(data_obj, "freq", None)
+        elif isinstance(cfg, Mapping):
+            eff_freq = cfg.get("data", {}).get("freq")
 
     work = df.copy()
     if ts_id_col not in work.columns:
@@ -386,6 +392,8 @@ def compute_promo_elasticity_decomposition(
                         "pull_forward_dip": np.zeros(n_t, dtype=np.float64),
                         "net_incremental_units": np.zeros(n_t, dtype=np.float64),
                         "net_causal_elasticity": np.zeros(n_t, dtype=np.float64),
+                        "net_promo_lift_pct": np.zeros(n_t, dtype=np.float64),
+                        "own_price_elasticity": np.full(n_t, np.nan, dtype=np.float64),
                         "promo_lift_pct": np.zeros(n_t, dtype=np.float64),
                         "naive_ols_lift": np.zeros(n_t, dtype=np.float64),
                         "confounding_bias_pct": np.zeros(n_t, dtype=np.float64),
@@ -408,7 +416,9 @@ def compute_promo_elasticity_decomposition(
         if hol_ctrl_df is not None:
             ctrl_parts.append(hol_ctrl_df)
         extra_ctrl_df = pd.concat(ctrl_parts, axis=1) if ctrl_parts else None
-        W_mat = _build_seasonal_nuisance_matrix(grp[date_col], extra_controls=extra_ctrl_df)
+        W_mat = _build_seasonal_nuisance_matrix(
+            grp[date_col], extra_controls=extra_ctrl_df, freq=eff_freq
+        )
 
         # Resolve geometric ad-stock decay rate lambda in [0, 0.98)
         eff_lambda = 0.0
@@ -572,7 +582,16 @@ def compute_promo_elasticity_decomposition(
         series_floor = max(1.0, 0.05 * float(np.nanmean(np.abs(y_vec))))
         safe_base = np.maximum(series_floor, np.abs(baseline_demand))
         net_causal_elasticity = net_incremental / safe_base
+        net_promo_lift_pct = 100.0 * net_causal_elasticity
         promo_lift_pct = np.where(a_vec > 1e-9, 100.0 * causal_lift / safe_base, 0.0)
+        # True own-price elasticity d(ln Q)/d(ln P) is defined only when price variation exists.
+        if include_separate_disc and float(np.std(disc_vec)) > 1e-9:
+            mean_base_q = max(series_floor, float(np.nanmean(safe_base)))
+            mean_rel_p = max(0.05, 1.0 - float(np.nanmean(disc_vec)))
+            own_price_elast_val = -float(theta_dml[1]) * mean_rel_p / mean_base_q
+            own_price_elast = np.full(n_t, round(own_price_elast_val, 6), dtype=np.float64)
+        else:
+            own_price_elast = np.full(n_t, np.nan, dtype=np.float64)
 
         # Confounding bias (%): how much naive OLS over-estimates true causal lift
         confounding_bias_pct = np.where(
@@ -599,6 +618,8 @@ def compute_promo_elasticity_decomposition(
                     "pull_forward_dip": np.round(pull_forward_dip, 4),
                     "net_incremental_units": np.round(net_incremental, 4),
                     "net_causal_elasticity": np.round(net_causal_elasticity, 6),
+                    "net_promo_lift_pct": np.round(net_promo_lift_pct, 4),
+                    "own_price_elasticity": own_price_elast,
                     "promo_lift_pct": np.round(promo_lift_pct, 4),
                     "naive_ols_lift": np.round(naive_ols_lift, 4),
                     "confounding_bias_pct": np.round(confounding_bias_pct, 4),

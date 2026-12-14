@@ -57,7 +57,8 @@ def _pod_env_items(
     *,
     settings: Settings | None = None,
     extra_env: dict[str, str] | None = None,
-) -> list[dict[str, str]]:
+    extra_env_items: Sequence[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Build the Kubernetes container `env` list for a GKE pod (pure)."""
     threads = (
         plan.resource_plan.slot.cores
@@ -82,7 +83,53 @@ def _pod_env_items(
     env_map.update(intraop_env_vars(threads))
     if extra_env:
         env_map.update(extra_env)
-    return [{"name": k, "value": str(v)} for k, v in env_map.items()]
+    items: list[dict[str, Any]] = [{"name": k, "value": str(v)} for k, v in env_map.items()]
+    if extra_env_items:
+        items.extend(dict(item) for item in extra_env_items)
+    return items
+
+
+def build_ray_auth_secret_manifest(
+    plan: GkeJobPlan,
+    *,
+    token: str,
+    labels: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build a short-lived Kubernetes ``v1/Secret`` holding ``RAY_AUTH_TOKEN`` (pure)."""
+    secret_name = f"{plan.job_name}-ray-auth"
+    merged_labels = {
+        "app": "scale-forecasting",
+        "managed-by": "scale-forecasting",
+        "sf-job": plan.job_name,
+        "sf-mode": "ray",
+        **(labels or {}),
+    }
+    return {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "type": "Opaque",
+        "metadata": {
+            "name": secret_name,
+            "namespace": plan.namespace,
+            "labels": merged_labels,
+        },
+        "stringData": {
+            "token": token,
+        },
+    }
+
+
+def _ray_auth_secret_env_item(secret_name: str) -> dict[str, Any]:
+    """Return a Kubernetes ``env`` entry referencing ``RAY_AUTH_TOKEN`` via ``secretKeyRef``."""
+    return {
+        "name": "RAY_AUTH_TOKEN",
+        "valueFrom": {
+            "secretKeyRef": {
+                "name": secret_name,
+                "key": "token",
+            }
+        },
+    }
 
 
 def _pod_tolerations(plan: GkeJobPlan) -> list[dict[str, str]]:
@@ -172,8 +219,10 @@ def build_kuberay_cluster_manifest(
     settings: Settings | None = None,
     labels: dict[str, str] | None = None,
     ray_auth_token: str | None = None,
+    auth_secret_name: str | None = None,
 ) -> dict[str, Any]:
     """Build a KubeRay ``ray.io/v1`` ``RayCluster`` custom resource manifest (pure)."""
+    _ = ray_auth_token  # Token lives in a K8s Secret referenced via secretKeyRef (P0-13).
     merged_labels = {
         "app": "scale-forecasting",
         "managed-by": "scale-forecasting",
@@ -181,7 +230,8 @@ def build_kuberay_cluster_manifest(
         "sf-mode": "ray",
         **(labels or {}),
     }
-    token = ray_auth_token or secrets.token_hex(32)
+    secret_name = auth_secret_name or f"{plan.job_name}-ray-auth"
+    auth_env = (_ray_auth_secret_env_item(secret_name),)
     worker_replicas = max(0, plan.worker_count - 1)
     node_sel = _pod_node_selector(plan)
     head_spec: dict[str, Any] = {
@@ -194,7 +244,7 @@ def build_kuberay_cluster_manifest(
                 "env": _pod_env_items(
                     plan,
                     settings=settings,
-                    extra_env={"RAY_AUTH_TOKEN": token},
+                    extra_env_items=auth_env,
                 ),
                 "resources": _pod_resource_requests(plan),
                 "volumeMounts": [{"name": "dshm", "mountPath": "/dev/shm"}],
@@ -211,7 +261,7 @@ def build_kuberay_cluster_manifest(
                 "env": _pod_env_items(
                     plan,
                     settings=settings,
-                    extra_env={"RAY_AUTH_TOKEN": token},
+                    extra_env_items=auth_env,
                 ),
                 "resources": _pod_resource_requests(plan),
                 "volumeMounts": [{"name": "dshm", "mountPath": "/dev/shm"}],
@@ -279,6 +329,9 @@ def build_k8s_ray_manifests(
     * ``kuberay_cluster``: The KubeRay ``ray.io/v1`` ``RayCluster`` specification.
     """
     token = ray_auth_token or secrets.token_hex(32)
+    auth_secret = build_ray_auth_secret_manifest(plan, token=token, labels=labels)
+    secret_name = str(auth_secret["metadata"]["name"])
+    auth_env = (_ray_auth_secret_env_item(secret_name),)
     merged_labels = {
         "app": "scale-forecasting",
         "managed-by": "scale-forecasting",
@@ -308,8 +361,8 @@ def build_k8s_ray_manifests(
                     settings=settings,
                     extra_env={
                         "SF_RAY_EXPECTED_NODES": str(plan.worker_count),
-                        "RAY_AUTH_TOKEN": token,
                     },
+                    extra_env_items=auth_env,
                 ),
                 "resources": _pod_resource_requests(plan),
                 "volumeMounts": [{"name": "dshm", "mountPath": "/dev/shm"}],
@@ -380,8 +433,8 @@ def build_k8s_ray_manifests(
                         extra_env={
                             "SF_PACKAGE_URI": plan.package_uri,
                             "SF_RAY_HEAD_ADDRESS": f"{head_svc_name}:6379",
-                            "RAY_AUTH_TOKEN": token,
                         },
+                        extra_env_items=auth_env,
                     ),
                     "resources": _pod_resource_requests(plan),
                     "volumeMounts": [{"name": "dshm", "mountPath": "/dev/shm"}],
@@ -416,11 +469,15 @@ def build_k8s_ray_manifests(
         }
 
     return {
+        "auth_secret": auth_secret,
         "job": job_manifest,
         "head_service": head_service,
         "worker_deployment": worker_deployment,
         "kuberay_cluster": build_kuberay_cluster_manifest(
-            plan, settings=settings, labels=labels, ray_auth_token=token
+            plan,
+            settings=settings,
+            labels=labels,
+            auth_secret_name=secret_name,
         ),
     }
 

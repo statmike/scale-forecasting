@@ -460,11 +460,13 @@ def test_source_import_graph_is_acyclic() -> None:
 
 
 def test_no_mutable_upper_case_constants() -> None:
-    """Forbid bare module-level mutable `UPPER_CASE` `dict`/`list`/`set` containers.
+    """Forbid bare or nested mutable `UPPER_CASE` `dict`/`list`/`set` containers.
 
     Lookup tables must use immutable `types.MappingProxyType`, `tuple`, or `frozenset`.
     Only the two explicit live plugin registries (`models/base_model.py:_REGISTRY` and
-    `metrics/base_metric.py:_REGISTRY`) are permitted to be mutable `UPPER_CASE` containers.
+    `metrics/base_metric.py:_REGISTRY`) are permitted to be mutable `UPPER_CASE` containers,
+    and only `registry/ids.py:{_REMOVED_DEFAULTS, _DEFAULT_ELIDED}` may retain inner JSON
+    `list` defaults for bit-for-bit `run_id` content-hash parity against `model_dump(mode='json')`.
     """
     allowed_registries = frozenset(
         {
@@ -472,6 +474,64 @@ def test_no_mutable_upper_case_constants() -> None:
             ("metrics/base_metric.py", "_REGISTRY"),
         }
     )
+    allowed_nested_json_lists = frozenset(
+        {
+            ("registry/ids.py", "_REMOVED_DEFAULTS"),
+            ("registry/ids.py", "_DEFAULT_ELIDED"),
+        }
+    )
+    mutable_call_names = frozenset({"dict", "list", "set", "OrderedDict", "defaultdict"})
+
+    def _has_nested_mutable(expr: ast.AST) -> str | None:
+        if isinstance(expr, ast.Call):
+            fn_name = (
+                expr.func.id
+                if isinstance(expr.func, ast.Name)
+                else (expr.func.attr if isinstance(expr.func, ast.Attribute) else "")
+            )
+            if fn_name == "MappingProxyType" and expr.args:
+                arg0 = expr.args[0]
+                if isinstance(arg0, ast.Dict):
+                    for key_node, child in zip(arg0.keys, arg0.values, strict=True):
+                        if key_node is None:
+                            # `**spread` unpacks directly into the MappingProxyType's backing dict.
+                            if isinstance(child, ast.Dict):
+                                for sub_v in child.values:
+                                    found = _has_nested_mutable(sub_v)
+                                    if found:
+                                        return found
+                            elif isinstance(child, ast.DictComp):
+                                found = _has_nested_mutable(child.value)
+                                if found:
+                                    return found
+                            continue
+                        found = _has_nested_mutable(child)
+                        if found:
+                            return found
+                    return None
+                if isinstance(arg0, ast.DictComp):
+                    return _has_nested_mutable(arg0.value)
+                return _has_nested_mutable(arg0)
+            if fn_name in ("tuple", "frozenset"):
+                for arg in expr.args:
+                    if isinstance(arg, (ast.List, ast.Set, ast.Tuple)):
+                        for elt in arg.elts:
+                            found = _has_nested_mutable(elt)
+                            if found:
+                                return found
+                return None
+            if fn_name in mutable_call_names:
+                return f"call {fn_name}"
+            return None
+        if isinstance(expr, (ast.Dict, ast.List, ast.Set, ast.DictComp, ast.ListComp, ast.SetComp)):
+            return type(expr).__name__
+        if isinstance(expr, ast.Tuple):
+            for elt in expr.elts:
+                found = _has_nested_mutable(elt)
+                if found:
+                    return found
+        return None
+
     offenders: list[str] = []
     for path in sorted(SRC.rglob("*.py")):
         rel = str(path.relative_to(SRC))
@@ -498,8 +558,24 @@ def test_no_mutable_upper_case_constants() -> None:
                 continue
             if (rel, name) in allowed_registries:
                 continue
-            if isinstance(val, (ast.Dict, ast.List, ast.Set)):
+            if isinstance(
+                val, (ast.Dict, ast.List, ast.Set, ast.DictComp, ast.ListComp, ast.SetComp)
+            ):
                 offenders.append(f"{rel}:{node.lineno}: {name} ({type(val).__name__})")
+            elif isinstance(val, ast.Call):
+                fn_name = (
+                    val.func.id
+                    if isinstance(val.func, ast.Name)
+                    else (val.func.attr if isinstance(val.func, ast.Attribute) else "")
+                )
+                if fn_name in mutable_call_names:
+                    offenders.append(f"{rel}:{node.lineno}: {name} (call {fn_name})")
+                elif fn_name == "MappingProxyType" and (rel, name) not in allowed_nested_json_lists:
+                    nested_kind = _has_nested_mutable(val)
+                    if nested_kind:
+                        offenders.append(
+                            f"{rel}:{node.lineno}: {name} (nested mutable {nested_kind})"
+                        )
     assert not offenders, (
         "mutable UPPER_CASE module constants (wrap in MappingProxyType / tuple / frozenset):\n  "
         + "\n  ".join(offenders)

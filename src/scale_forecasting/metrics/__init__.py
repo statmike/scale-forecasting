@@ -43,6 +43,8 @@ Definitions (n = horizon, e = yhat - y_true):
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from ..errors import ConfigError
@@ -147,7 +149,9 @@ if _missing or _unknown:
 # Which way is better, for every metric in the panel — read off the classes so the answer lives
 # next to the number it describes. See `base_metric.MetricDirection` for why there are three
 # answers and not two.
-METRIC_DIRECTION: dict[str, str] = {name: _REGISTRY[name].direction for name in METRIC_NAMES}
+METRIC_DIRECTION: Mapping[str, str] = MappingProxyType(
+    {name: _REGISTRY[name].direction for name in METRIC_NAMES}
+)
 
 
 def get_metric(name: str) -> type[BaseMetric]:

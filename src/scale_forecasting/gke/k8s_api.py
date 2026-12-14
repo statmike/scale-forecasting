@@ -121,12 +121,49 @@ class GkeK8sClient:
         return dict(resp.json())
 
     def delete_service(self, namespace: str, name: str) -> None:
-        url = f"{self.base_url}/api/v1/namespaces/{quote(namespace)}/services/{quote(name)}"
-        self.session.delete(url, timeout=_HTTP_TIMEOUT_S, verify=self.verify)
+        url = (
+            f"{self.base_url}/api/v1/namespaces/{quote(namespace, safe='')}"
+            f"/services/{quote(name, safe='')}"
+        )
+        resp = self.session.delete(url, timeout=_HTTP_TIMEOUT_S, verify=self.verify)
+        if resp.status_code not in (200, 202, 404) and resp.status_code >= 400:
+            _log.warning(
+                "Kubernetes Service delete (%s) returned HTTP %d: %s",
+                name,
+                resp.status_code,
+                resp.text[:300],
+            )
+
+    def create_secret(self, namespace: str, manifest: dict[str, Any]) -> dict[str, Any]:
+        name = manifest["metadata"]["name"]
+        url = f"{self.base_url}/api/v1/namespaces/{quote(namespace, safe='')}/secrets"
+        resp = self.session.post(url, json=manifest, timeout=_HTTP_TIMEOUT_S, verify=self.verify)
+        if resp.status_code == 409:
+            return manifest
+        if resp.status_code >= 400:
+            raise EngineError(
+                f"Kubernetes Secret create ({name!r}) failed (HTTP {resp.status_code}): "
+                f"{resp.text[:500]}"
+            )
+        return dict(resp.json())
+
+    def delete_secret(self, namespace: str, name: str) -> None:
+        url = (
+            f"{self.base_url}/api/v1/namespaces/{quote(namespace, safe='')}"
+            f"/secrets/{quote(name, safe='')}"
+        )
+        resp = self.session.delete(url, timeout=_HTTP_TIMEOUT_S, verify=self.verify)
+        if resp.status_code not in (200, 202, 404) and resp.status_code >= 400:
+            _log.warning(
+                "Kubernetes Secret delete (%s) returned HTTP %d: %s",
+                name,
+                resp.status_code,
+                resp.text[:300],
+            )
 
     def create_deployment(self, namespace: str, manifest: dict[str, Any]) -> dict[str, Any]:
         name = manifest["metadata"]["name"]
-        url = f"{self.base_url}/apis/apps/v1/namespaces/{quote(namespace)}/deployments"
+        url = f"{self.base_url}/apis/apps/v1/namespaces/{quote(namespace, safe='')}/deployments"
         resp = self.session.post(url, json=manifest, timeout=_HTTP_TIMEOUT_S, verify=self.verify)
         if resp.status_code == 409:
             return manifest
@@ -139,10 +176,17 @@ class GkeK8sClient:
 
     def delete_deployment(self, namespace: str, name: str) -> None:
         url = (
-            f"{self.base_url}/apis/apps/v1/namespaces/{quote(namespace)}"
-            f"/deployments/{quote(name)}?propagationPolicy=Background"
+            f"{self.base_url}/apis/apps/v1/namespaces/{quote(namespace, safe='')}"
+            f"/deployments/{quote(name, safe='')}?propagationPolicy=Background"
         )
-        self.session.delete(url, timeout=_HTTP_TIMEOUT_S, verify=self.verify)
+        resp = self.session.delete(url, timeout=_HTTP_TIMEOUT_S, verify=self.verify)
+        if resp.status_code not in (200, 202, 404) and resp.status_code >= 400:
+            _log.warning(
+                "Kubernetes Deployment delete (%s) returned HTTP %d: %s",
+                name,
+                resp.status_code,
+                resp.text[:300],
+            )
 
     def list_job_pods(self, namespace: str, job_name: str) -> list[dict[str, Any]]:
         url = (
@@ -209,7 +253,7 @@ def resolve_gke_candidates(
             # "" is the plan's "default network" value (`GkeJobPlan.subnetwork_uri`) for a
             # cross-region candidate, whose subnet the deployment's cannot serve.
             sub = infra.subnetwork_uri if reg == settings.region else ""
-            zones = US_ZONES.get(reg, [f"{reg}-a"])
+            zones = US_ZONES.get(reg, (f"{reg}-a",))
             for z in zones:
                 out.append(Candidate(region=reg, zone=z, subnetwork_uri=sub))
         return out
@@ -217,7 +261,7 @@ def resolve_gke_candidates(
     explicit = [c for c in raw if c.zone is not None]
     if explicit:
         return explicit
-    zones = US_ZONES.get(settings.region, [f"{settings.region}-a"])
+    zones = US_ZONES.get(settings.region, (f"{settings.region}-a",))
     return [
         Candidate(region=settings.region, zone=z, subnetwork_uri=infra.subnetwork_uri)
         for z in zones

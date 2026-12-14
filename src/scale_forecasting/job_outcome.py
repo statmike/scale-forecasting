@@ -219,7 +219,9 @@ def combined_run_status(job_statuses: dict[str, str | None], *, ensemble_enabled
     """
     base = {family: status for family, status in job_statuses.items() if family != "ensemble"}
     n_jobs = len(base)
-    if n_jobs == 0 or all(status == COMPLETED for status in base.values()):
+    if n_jobs == 0:
+        engine_status = FAILED
+    elif all(status == COMPLETED for status in base.values()):
         engine_status = COMPLETED
     elif any(status in (COMPLETED, PARTIAL) for status in base.values()):
         engine_status = PARTIAL
