@@ -144,7 +144,8 @@ def _platform_phases(handle: ProbeHandle, settings: Settings) -> dict[str, float
 
     try:
         telemetry = get_probe(handle.runtime).check(handle, settings=settings).telemetry or {}
-    except Exception:  # noqa: BLE001 - a timing overlay must never fail a job that already ran
+    except Exception as _exc:  # noqa: BLE001 - a timing overlay must never fail a job that already ran
+        _log.debug("Handled fallback exception in %s: %s", __name__, _exc)
         return None
     phases = {k: telemetry.get(k) for k in PLATFORM_PHASE_KEYS}
     return phases if any(v is not None for v in phases.values()) else None
@@ -288,7 +289,8 @@ def _attempt_free_of_taken_ids(
     from .registry.ids import make_job_key
 
     compute = job.compute
-    assert compute is not None
+    if not (compute is not None):
+        raise RuntimeError("Invariant failed: compute is not None")
     probe_runtime = (
         "gke" if compute.runtime == "ray" and compute.ray_mode == "gke" else compute.runtime
     )
@@ -384,7 +386,8 @@ def launch_family_job(
     from .submitters import get_submitter
 
     compute = job.compute
-    assert compute is not None  # a Python family always resolves compute (native is handled inline)
+    if not (compute is not None):
+        raise RuntimeError("Invariant failed: compute is not None")
     attempt, _ = next_job_attempt(run_id, job.family, force=force, settings=settings)
     # A shared Ray cluster (provisioned by the orchestrator for a multi-Ray-family run) is targeted
     # only by Ray families; every other runtime ignores it.
@@ -759,11 +762,13 @@ def submit_retry(
             try:
                 launch_native_job(cfg, native, run_id, settings, force=True)
             except Exception as exc:  # noqa: BLE001 - captured, reported, never hides the others
-                errors["native"] = exc
+                _log.warning("Repair job %s failed: %r", native.family, exc)
+                errors[native.family] = exc
         for future, job in futures.items():
             try:
                 future.result()
             except Exception as exc:  # noqa: BLE001 - captured, reported, never hides the others
+                _log.warning("Repair job %s failed: %r", job.family, exc)
                 errors[job.family] = exc
     return RetryOutcome(families=tuple(retry_dag.families), errors=errors)
 

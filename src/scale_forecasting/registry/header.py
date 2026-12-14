@@ -111,7 +111,7 @@ def snapshot_millis_for(
 
 def write_header(
     cfg: RunConfig, run_id: str, *, settings: Settings | None = None, status: str = "RUNNING"
-) -> None:  # pragma: no cover - GCP I/O, covered by the @gcp round-trip test
+) -> int | None:  # pragma: no cover - GCP I/O, covered by the @gcp round-trip test
     """Insert the run's ``run_registry`` header row from its config.
 
     A single-row parameterized INSERT (not the Write API — no benefit for one row, and the
@@ -159,6 +159,7 @@ def write_header(
         client.query(sql, job_config=bigquery.QueryJobConfig(query_parameters=params)).result()
     except Exception as exc:  # re-raised with context
         raise RegistryError(f"write_header failed for run {run_id}: {exc}") from exc
+    return snapshot_millis
 
 
 def render_latest_header_guard(table_ref: str) -> str:
@@ -370,3 +371,31 @@ def header_status(
     except Exception as exc:  # re-raised with context
         raise RegistryError(f"header_status failed for run {run_id}: {exc}") from exc
     return rows[0]["status"] if rows else None
+
+
+def all_header_statuses(
+    settings: Settings,
+) -> dict[str, str | None]:  # pragma: no cover - GCP I/O, @gcp smoke
+    """``{run_id: latest header status}`` for **every** run in this registry (one query).
+
+    The whole-registry form of `_statuses`, for a caller that has to answer "is this run finished?"
+    without knowing the run ids up front. `ray_reaper` is that caller: it reads run ids off cluster
+    *names*, which are clamped to 63 characters and so may hold only a prefix of the real id — there
+    is nothing to bind into a ``WHERE run_id IN UNNEST(...)``, and prefix matching happens in pure
+    code against this map instead. One header row per run makes it a small read even on a busy
+    registry.
+    """
+
+    from ..errors import RegistryError
+
+    sql = (
+        "SELECT run_id, ARRAY_AGG(status ORDER BY created_at DESC LIMIT 1)[OFFSET(0)] AS status\n"
+        f"FROM `{settings.registry_table_ref('run_registry')}`\nGROUP BY run_id"
+    )
+    client = bigquery_client(settings.project_id)
+    try:
+        return {str(r["run_id"]): r["status"] for r in client.query(sql).result()}
+    except Exception as exc:  # re-raised with registry context
+        raise RegistryError(
+            f"could not read run statuses from {settings.registry_dataset_ref}: {exc}"
+        ) from exc

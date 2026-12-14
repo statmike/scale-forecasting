@@ -279,7 +279,13 @@ def finalize_run(config_uri: str) -> None:
     run_dag = plan_dag(cfg)
 
     rows = read_run_jobs(run_id, settings=settings)
-    statuses = {r["family"]: r.get("status") for r in rows}
+    # Seed every planned family with None so failed/unstarted upstream cluster tasks never look
+    # like an empty dict -> COMPLETED (P0-4).
+    statuses: dict[str, str | None] = dict.fromkeys(run_dag.families)
+    if run_dag.ensemble_enabled:
+        statuses["ensemble"] = None
+    for row in rows:
+        statuses[str(row["family"])] = row.get("status")
     status = combined_run_status(statuses, ensemble_enabled=run_dag.ensemble_enabled)
     runtime_seconds = max((r.get("runtime_seconds") or 0.0 for r in rows), default=0.0)
     native = run_dag.native_job
@@ -469,10 +475,11 @@ def autofocus_pass_1(
     max_passes: int = 3,
 ) -> dict[str, Any]:
     """Run Pass 1 of an `autofocus` tournament in Airflow and return branch proposals for XCom."""
-    from .auto import inspect_panel_for_auto
-    from .auto_policy import propose_autofocus_dag_branches, propose_autofocus_pass
     from .config import load_config_uri
     from .models import list_models
+    from .policy.autofocus_dag import propose_autofocus_dag_branches
+    from .policy.autofocus_rules import propose_autofocus_pass
+    from .policy.panel_profiler import inspect_panel_for_auto
     from .sdk import Forecaster
 
     cfg = load_config_uri(config_uri)
@@ -645,9 +652,9 @@ def autofocus_synthesis(
     import math
 
     from . import main as _main_mod
-    from .auto import inspect_panel_for_auto
-    from .auto_policy import propose_autofocus_synthesis_pass
     from .config import RunConfig
+    from .policy.autofocus_dag import propose_autofocus_synthesis_pass
+    from .policy.panel_profiler import inspect_panel_for_auto
     from .registry.ids import make_run_id
     from .review import review_run
     from .settings import Settings

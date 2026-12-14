@@ -1,0 +1,583 @@
+"""Pure backtest fold geometry, validation contracts, and fit tallies."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import pandas as pd
+
+from ..errors import ConfigError
+
+if TYPE_CHECKING:
+    from ..config_schema import RunConfig
+
+
+# The canonical OOF frame `backtest_cell` returns, in order. Named once because the empty case has
+# to produce the same columns as the populated one — a fold-less series that returned a
+# four-column frame while every other series returned eight is the kind of difference that only
+# shows up as a concat warning in a 100k run.
+OOF_COLUMNS: tuple[str, ...] = (
+    "ds",
+    "fold_id",
+    "y_true",
+    "yhat",
+    # The model's own point forecast, before any residual bias correction. Both arms are stored
+    # because the comparison between them is a deliverable, and a comparison cannot be run after
+    # the fact against a number that was never written down. These are also the residuals
+    # `calibration.calibrate_from_oof` learns from — measured against the model's *own* output, so
+    # the correction is never estimated from data it has already been applied to.
+    "yhat_raw",
+    "yhat_adjusted",
+    "yhat_lower",
+    "yhat_upper",
+    "cutoff_date",
+    "horizon_step",
+    # The control arm: what the *blind* model predicted for this same date — one fit, never told
+    # what happened after it. Always present on the frozen schemes, present on a refit scheme when
+    # ``backtest.control_arm`` asks for it, and NULL on ``expanding_stale`` (the primary arm already
+    # *is* the blind arm). Appended rather than slotted next to ``yhat_adjusted`` so this tuple
+    # keeps the same order as the table it writes to.
+    "yhat_stale",
+)
+
+# What the fold loop nominally does under each scheme, before a model gets a say. `_walk_folds`
+# returns what actually happened, which can be `"unsupported"` for either frozen scheme.
+_NOMINAL_MODE: Mapping[str, str] = MappingProxyType(
+    {
+        "expanding": "per_fold",
+        "sliding": "per_fold",
+        "expanding_frozen": "recondition",
+        "expanding_stale": "extrapolate",
+    }
+)
+
+
+NOMINAL_MODE = _NOMINAL_MODE
+
+
+@dataclass(frozen=True)
+class BacktestOutcome:
+    """How the fold loop carried the model between origins — which is not always what was asked.
+
+    ``refit_mode`` is one of:
+
+    * ``"per_fold"`` — a fresh model was fit for every fold. What ``expanding`` and ``sliding`` do.
+    * ``"recondition"`` — fit once, then handed the observations that arrived between origins with
+      its parameters held fixed.
+    * ``"extrapolate"`` — fit once and walked forward blind; the model never saw the newer actuals.
+    * ``"unsupported"`` — a frozen scheme was requested and this model has no seam for it, so the
+      cell refit per fold instead. Recorded rather than silently substituted: someone comparing two
+      models on an ``expanding_frozen`` leaderboard has to be able to see that one of them was not
+      actually frozen, or the comparison is between two different questions.
+
+    ``staleness_gap`` is ``loss(blind arm) - loss(primary arm)`` under the run's
+    ``decision_metric``, both restated through `metrics.loss_of` so the sign means the same thing
+    for ``coverage`` and ``bias`` as it does for ``wape``. Positive is the ordinary reading: never
+    refreshing the model costs you that much accuracy. ``None`` whenever no control arm ran — a
+    refit scheme that did not ask for one (``backtest.control_arm``), a model with no blind seam,
+    ``expanding_stale`` (whose primary arm is the control arm), and any cell where the metric came
+    back non-finite.
+
+    A cell that achieved zero folds still reports the nominal mode for its scheme; nothing was
+    scored, and ``backtest_status`` on the same row already says so.
+
+    The remaining four are the **geometry this cell was actually scored on**, which under
+    ``overlap`` or ``shrink_train`` is not the geometry the config asked for. ``backtest_note``
+    states the substitution in prose; these state it as numbers a query can group by, which is the
+    difference between a reader noticing that one series was scored on a shrunken step and a reader
+    having to parse English to find out. ``achieved_step`` and ``achieved_min_train`` are
+    `resolve_geometry`'s effective values; ``first_val_date`` and ``last_val_date`` are the span of
+    dates the folds actually scored, and they are dates rather than fold counts because ``fold_id``
+    is an ordinal within one series' plan — on a ragged panel the same ``fold_id`` is not the same
+    window, so two series are only comparable on the dates they were measured over. All four are
+    ``None`` when no fold ran.
+    """
+
+    refit_mode: str
+    staleness_gap: float | None
+    achieved_step: int | None = None
+    achieved_min_train: int | None = None
+    first_val_date: date | None = None
+    last_val_date: date | None = None
+
+
+def _as_py_date(value: Any) -> date | None:
+    """A series index label as a plain `datetime.date`, or None if it is not a date at all.
+
+    The index is normally a `DatetimeIndex`, but a model contract test or a caller assembling a
+    frame by hand can hand us an integer one, and recording the scored window must never be the
+    thing that fails a cell. The check is `isinstance` rather than a `pd.Timestamp(...)` conversion
+    on purpose: that constructor accepts an int happily and reads it as nanoseconds since the epoch,
+    so a positional index would land four *dates in 1970* in the registry instead of nothing — a
+    wrong answer being strictly worse here than an absent one.
+
+    Returns a `date` rather than a `Timestamp` because the Write API ISO-formats whatever it is
+    given, and a `Timestamp` would carry a time component into a DATE column.
+    """
+    if isinstance(value, pd.Timestamp):
+        return value.date()
+    if isinstance(value, datetime):
+        return value.date()
+    return value if isinstance(value, date) else None
+
+
+@dataclass
+class FitTally:
+    """A running count of ``.fit()`` calls and the observations handed to them. Mutable.
+
+    Passed *down* into the fold loop and written to as fits happen, rather than returned up, for
+    the same reason `resources.slot.resource_slot` hands its ``measured``/``assumed``/``notes``
+    lists down: the call sites are scattered across branches that already return something else,
+    and threading a second return value through each of them would obscure what they are for. One
+    tally per question — the caller decides what it is counting by deciding which tally it passes.
+
+    **Why counting is not arithmetic.** `fit_rows` estimates this at plan time as
+    ``[n, *fold_windows]``, which assumes a fresh fit per fold. That is right for ``expanding`` and
+    ``sliding`` and wrong for everything else: ``expanding_stale`` fits *once* for the whole cell,
+    ``expanding_frozen`` fits twice (the frozen arm and the blind control arm) and then refits only
+    the folds where reconditioning fell over, and ``backtest.control_arm`` adds one fit to a refit
+    scheme. Six branches of `_walk_folds`, six different answers. The gap between the plan-time
+    estimate and this tally is not an error in either — it is the cost of the scheme, and a run
+    that records both can be asked what freezing actually saved.
+
+    ``train_rows`` sums the training observations across those fits, because a fold trains on less
+    history than the final full-history fit does; four years of daily history backtested twice at a
+    28-day horizon is 2.94 whole-history fits, not 3.
+    """
+
+    n_fits: int = 0
+    train_rows: int = 0
+
+    def record(self, n_rows: int) -> None:
+        """Count one fit on ``n_rows`` training observations."""
+        self.n_fits += 1
+        self.train_rows += int(n_rows)
+
+
+@dataclass(frozen=True)
+class Fold:
+    """One CV split as integer positions into the sorted series (half-open ranges)."""
+
+    fold_id: int
+    train_start: int
+    train_end: int  # + backtest.gap == val_start (no leakage; adjacent at the default gap of 0)
+    val_start: int
+    val_end: int
+    # "holdout" for the newest fold, "fit" for every older one. See `holdout_fold_id`.
+    role: str = "fit"
+
+    @property
+    def train_size(self) -> int:
+        return self.train_end - self.train_start
+
+    @property
+    def val_size(self) -> int:
+        return self.val_end - self.val_start
+
+
+def holdout_fold_id(cfg: RunConfig) -> int:
+    """The fold id reserved from every fit — the newest one, ``n_folds - 1`` (pure).
+
+    **The invariant this exists to state: the fold with the smallest step-back is never used to fit
+    anything.** Not stacker weights, not ``inverse_error`` weights, not hyperparameters. Everything
+    that learns from the backtest learns from the *inner* folds; the newest fold is what those
+    learned things are then judged on. Without it, a learned ensemble's leaderboard number is an
+    in-sample fit statistic sitting in the same column as the base models' out-of-fold numbers, and
+    a per-series hyperparameter search is scored on the exact folds it optimised against.
+
+    It is a pure function of ``cfg`` — not of the series — and that is what makes it usable as a
+    join key rather than a per-cell lookup. Two facts make it safe: `make_folds` keeps a survivor's
+    original ``fold_id`` and drops the **oldest** folds first, so every series that achieved any
+    fold at all achieved this one; and `engines.bigquery_sql.fold_plan` numbers folds identically,
+    so the two runtimes agree on which fold is the holdout without having to compare dates.
+
+    A series that achieved exactly one fold has *only* the holdout, so it has nothing to fit on --
+    callers fall back to using every fold and record ``ensemble_scoring`` / ``hpo_scoring`` as
+    ``'in_sample'`` rather than pretending. Same at ``n_folds == 1``, where that is true of the
+    whole run.
+    """
+    return cfg.backtest.n_folds - 1
+
+
+def hpo_scoring_claim(cfg: RunConfig) -> str:
+    """The run-level answer to "did the hyperparameter search reserve the newest fold?" (pure).
+
+    ``"off"`` when no search runs at all, ``"holdout"`` when the run's fold geometry leaves an
+    inner fold for one to score on, ``"in_sample"`` when ``n_folds == 1`` and it cannot. Written
+    once onto the run header's ``job_telemetry`` under ``$.scoring.hpo`` so the claim is legible
+    for the whole run without reading a per-cell column — the per-cell ``hpo_scoring`` still says
+    what happened for an individual short series under per-series tuning, which this cannot.
+
+    Lives here rather than in `hpo` because `main` needs it on the submit path, and importing
+    `hpo` there would drag the whole model stack in behind ``models.get_model``.
+    """
+    if not cfg.hpo.enabled:
+        return "off"
+    return "holdout" if cfg.backtest.n_folds >= 2 else "in_sample"
+
+
+def training_width(cfg: RunConfig) -> int:
+    """How many observations a ``sliding`` fold trains on — ``window``, or ``min_train`` (pure).
+
+    One function because three places need the same answer and they are in three different
+    languages: `make_folds` slices integer positions, `training_window` slices the history a
+    scale-free metric divides by, and `engines.bigquery_sql._train_window_where` renders a SQL date
+    bound. They disagreed once before over what a sliding window meant, and a MASE whose denominator
+    came from a different window than the fit is a number nobody can act on.
+
+    ``window`` defaults to ``None`` rather than to ``min_train``'s value so that an unset window
+    keeps meaning "whatever the floor is" even if the floor is later changed — and so the two ideas
+    stay separable in the serialized config, where a reader can see which one the author actually
+    chose.
+    """
+    bt = cfg.backtest
+    return bt.window if bt.window is not None else bt.min_train
+
+
+@dataclass(frozen=True)
+class FoldGeometry:
+    """The grid one series actually gets, after ``backtest.short_series`` has had its say.
+
+    ``step`` and ``min_train`` are the *effective* values, which differ from the authored ones only
+    under the two policies that buy folds by spending something: ``overlap`` spends the step,
+    ``shrink_train`` spends the training requirement. ``note`` says what was spent, in the words the
+    cell writes to ``forecast_metadata.backtest_note``; ``None`` means the geometry is exactly what
+    the config asked for.
+    """
+
+    n_achieved: int
+    step: int
+    min_train: int
+    note: str | None
+
+
+def _folds_at(n: int, cfg: RunConfig, *, step: int, min_train: int) -> int:
+    """How many folds ``n`` observations hold at this step and floor — the arithmetic only.
+
+    Fold ``k`` validates on ``[n - horizon - (n_folds-1-k)*step, ...)``, so the binding constraint
+    is the *oldest* surviving fold's training end landing at or after ``min_train``. The embargo
+    eats into the same slack the folds do, because it consumes history no fold may train on.
+    """
+    bt = cfg.backtest
+    slack = n - bt.horizon - bt.gap - min_train
+    if slack < 0:
+        return 0
+    return min(bt.n_folds, slack // step + 1)
+
+
+def resolve_geometry(n: int, cfg: RunConfig) -> FoldGeometry:
+    """Apply ``backtest.short_series`` to a series of ``n`` observations (pure).
+
+    A series long enough for the full grid never reaches a policy branch — the policies exist only
+    for the shortfall, and each one answers it by giving up something different:
+
+    * ``adapt`` (the default) gives up **folds**. The geometry is held exactly and the *oldest*
+      folds are dropped, so the series is still scored on the most recent window it can reach, on
+      the same dates as its longer neighbours.
+    * ``overlap`` gives up **fold independence**. The fold count is held and the step shrinks to buy
+      it, so validation windows share observations. That is a real technique and a real cost: the
+      per-fold scores are correlated, so their mean is more confident than the evidence warrants.
+      The step is reduced only as far as it has to be, so the overlap is the least that works.
+    * ``shrink_train`` gives up **training history**. The count and the step are held and the
+      training requirement drops instead, never past ``min_train_floor`` (which is why that field is
+      required with this mode). Also reduced only as far as needed.
+    * ``skip`` gives up **the series**. Anything short of the full grid is left unscored, so every
+      series on the leaderboard was measured on identical geometry — the comparable slice, enforced
+      when the run happens rather than reconstructed when it is read.
+    * ``error`` gives up **the run**, and does it somewhere else: `assert_panel_supports_folds`
+      checks the panel before any cell starts. Here it behaves as ``adapt``, deliberately, so that
+      a cell reached by any other path still forecasts — a shortfall must never cost a forecast.
+
+    ``min_folds`` is the give-up floor the first three respect. Below it the series is left unscored
+    rather than ranked on evidence too thin to rank it — one fold of five is not a fifth of an
+    answer. At its default of 1 it is exactly today's behaviour.
+    """
+    bt = cfg.backtest
+    step, min_train = bt.step, bt.min_train
+    achieved = _folds_at(n, cfg, step=step, min_train=min_train)
+    if achieved >= bt.n_folds:
+        return FoldGeometry(achieved, step, min_train, None)
+
+    note: str | None = None
+    if bt.short_series == "skip":
+        return FoldGeometry(
+            0,
+            step,
+            min_train,
+            f"short_series=skip: {n} observations support {achieved} of {bt.n_folds} folds, and "
+            "this policy scores only series that reach all of them",
+        )
+    if bt.short_series == "overlap" and bt.n_folds > 1:
+        slack = n - bt.horizon - bt.gap - min_train
+        # The largest step that still fits every requested fold — least overlap that works.
+        widest = max(1, slack // (bt.n_folds - 1)) if slack >= 0 else 1
+        candidate = min(bt.step, widest)
+        reached = _folds_at(n, cfg, step=candidate, min_train=min_train)
+        if reached > achieved:
+            note = (
+                f"short_series=overlap: step {bt.step} -> {candidate} to reach {reached} of "
+                f"{bt.n_folds} folds; validation windows overlap, so the fold scores are not "
+                "independent evidence"
+            )
+            step, achieved = candidate, reached
+    elif bt.short_series == "shrink_train" and bt.min_train_floor is not None:
+        room = n - bt.horizon - bt.gap - (bt.n_folds - 1) * bt.step
+        # Shrink only as far as needed, and never past the floor.
+        candidate = max(bt.min_train_floor, min(min_train, room))
+        reached = _folds_at(n, cfg, step=step, min_train=candidate)
+        if reached > achieved:
+            note = (
+                f"short_series=shrink_train: min_train {bt.min_train} -> {candidate} "
+                f"(floor {bt.min_train_floor}) to reach {reached} of {bt.n_folds} folds"
+            )
+            min_train, achieved = candidate, reached
+
+    if 0 < achieved < bt.min_folds:
+        return FoldGeometry(
+            0,
+            bt.step,
+            bt.min_train,
+            f"short_series={bt.short_series}: {achieved} achievable folds is below "
+            f"min_folds={bt.min_folds}, so the series is left unscored rather than weakly scored",
+        )
+    return FoldGeometry(achieved, step, min_train, note)
+
+
+def achievable_folds(n: int, cfg: RunConfig) -> int:
+    """How many of the requested folds ``n`` observations can actually support (pure).
+
+    ``0`` when the series gets no folds — either because it cannot hold one or because
+    ``short_series`` declined to score it — and ``cfg.backtest.n_folds`` when it holds them all.
+    Split out from `make_folds` because two callers need the count without the folds: the cell
+    records ``n_folds_achieved``, and a reader deciding whether a run's leaderboard is comparable
+    needs to know a series was scored on fewer folds than its neighbours.
+
+    The count is policy-aware, so it is the number the series really gets rather than the number the
+    arithmetic would allow. `resolve_geometry` is where the policy lives; call that instead when you
+    also need to know what the policy *did*.
+    """
+    return resolve_geometry(n, cfg).n_achieved
+
+
+def make_folds(n: int, cfg: RunConfig) -> list[Fold]:
+    """Build the CV folds for ``n`` observations — as many as the series supports.
+
+    Uses ``cfg.backtest``: ``n_folds``, ``horizon``, ``step``, ``min_train``, ``scheme``, ``gap``,
+    ``window``, ``short_series``, ``min_folds`` and ``min_train_floor``.
+
+    **The shortfall is `resolve_geometry`'s to answer, not this function's.** ``step`` and the
+    training floor used below are the *effective* ones it returns, which under ``overlap`` or
+    ``shrink_train`` are not the authored ones. Everything else here — the anchoring, the numbering,
+    the holdout — is unchanged by the policy, and that is deliberate: a policy decides how much
+    evidence a short series contributes, never where a fold sits relative to its neighbours.
+
+    **``gap`` is an embargo, and it moves the training end, not the validation window.** The folds
+    stay anchored where they were — fold ``k`` still validates on the same dates — and the fit
+    simply stops ``gap`` observations earlier, so ``train_end + gap == val_start``. That is the
+    right way round for the thing an embargo models: a forecast issued with a reporting lag knows
+    the world up to ``gap`` periods before the window it is judged on. Anchoring the *validation*
+    off the training end instead would make every fold of a ``gap=14`` run score a different
+    fortnight than the same fold of a ``gap=0`` run, and the two runs would stop being comparable.
+
+    **``window`` is the sliding scheme's training width**, defaulting to ``min_train`` so an
+    unset ``window`` reproduces the previous geometry exactly. Splitting them frees ``min_train`` to
+    mean only what its name says — the feasibility floor, how much history a fold needs before it
+    is worth scoring — while ``window`` says how much of that history the model may look at. They
+    were one field, and a forecaster who wanted a 90-day sliding window was also telling the fold
+    planner that 90 days was enough history to score on.
+
+    **Clamps rather than raises — under every policy, including ``error``.** A series too short for
+    the requested folds used to raise ``ConfigError``, which `run_cell` caught as a cell error — so
+    the forecast was thrown away over a *scoring* shortfall, and short history became the single
+    largest error class in the registry. The fit itself was never in question. Now the shortest
+    series in a panel returns the folds it can support, possibly none, and the caller still fits
+    and forecasts it. ``short_series="error"`` refuses the run from `assert_panel_supports_folds`,
+    before any cell exists; it never turns this function into the raising version again.
+
+    **Survivors keep their fold_id from the full plan; the OLDEST folds are the ones dropped.**
+    Both halves matter. Dropping the oldest keeps every series scored on the most recent window it
+    can reach, which is the window a leaderboard is about. Keeping the original numbering means
+    ``fold_id`` compares across series: renumbering the survivors 0..k would make ``MAX(fold_id)``
+    meaningless in a panel of mixed-length series, and would silently align a short series' fold 0
+    against a long series' fold 0 covering a completely different date range. Fold identity is
+    anchored on the date, not the ordinal — see `ensembler._pivot_oof`.
+
+    Dropping the oldest is also what makes the holdout universal: fold ``n_folds - 1`` survives for
+    every series that achieved any fold at all, so `holdout_fold_id` can be a function of the config
+    instead of a per-series lookup. Each fold carries that verdict as ``role``.
+    """
+    bt = cfg.backtest
+    horizon, n_folds = bt.horizon, bt.n_folds
+    width = training_width(cfg)
+
+    geom = resolve_geometry(n, cfg)
+    achieved, step = geom.n_achieved, geom.step
+    if achieved == 0:
+        return []
+
+    folds: list[Fold] = []
+    for k in range(n_folds - achieved, n_folds):
+        val_start = n - horizon - (n_folds - 1 - k) * step
+        val_end = val_start + horizon
+        train_end = val_start - bt.gap
+        # Membership, not equality: `sliding` is the one scheme with a fixed-width window, and
+        # `expanding_frozen` differs from `expanding` in how the model is *refit*, not in where
+        # training starts. Written as `== "expanding"`, adding that scheme silently gave it sliding
+        # geometry — the kind of thing widening a Literal does for free in the digest and not at
+        # all in the code.
+        train_start = max(0, train_end - width) if bt.scheme == "sliding" else 0
+        folds.append(
+            Fold(
+                fold_id=k,
+                train_start=train_start,
+                train_end=train_end,
+                val_start=val_start,
+                val_end=val_end,
+                role="holdout" if k == n_folds - 1 else "fit",
+            )
+        )
+    return folds
+
+
+def fit_rows(n: int, cfg: RunConfig) -> list[int]:
+    """Training-row count of every fit one cell performs on a series of ``n`` observations (pure).
+
+    ``[n, *fold_windows]`` — the final full-history fit the shipped forecast comes from, then one
+    entry per *achieved* fold, in fold order. A cell with backtesting off does one fit, so the list
+    is ``[n]``.
+
+    This is the arithmetic behind `config.estimate_workload`, and it exists so that arithmetic
+    cannot drift from the geometry: the fold windows are read off `make_folds` rather than
+    re-derived from ``horizon``/``step``/``min_train``. A count that re-derived them would go
+    quietly wrong the first time the geometry changed — and fold geometry has changed twice
+    already (clamping, then oldest-first dropping).
+
+    Why the row counts and not just the fit count: a fold trains on *less* history than the final
+    fit, so ``n_folds + 1`` overstates the cost of backtesting. Four years of daily history
+    backtested twice at a 28-day horizon is 2.94 whole-history fits, not 3.
+    """
+    if not cfg.backtest.enabled:
+        return [n]
+    return [n] + [f.train_end - f.train_start for f in make_folds(n, cfg)]
+
+
+def assert_panel_supports_folds(obs_counts: Sequence[int], cfg: RunConfig) -> None:
+    """Enforce ``short_series="error"`` against a measured panel — raise, or return quietly (pure).
+
+    A no-op under every other policy, and under ``error`` too when every series clears the full fold
+    grid. The point of the mode is a hard stop for anyone who would rather not discover afterwards
+    that a third of their leaderboard was scored on two folds instead of five, and a hard stop is
+    only useful if it lands *before* the work. So this is called from two places, neither of which
+    is a cell: the submit path's pre-flight (`launch_plan.preflight_short_series`, which reads the
+    panel's series lengths straight out of the warehouse and refuses before anything is
+    provisioned), and each Python engine's driver once it has the panel in hand (the backstop that
+    still holds when submit could not reach the warehouse — a staged config, an offline plan, a
+    launch that skipped the CLI).
+
+    Both callers pass the same thing: one observation count per series. The refusal names how many
+    series fall short and by how much, because "some series are too short" is not actionable and
+    "412 of 5,000 series need 89 more observations" is.
+    """
+    bt = cfg.backtest
+    if not (bt.enabled and bt.short_series == "error"):
+        return
+    short = [
+        n
+        for n in obs_counts
+        if _folds_at(n, cfg, step=bt.step, min_train=bt.min_train) < bt.n_folds
+    ]
+    if not short:
+        return
+    need = bt.min_train + bt.gap + bt.horizon + (bt.n_folds - 1) * bt.step
+    raise ConfigError(
+        f"short_series='error': {len(short)} of {len(obs_counts)} series cannot support all "
+        f"{bt.n_folds} folds. The shortest has {min(short)} observations and {need} are needed "
+        f"(min_train={bt.min_train} + gap={bt.gap} + horizon={bt.horizon} + "
+        f"(n_folds-1)*step={bt.step}). Lower the fold geometry, or choose another short_series "
+        "policy — 'adapt' scores each series on the folds it does support."
+    )
+
+
+def suggest_min_train(
+    obs_counts: Sequence[int], cfg: RunConfig, target_share: float = 0.9
+) -> int | None:
+    """The largest ``backtest.min_train`` that still gives ``target_share`` of series all folds.
+
+    ``None`` when no positive ``min_train`` reaches the target — the panel is simply too short for
+    the requested fold geometry and the fix is fewer folds or a shorter horizon, not a smaller
+    ``min_train``.
+
+    A series gets the full ``n_folds`` exactly when
+    ``min_train <= n - horizon - gap - (n_folds - 1) * step`` (rearranged from `achievable_folds`),
+    so each series has its own ceiling and the answer is the ``target_share`` quantile of those
+    ceilings, taken from the long end. The embargo is subtracted here for the same reason
+    `achievable_folds` subtracts it: it consumes history no fold can use, so advice that ignored it
+    would suggest a ``min_train`` that then achieves fewer folds than promised. Purely advisory: it
+    reports what the geometry permits and changes nothing, because ``min_train`` is a config field
+    and moving it moves the run_id.
+    """
+    if not obs_counts or not 0.0 < target_share <= 1.0:
+        return None
+    bt = cfg.backtest
+    lost = bt.horizon + bt.gap + (bt.n_folds - 1) * bt.step
+    caps = sorted((n - lost for n in obs_counts), reverse=True)
+    # The series at this rank is the marginal one: keep it at full folds and everything longer
+    # follows, which is exactly `target_share` of the panel.
+    rank = max(1, math.ceil(target_share * len(caps))) - 1
+    return caps[rank] if caps[rank] >= 1 else None
+
+
+def _as_cutoff(ts: Any) -> pd.Timestamp | None:
+    """Coerce a date/timestamp cutoff into a timezone-naive pandas Timestamp."""
+    if ts is None:
+        return None
+    parsed = pd.Timestamp(ts)
+    if pd.isna(parsed):
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.tz_convert("UTC").tz_localize(None)
+    return parsed
+
+
+def training_window(ds: np.ndarray, y: np.ndarray, cutoff: object, cfg: RunConfig) -> np.ndarray:
+    """The slice of a series' own history one fold trained on, given that fold's cutoff (pure).
+
+    MASE and RMSSE divide by the mean step of the *training* data, so which history goes in is not
+    a detail — it is the number. `backtest_cell` hands each fold its own slice and always has. The
+    two paths that score from a separate history read did not: the BigQuery-native engine and the
+    ensemble scorer both passed the **whole** series, including the very window being scored. That
+    makes a native model's MASE and a Python model's MASE for the same series answers to different
+    questions, which is exactly the comparison the leaderboard exists to support. This is the one
+    rule all of them now apply.
+
+    ``ds`` must be datetime64 and sorted ascending, paired positionally with ``y`` — the callers
+    read history with ``ORDER BY ts_id, ds``, so it arrives that way. The window is every
+    observation at or before ``cutoff``, which is what `engines.bigquery_sql._fit_filter` trains on
+    and what ``fold.train_end`` slices to, narrowed to the last `training_width` observations under
+    the ``sliding`` scheme, whose window is fixed-width by definition.
+
+    Counting that sliding window in *observations* rather than in dates is deliberate: it is what
+    `make_folds` does, so the engines agree. On a series with gaps the native SQL's date-space bound
+    would take slightly fewer rows — a real difference, and a smaller one than scoring against a
+    denominator that has seen the future.
+
+    Returns the whole of ``y`` when the cutoff is missing. That is the behaviour every run had
+    before the cutoff was recorded, and it is the only honest answer for an OOF frame that never
+    wrote one down.
+    """
+    ts = _as_cutoff(cutoff)
+    if ts is None:
+        return y
+    window = y[np.asarray(ds) <= ts.to_datetime64()]
+    if cfg.backtest.scheme == "sliding":
+        window = window[-training_width(cfg) :]
+    return window
+
+
+as_py_date = _as_py_date

@@ -22,7 +22,9 @@ Public surface: `GenConfig`, `generate_partition`, `generate_panel`.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -61,28 +63,36 @@ CATEGORIES: tuple[str, ...] = ("enterprise", "SMB", "consumer")
 # Deterministic static covariate signal maps (applied when `with_exog=True`).
 # Give `region` and `category` real cross-series level, trend, seasonal, and promo-elasticity
 # effects so global models consuming `static_covariates` learn genuine structural differences.
-_REGION_LEVEL_OFFSET: dict[str, float] = {
-    "NA": 0.15,
-    "EMEA": 0.00,
-    "APAC": 0.08,
-    "LATAM": -0.12,
-}
-_REGION_SEASONAL_MOD: dict[str, float] = {
-    "NA": 0.06,
-    "EMEA": 0.02,
-    "APAC": -0.04,
-    "LATAM": -0.05,
-}
-_CATEGORY_TREND_BONUS: dict[str, float] = {
-    "enterprise": 0.12,
-    "SMB": 0.04,
-    "consumer": -0.03,
-}
-_CATEGORY_PROMO_LIFT: dict[str, float] = {
-    "enterprise": 0.04,
-    "SMB": 0.09,
-    "consumer": 0.16,
-}
+_REGION_LEVEL_OFFSET: Mapping[str, float] = MappingProxyType(
+    {
+        "NA": 0.15,
+        "EMEA": 0.00,
+        "APAC": 0.08,
+        "LATAM": -0.12,
+    }
+)
+_REGION_SEASONAL_MOD: Mapping[str, float] = MappingProxyType(
+    {
+        "NA": 0.06,
+        "EMEA": 0.02,
+        "APAC": -0.04,
+        "LATAM": -0.05,
+    }
+)
+_CATEGORY_TREND_BONUS: Mapping[str, float] = MappingProxyType(
+    {
+        "enterprise": 0.12,
+        "SMB": 0.04,
+        "consumer": -0.03,
+    }
+)
+_CATEGORY_PROMO_LIFT: Mapping[str, float] = MappingProxyType(
+    {
+        "enterprise": 0.04,
+        "SMB": 0.09,
+        "consumer": 0.16,
+    }
+)
 
 
 # --- archetypes ----------------------------------------------------------------

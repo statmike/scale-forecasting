@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import math
 import warnings
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any, ClassVar
 
 import numpy as np
@@ -29,19 +31,23 @@ from ._foundation_base import (
 )
 from .base_model import register
 
-_VALID_TIMESFM_TORCH_VERSIONS: dict[str, str] = {
-    "3.0": "3.0",
-    "v3.0": "3.0",
-    "3": "3.0",
-    "v3": "3.0",
-    "2.5": "2.5",
-    "v2.5": "2.5",
-}
+_VALID_TIMESFM_TORCH_VERSIONS: Mapping[str, str] = MappingProxyType(
+    {
+        "3.0": "3.0",
+        "v3.0": "3.0",
+        "3": "3.0",
+        "v3": "3.0",
+        "2.5": "2.5",
+        "v2.5": "2.5",
+    }
+)
 
-_DEFAULT_REPO_BY_VERSION: dict[str, str] = {
-    "3.0": "google/timesfm-3.0-pytorch",
-    "2.5": "google/timesfm-2.5-200m-pytorch",
-}
+_DEFAULT_REPO_BY_VERSION: Mapping[str, str] = MappingProxyType(
+    {
+        "3.0": "google/timesfm-3.0-pytorch",
+        "2.5": "google/timesfm-2.5-200m-pytorch",
+    }
+)
 
 
 def _fit_predict_ridge_xreg(

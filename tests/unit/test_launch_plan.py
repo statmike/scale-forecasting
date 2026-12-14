@@ -1229,7 +1229,8 @@ def test_duration_calibration_groups_by_runtime_mode_hardware_without_stray_str_
             return self._df
 
     class _FakeBQClient:
-        def query(self, sql: str) -> _FakeQueryJob:
+        def query(self, sql: str, job_config: Any = None) -> _FakeQueryJob:
+            del job_config
             executed_sql.append(sql)
             return _FakeQueryJob(jobs_df if "v_run_jobs" in sql else meta_df)
 

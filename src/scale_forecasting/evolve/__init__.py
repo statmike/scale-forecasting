@@ -128,6 +128,6 @@ __all__ = [
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point wrapper delegating to :func:`scale_forecasting.evolve.__main__.main`."""
-    from .__main__ import main as _cli_main
+    from .cli import main as _cli_main
 
     return _cli_main(argv)

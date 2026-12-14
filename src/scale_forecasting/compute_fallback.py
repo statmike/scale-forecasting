@@ -31,7 +31,9 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from .errors import get_logger
@@ -49,17 +51,19 @@ _DEFAULT_FALLBACK_FILE = "configs/compute_fallback.json"
 
 # Built-in US region → zones map, so same-region zone failover works with no file at all. This is
 # the fallback for the deployment region's zones; cross-region entries still need a subnet (file).
-US_ZONES: dict[str, list[str]] = {
-    "us-central1": ["us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"],
-    "us-east1": ["us-east1-b", "us-east1-c", "us-east1-d"],
-    "us-east4": ["us-east4-a", "us-east4-b", "us-east4-c"],
-    "us-east5": ["us-east5-a", "us-east5-b", "us-east5-c"],
-    "us-south1": ["us-south1-a", "us-south1-b", "us-south1-c"],
-    "us-west1": ["us-west1-a", "us-west1-b", "us-west1-c"],
-    "us-west2": ["us-west2-a", "us-west2-b", "us-west2-c"],
-    "us-west3": ["us-west3-a", "us-west3-b", "us-west3-c"],
-    "us-west4": ["us-west4-a", "us-west4-b", "us-west4-c"],
-}
+US_ZONES: Mapping[str, list[str]] = MappingProxyType(
+    {
+        "us-central1": ["us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"],
+        "us-east1": ["us-east1-b", "us-east1-c", "us-east1-d"],
+        "us-east4": ["us-east4-a", "us-east4-b", "us-east4-c"],
+        "us-east5": ["us-east5-a", "us-east5-b", "us-east5-c"],
+        "us-south1": ["us-south1-a", "us-south1-b", "us-south1-c"],
+        "us-west1": ["us-west1-a", "us-west1-b", "us-west1-c"],
+        "us-west2": ["us-west2-a", "us-west2-b", "us-west2-c"],
+        "us-west3": ["us-west3-a", "us-west3-b", "us-west3-c"],
+        "us-west4": ["us-west4-a", "us-west4-b", "us-west4-c"],
+    }
+)
 
 # Dataproc retires individual sub-minor image versions on its own schedule, and refuses creates from
 # them. The moving `2.2-debian12` alias resolves forward, so this only bites a create pinned to one

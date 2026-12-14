@@ -26,7 +26,6 @@ attributions (``forecast_predictions.explanations``), and GCS tuning/model artif
 from __future__ import annotations
 
 import argparse
-import contextlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -158,8 +157,10 @@ def submit_automl(
     """Execute ``automl`` models on Vertex AI and return ``(run_id, native_id, probe_handle)``."""
     settings = settings or Settings.resolve()
     if infra is None:
-        with contextlib.suppress(Exception):
+        try:
             infra = BatchInfra.resolve()
+        except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+            _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
 
     run_id = make_run_id(cfg)
     automl_models = [
@@ -180,8 +181,10 @@ def submit_automl(
 
     config_uri = ""
     if code_bucket:
-        with contextlib.suppress(Exception):
+        try:
             config_uri = staging.stage_config(cfg, run_id, code_bucket)
+        except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+            _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
 
     plan = plan_automl_job(
         cfg,
@@ -199,8 +202,10 @@ def submit_automl(
     )
 
     profile = None
-    with contextlib.suppress(Exception):
+    try:
         profile = profile_for_run(cfg, settings=settings)
+    except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+        _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
 
     sizing_entry = {
         "family": "automl",
@@ -213,7 +218,7 @@ def submit_automl(
         "models": list(plan.models),
         "profile_source": getattr(profile, "source", "static") if profile is not None else "static",
     }
-    with contextlib.suppress(Exception):
+    try:
         merge_header_telemetry(
             run_id,
             {
@@ -222,6 +227,8 @@ def submit_automl(
             },
             settings=settings,
         )
+    except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+        _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
 
     handle = ProbeHandle(
         runtime="vertex_automl",
@@ -229,7 +236,7 @@ def submit_automl(
         region=settings.region,
     )
     if job_id is not None:
-        with contextlib.suppress(Exception):
+        try:
             update_job(
                 job_id,
                 settings=settings,
@@ -238,6 +245,8 @@ def submit_automl(
                     "vertex_automl": plan.to_dict(),
                 },
             )
+        except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+            _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
 
     import time
 
@@ -274,7 +283,7 @@ def submit_automl(
     if prov_s is None:
         prov_s = round(max(0.0, wall_s - float(exec_s)), 1)
     if job_id is not None:
-        with contextlib.suppress(Exception):
+        try:
             update_job(
                 job_id,
                 settings=settings,
@@ -291,6 +300,8 @@ def submit_automl(
                     },
                 },
             )
+        except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+            _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
 
     return run_id, final_handle.native_id, final_handle
 

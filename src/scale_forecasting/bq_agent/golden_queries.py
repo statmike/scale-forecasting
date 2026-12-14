@@ -14,17 +14,10 @@ registry (and optional primary ``source_table``) and follows three core discipli
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
-
-@dataclass(frozen=True)
-class GoldenQuery:
-    """One verified natural-language question and BigQuery Standard SQL answer template."""
-
-    category: str
-    question: str
-    sql: str
+from .contracts import GoldenQuery
+from .identifiers import parse_table_fqn, validate_bq_identifier_part
 
 
 def build_golden_queries(
@@ -33,9 +26,26 @@ def build_golden_queries(
     *,
     default_source_table: str | None = None,
 ) -> list[GoldenQuery]:
-    """Render 32 verified `GoldenQuery` examples bound to ``{project_id}.{dataset_id}``."""
-    ds = f"{project_id}.{dataset_id}"
-    src = default_source_table or f"{ds}.source_series_covariates_native"
+    """Render 32 verified ``GoldenQuery`` examples bound to ``{project_id}.{dataset_id}``."""
+    clean_project = validate_bq_identifier_part(project_id, "project_id")
+    clean_dataset = validate_bq_identifier_part(dataset_id, "dataset_id")
+    ds = f"{clean_project}.{clean_dataset}"
+    if default_source_table is not None:
+        parsed_src = parse_table_fqn(
+            default_source_table,
+            default_project_id=clean_project,
+            default_dataset_id=clean_dataset,
+        )
+        if parsed_src is None:
+            from ..errors import ConfigError
+
+            raise ConfigError(
+                f"Invalid default_source_table {default_source_table!r}: "
+                "must be a valid BigQuery table reference."
+            )
+        src = f"{parsed_src[0]}.{parsed_src[1]}.{parsed_src[2]}"
+    else:
+        src = f"{ds}.source_series_covariates_native"
 
     latest_run_cte = (
         "WITH latest_run AS (\n"
@@ -581,15 +591,15 @@ def build_golden_queries(
                 "SELECT run_id, family, runtime, gpu_type, runtime_seconds, device_verdict, "
                 "TO_JSON_STRING(device_use) AS device_use_json\n"
                 f"FROM `{ds}.v_run_jobs`\n"
-                "WHERE hardware = 'gpu' AND device_verdict != 'ENGAGED_UTILISED'\n"
+                "WHERE hardware = 'gpu' AND COALESCE(device_verdict, '') != 'ENGAGED_UTILISED'\n"
                 "ORDER BY created_at DESC;"
             ),
         ),
         GoldenQuery(
             category="finops_and_realized",
             question=(
-                "Roll up forward forecasts on the latest run by source hierarchy attributes "
-                "(region and category)."
+                "Roll up forward forecasts on the latest run by source series segment "
+                "attributes (archetype)."
             ),
             sql=(
                 "WITH champion AS (\n"

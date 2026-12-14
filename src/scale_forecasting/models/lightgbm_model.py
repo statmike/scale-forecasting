@@ -14,8 +14,8 @@ import numpy as np
 import pandas as pd
 
 from ..errors import ModelError
-from ..features import invert_transform
 from ..monotonicity import resolve_model_monotonic_vector
+from ..transforms import invert_transform
 from . import _lag_forecaster as lf
 from .base_model import DEFAULT_QUANTILES, BaseModel, register
 

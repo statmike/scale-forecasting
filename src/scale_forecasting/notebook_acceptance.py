@@ -37,8 +37,10 @@ import argparse
 import base64
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from .errors import EngineError, configure_cli_logging, get_logger, require_extra
@@ -74,26 +76,28 @@ class NotebookSpec:
 #   * batch  — notebooks that submit Dataproc Serverless or Vertex AI CustomJob / GCE batches.
 #   * full   — 04_ray_on_vertex_gpu provisions a live Vertex Ray GPU cluster (biggest cost).
 # Routing: every notebook runs on the single sf-main template (py311, matches the pin).
-REGISTRY: dict[str, NotebookSpec] = {
-    spec.name: spec
-    for spec in (
-        NotebookSpec("00_model_playground", TEMPLATE_MAIN, TIER_SMOKE, 900),
-        NotebookSpec("01_bigquery_native_sql", TEMPLATE_MAIN, TIER_SMOKE, 900),
-        NotebookSpec("09_custom_models_and_metrics", TEMPLATE_MAIN, TIER_SMOKE, 900),
-        NotebookSpec("10_registry_operations_and_scale", TEMPLATE_MAIN, TIER_SMOKE, 900),
-        NotebookSpec("11_auto_forecaster_and_autofocus", TEMPLATE_MAIN, TIER_SMOKE, 900),
-        NotebookSpec(
-            "12_conversational_analytics_and_knowledge_catalog", TEMPLATE_MAIN, TIER_SMOKE, 900
-        ),
-        NotebookSpec("02_vertex_and_gce_vms", TEMPLATE_MAIN, TIER_BATCH, 3600),
-        NotebookSpec("03_spark_serverless_and_connect", TEMPLATE_MAIN, TIER_BATCH, 3600),
-        NotebookSpec("05_covariates_and_global_models", TEMPLATE_MAIN, TIER_BATCH, 3600),
-        NotebookSpec("06_hierarchical_reconciliation", TEMPLATE_MAIN, TIER_BATCH, 3600),
-        NotebookSpec("07_hpo_backtesting_and_ensembles", TEMPLATE_MAIN, TIER_BATCH, 3600),
-        NotebookSpec("08_multi_engine_master_workflow", TEMPLATE_MAIN, TIER_BATCH, 3600),
-        NotebookSpec("04_ray_on_vertex_gpu", TEMPLATE_MAIN, TIER_FULL, 5400),
-    )
-}
+REGISTRY: Mapping[str, NotebookSpec] = MappingProxyType(
+    {
+        spec.name: spec
+        for spec in (
+            NotebookSpec("00_model_playground", TEMPLATE_MAIN, TIER_SMOKE, 900),
+            NotebookSpec("01_bigquery_native_sql", TEMPLATE_MAIN, TIER_SMOKE, 900),
+            NotebookSpec("09_custom_models_and_metrics", TEMPLATE_MAIN, TIER_SMOKE, 900),
+            NotebookSpec("10_registry_operations_and_scale", TEMPLATE_MAIN, TIER_SMOKE, 900),
+            NotebookSpec("11_auto_forecaster_and_autofocus", TEMPLATE_MAIN, TIER_SMOKE, 900),
+            NotebookSpec(
+                "12_conversational_analytics_and_knowledge_catalog", TEMPLATE_MAIN, TIER_SMOKE, 900
+            ),
+            NotebookSpec("02_vertex_and_gce_vms", TEMPLATE_MAIN, TIER_BATCH, 3600),
+            NotebookSpec("03_spark_serverless_and_connect", TEMPLATE_MAIN, TIER_BATCH, 3600),
+            NotebookSpec("05_covariates_and_global_models", TEMPLATE_MAIN, TIER_BATCH, 3600),
+            NotebookSpec("06_hierarchical_reconciliation", TEMPLATE_MAIN, TIER_BATCH, 3600),
+            NotebookSpec("07_hpo_backtesting_and_ensembles", TEMPLATE_MAIN, TIER_BATCH, 3600),
+            NotebookSpec("08_multi_engine_master_workflow", TEMPLATE_MAIN, TIER_BATCH, 3600),
+            NotebookSpec("04_ray_on_vertex_gpu", TEMPLATE_MAIN, TIER_FULL, 5400),
+        )
+    }
+)
 
 
 def notebooks_for_tier(tier: str) -> list[NotebookSpec]:
@@ -215,7 +219,11 @@ _CAPACITY_SIGNALS = (
     "out of resources",
     "insufficient",
     "stockout",
-    "capacity",
+    "no capacity",
+    "capacity exhausted",
+    "capacity_exhausted",
+    "capacityexhaustederror",
+    "out of capacity",
 )
 
 
@@ -324,12 +332,37 @@ def poll_to_terminal(
     # stop polling shortly after the server would have killed the job.
     deadline = time.monotonic() + timeout_s + 600
     state = "JOB_STATE_UNSPECIFIED"
+    consecutive_transient = 0
     while time.monotonic() < deadline:
         time.sleep(poll_interval_s)
-        resp = requests.get(
-            url, headers={"Authorization": f"Bearer {_token(credentials)}"}, timeout=60
-        )
-        resp.raise_for_status()
+        try:
+            resp = requests.get(
+                url, headers={"Authorization": f"Bearer {_token(credentials)}"}, timeout=60
+            )
+            if resp.status_code in (429, 500, 502, 503, 504):
+                consecutive_transient += 1
+                if consecutive_transient > 5:
+                    resp.raise_for_status()
+                _log.warning(
+                    "notebook job %s poll transient HTTP %d (%d/5); retrying",
+                    job_id,
+                    resp.status_code,
+                    consecutive_transient,
+                )
+                continue
+            resp.raise_for_status()
+            consecutive_transient = 0
+        except requests.RequestException as exc:
+            consecutive_transient += 1
+            if consecutive_transient > 5:
+                raise
+            _log.warning(
+                "notebook job %s poll transient network error (%d/5): %s",
+                job_id,
+                consecutive_transient,
+                exc,
+            )
+            continue
         job = resp.json()
         state = job.get("jobState", "")
         if state in _TERMINAL_STATES:
@@ -355,7 +388,10 @@ def download_executed(
     """
     from google.cloud import storage
 
-    uri = f"{gcs_output_uri}/{job_id}/content.ipynb"
+    clean_root = gcs_output_uri.strip().rstrip("/")
+    if not clean_root.startswith("gs://"):
+        raise ValueError(f"gcs_output_uri must start with gs://, got {gcs_output_uri!r}")
+    uri = f"{clean_root}/{job_id}/content.ipynb"
     without_scheme = uri.removeprefix("gs://")
     bucket_name, _, blob_path = without_scheme.partition("/")
     client = storage.Client(project=project_id)
@@ -461,25 +497,31 @@ def run_acceptance(
         # Per-notebook output prefix keeps executed artifacts from colliding across notebooks/runs.
         out_uri = f"{gcs_output_uri.rstrip('/')}/acceptance/{run_label}/{spec.name}"
         _log.info("submitting %s on template %s", spec.name, spec.template)
-        job_id = submit_job(
-            project_id=project_id,
-            region=region,
-            notebook_path=notebook_path,
-            template_resource_name=template_resource,
-            service_account=service_account,
-            gcs_output_uri=out_uri,
-            timeout_s=spec.timeout_s,
-            credentials=credentials,
-            display_name=f"sf-accept-{spec.name}-{run_label}",
-            ack_out_of_org=ack_out_of_org,
-        )
-        state, detail = poll_to_terminal(
-            project_id=project_id,
-            region=region,
-            job_id=job_id,
-            timeout_s=spec.timeout_s,
-            credentials=credentials,
-        )
+        job_id = ""
+        try:
+            job_id = submit_job(
+                project_id=project_id,
+                region=region,
+                notebook_path=notebook_path,
+                template_resource_name=template_resource,
+                service_account=service_account,
+                gcs_output_uri=out_uri,
+                timeout_s=spec.timeout_s,
+                credentials=credentials,
+                display_name=f"sf-accept-{spec.name}-{run_label}",
+                ack_out_of_org=ack_out_of_org,
+            )
+            state, detail = poll_to_terminal(
+                project_id=project_id,
+                region=region,
+                job_id=job_id,
+                timeout_s=spec.timeout_s,
+                credentials=credentials,
+            )
+        except Exception as exc:  # noqa: BLE001 - one notebook's failure never aborts the matrix
+            _log.warning("notebook %s submit/poll failed: %s", spec.name, exc)
+            state = "JOB_STATE_FAILED"
+            detail = f"{type(exc).__name__}: {exc}"
 
         n_errors = 0
         executed_uri = ""
@@ -488,6 +530,8 @@ def run_acceptance(
                 gcs_output_uri=out_uri, job_id=job_id, project_id=project_id
             )
             if nb_bytes is None:
+                # Never report a false PASS when the executed artifact is missing from GCS.
+                state = "JOB_STATE_FAILED"
                 detail = "job SUCCEEDED but executed notebook not found in GCS"
             else:
                 n_errors = assert_no_cell_errors(nb_bytes)
@@ -496,7 +540,7 @@ def run_acceptance(
                     # An in-cell capacity stockout (e.g. a Dataproc/Ray pool couldn't scale) is
                     # transient infra — surface the offending cell's message so we can classify it.
                     detail = f"{detail}: {_first_cell_error(nb_bytes)}"
-        elif state == "JOB_STATE_FAILED":
+        elif state == "JOB_STATE_FAILED" and job_id:
             # A FAILED job can mean three different things; the executed notebook (if any) tells
             # them apart. It may have (a) never started — runtime VM couldn't be provisioned, no
             # output; (b) died mid-run — a cell raised or a later cell never executed; or (c) run
@@ -522,7 +566,8 @@ def run_acceptance(
 
         # Reclassify a transient GCP capacity/stockout (runtime VM or in-notebook pool) so
         # acceptance skips rather than fails — infra, not a product/notebook defect.
-        if state == "JOB_STATE_FAILED" and is_capacity_unavailable(detail):
+        failed_or_errored = state == "JOB_STATE_FAILED" or n_errors > 0
+        if failed_or_errored and is_capacity_unavailable(detail):
             state = JOB_STATE_CAPACITY_UNAVAILABLE
 
         results.append(AcceptanceResult(spec.name, job_id, state, n_errors, detail, executed_uri))

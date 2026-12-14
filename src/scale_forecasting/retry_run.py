@@ -378,6 +378,7 @@ def _expected_series(
         rows = list(bigquery_client(resolved.project_id).query(sql).result())
         n = int(rows[0]["n_series"])
     except Exception as exc:  # noqa: BLE001 - as above
+        _log.debug("Handled fallback exception in %s: %s", __name__, exc)
         return None, f"source count failed ({exc}); never-ran cells NOT counted"
     return n, f"source table at the run's pinned snapshot ({millis})"
 

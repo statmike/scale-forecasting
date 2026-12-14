@@ -60,6 +60,7 @@ from threading import Lock
 from typing import TYPE_CHECKING
 
 from .capacity import publishing_to
+from .errors import ConfigError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -121,7 +122,10 @@ def shared_ray_inputs(python_jobs: list[FamilyJob]) -> tuple[list[str], bool, st
     any_gpu = False
     gpu_type: str | None = None
     for j in ray_jobs:
-        assert j.compute is not None  # a Python family always resolves compute
+        if j.compute is None:
+            raise ConfigError(
+                f"FamilyJob {j.family!r} missing resolved compute specification"
+            )  # a Python family always resolves compute
         models.extend(j.models)
         if j.compute.hardware == "gpu":
             any_gpu = True
@@ -148,13 +152,20 @@ def shared_ray_cluster(
         yield None
         return
     from . import ray_cluster
+    from .ray_reaper import sweep_on_launch
 
     models, any_gpu, gpu_type = inputs
     # The publisher is installed around the *create* only, not the yield: once the fan-out starts,
     # each family installs its own and publishes to its own row.
     with publishing_to(_header_capacity_publisher(run_id, shared_capacity_path("ray"), settings)):
         name, region = ray_cluster.provision_shared_cluster(
-            cfg, models=models, run_id=run_id, use_gpu=any_gpu, gpu_type=gpu_type, settings=settings
+            cfg,
+            models=models,
+            run_id=run_id,
+            use_gpu=any_gpu,
+            gpu_type=gpu_type,
+            settings=settings,
+            on_before_create=sweep_on_launch,
         )
     try:
         yield (name, region)
@@ -204,7 +215,10 @@ def shared_spark_inputs(
     models: dict[str, list[str]] = {}
     gpu_types: dict[str, str | None] = {}
     for j in cluster_jobs:
-        assert j.compute is not None  # a Python family always resolves compute
+        if j.compute is None:
+            raise ConfigError(
+                f"FamilyJob {j.family!r} missing resolved compute specification"
+            )  # a Python family always resolves compute
         hardware = j.compute.hardware
         models.setdefault(hardware, []).extend(j.models)
         if gpu_types.get(hardware) is None:

@@ -10,18 +10,21 @@ undefined. Where a fixed ``holtwinters`` picks one structure, this searches for 
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
 
 from ..errors import ModelError
-from ..features import invert_transform
 from ..seasonality import seasonal_period
+from ..transforms import invert_transform
 from .base_model import DEFAULT_QUANTILES, BaseModel, register
 
 if TYPE_CHECKING:
     import optuna
+
+_log = logging.getLogger(__name__)
 
 _CRITERIA = ("aic", "aicc", "bic")
 
@@ -70,7 +73,8 @@ class AutoETS(BaseModel):
                             seasonal_periods=period if seasonal else None,
                             initialization_method="estimated",
                         ).fit()
-                    except Exception:  # noqa: BLE001 - a bad config is skipped, not fatal
+                    except Exception as _exc:  # noqa: BLE001 - a bad config is skipped, not fatal
+                        _log.debug("Handled fallback exception in %s: %s", __name__, _exc)
                         continue
                     score = float(getattr(candidate, criterion, candidate.aic))
                     if np.isfinite(score) and score < best_score:

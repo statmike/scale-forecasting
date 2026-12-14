@@ -24,6 +24,7 @@ tiny driver-side sample-and-resolve call in front of their existing fan-out.
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -38,7 +39,7 @@ if TYPE_CHECKING:
     import pandas as pd
 
     from .backtest import FitTally
-    from .config import RunConfig
+    from .config_schema import RunConfig
     from .models.base_model import ModelContext
 
 _log = get_logger(__name__)
@@ -140,8 +141,9 @@ def _score_panel_params(
                 static_map[uid] = sc
 
         folds_by_uid = {uid: make_folds(len(series_frames[uid]), cfg) for uid in uids}
-        max_folds = max((len(fl) for fl in folds_by_uid.values()), default=0)
-        if max_folds == 0:
+        folds_by_uid_id = {u: {f.fold_id: f for f in fl} for u, fl in folds_by_uid.items()}
+        all_fold_ids = sorted({fid for fmap in folds_by_uid_id.values() for fid in fmap})
+        if not all_fold_ids:
             return float("inf")
 
         m_period = seasonal_period(cfg.data.freq)
@@ -149,8 +151,8 @@ def _score_panel_params(
         bt_h = cfg.backtest.horizon
         fmetrics_by_uid: dict[str, list[dict[str, float]]] = {u: [] for u in uids}
 
-        for fold_idx in range(max_folds):
-            active_uids = [u for u in uids if fold_idx < len(folds_by_uid[u])]
+        for fold_id in all_fold_ids:
+            active_uids = [u for u in uids if fold_id in folds_by_uid_id[u]]
             if not active_uids:
                 continue
             fold_series_map: dict[str, tuple[pd.Series, pd.DataFrame | None]] = {}
@@ -158,9 +160,9 @@ def _score_panel_params(
             fold_lams: dict[str, float | None] = {}
             fold_rows = 0
             for uid in active_uids:
-                fold = folds_by_uid[uid][fold_idx]
+                fold = folds_by_uid_id[uid][fold_id]
                 sub = series_frames[uid]
-                train_slice = sub.iloc[: fold.train_end]
+                train_slice = sub.iloc[fold.train_start : fold.train_end]
                 val_future = sub.iloc[fold.train_end : fold.val_end]
                 if cfg.features.past_covariates:
                     val_future = val_future.drop(
@@ -184,9 +186,9 @@ def _score_panel_params(
                 gap + bt_h, fold_futr_map, transform_lambdas=fold_lams
             )
             for uid in active_uids:
-                fold = folds_by_uid[uid][fold_idx]
+                fold = folds_by_uid_id[uid][fold_id]
                 sub = series_frames[uid]
-                train_slice = sub.iloc[: fold.train_end]
+                train_slice = sub.iloc[fold.train_start : fold.train_end]
                 val_slice = sub.iloc[fold.val_start : fold.val_end]
                 pred = preds_map[uid].iloc[gap:].reset_index(drop=True)
                 y_train_raw = train_slice[target_col].to_numpy(dtype=float)
@@ -268,7 +270,7 @@ def _score_params(
     spec = resolve_model_variant(cfg, model_name, model_cls=model_cls)
     clean_trial_params = clean_model_params(params)
     mode = str(params.get("training_mode", spec.training_mode))
-    if mode in ("global", "hybrid"):
+    if mode in ("global", "hybrid", "similarity_global"):
         return _score_panel_params(model_cls, clean_trial_params, sample, model_cfg, ctx, tally)
 
     metric = model_cfg.backtest.decision_metric
@@ -394,14 +396,21 @@ def tune_model(
         )
 
     study.optimize(objective, n_trials=cfg.hpo.n_trials)
-    _log.info(
-        "hpo %s: best=%s (%s→%.4g over %d trials)",
-        model_name,
-        study.best_params,
-        metric,
-        study.best_value,
-        cfg.hpo.n_trials,
-    )
+    if not math.isfinite(study.best_value):
+        _log.warning(
+            "hpo %s: all %d trials scored non-finite; returning best sampled params",
+            model_name,
+            cfg.hpo.n_trials,
+        )
+    else:
+        _log.info(
+            "hpo %s: best=%s (%s→%.4g over %d trials)",
+            model_name,
+            study.best_params,
+            metric,
+            study.best_value,
+            cfg.hpo.n_trials,
+        )
     return {**authored, **study.best_params, **variant_pins}
 
 
@@ -426,7 +435,7 @@ def resolve_fleetwide(
 
 
 def _context(cfg: RunConfig) -> ModelContext:
-    """Build the per-run `ModelContext` (lazy import of the worker helper avoids a cycle)."""
-    from .worker import model_context as _model_context
+    """Build the per-run ``ModelContext`` from ``worker.cell_context`` (acyclic)."""
+    from .worker.cell_context import model_context as _model_context
 
     return _model_context(cfg)

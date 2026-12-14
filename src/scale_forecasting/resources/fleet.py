@@ -40,7 +40,9 @@ will not hold a task to, and `plan_fleet` sizes from the latter. See `_UNENFORCE
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from .catalog import (
@@ -400,7 +402,7 @@ def _bounds(slot: ResourceSlot, unit: UnitShape) -> dict[str, int]:
 #
 # Spark is absent from this map on purpose. A Spark executor running N concurrent tasks really is
 # bounded by its heap, so there the memory term decides something.
-_UNENFORCED_AXES: dict[str, frozenset[str]] = {"ray": frozenset({"memory"})}
+_UNENFORCED_AXES: Mapping[str, frozenset[str]] = MappingProxyType({"ray": frozenset({"memory"})})
 
 
 def enforced_bounds(slot: ResourceSlot, unit: UnitShape, runtime: str) -> dict[str, int]:

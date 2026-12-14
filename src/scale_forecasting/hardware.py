@@ -39,9 +39,17 @@ Public surface: ``PROVISIONED_HARDWARE_ENV``, ``HIDE_DEVICES_ENV``, ``add_hardwa
 
 from __future__ import annotations
 
+import contextvars
 import os
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
+
+from .errors import get_logger
+
+_log = get_logger(__name__)
+_in_driver_fit_scope: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_in_driver_fit_scope", default=False
+)
 
 if TYPE_CHECKING:
     import argparse
@@ -164,11 +172,9 @@ def hardware_args(hardware: str | None) -> list[str]:
 
 
 def provisioned_hardware() -> str | None:
-    """What this process was told it is running on: ``"gpu"``, or ``None`` when nothing said.
-
-    ``None`` is the honest answer for a local run, an SDK call and any job submitted before the
-    flag existed — not ``"cpu"``, which would claim knowledge nobody supplied.
-    """
+    """What this process was told it is running on: ``"gpu"``, or ``None`` when nothing said."""
+    if _in_driver_fit_scope.get():
+        return None
     return os.environ.get(PROVISIONED_HARDWARE_ENV) or None
 
 
@@ -236,30 +242,25 @@ def _probe_visible_device() -> tuple[str, str | None]:
         return ("cpu", None)
     try:
         import torch
-    except Exception:  # noqa: BLE001 - no tensor library is not an error, it is an answer
+    except ImportError:
+        return ("unknown", None)
+    except Exception as exc:  # noqa: BLE001 - broken torch install is not fatal
+        _log.debug("torch import failed during device probe: %r", exc)
         return ("unknown", None)
     try:
         if not torch.cuda.is_available():
             return ("cpu", None)
         return ("cuda", str(torch.cuda.get_device_name(0)))
-    except Exception:  # noqa: BLE001 - a broken CUDA build must not sink a cell
+    except Exception as exc:  # noqa: BLE001 - a broken CUDA build must not sink a cell
+        _log.debug("CUDA device probe failed: %r", exc)
         return ("unknown", None)
 
 
 @contextmanager
 def driver_fit_scope() -> Iterator[None]:
-    """Run a fit as if nothing were provisioned, then restore — for driver-side fits.
-
-    The sizing pre-pass fits on the *driver*: a Ray head node, a Spark driver, an Airflow worker.
-    None of them has an accelerator, and Lightning raises
-    ``MisconfigurationException: No supported gpu backend found!`` rather than degrading, so a
-    driver that inherited the job's ``gpu`` would sink every profiled GPU run before a single cell
-    ran. Restoring on exit matters for the same reason `profiling.measure._pinned_threads` restores
-    the thread pin: the driver goes on to do real work afterwards.
-    """
-    previous = os.environ.pop(PROVISIONED_HARDWARE_ENV, None)
+    """Run a fit as if nothing were provisioned, thread-safely via ContextVar."""
+    token = _in_driver_fit_scope.set(True)
     try:
         yield
     finally:
-        if previous is not None:
-            os.environ[PROVISIONED_HARDWARE_ENV] = previous
+        _in_driver_fit_scope.reset(token)

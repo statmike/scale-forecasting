@@ -11,6 +11,8 @@ grows by one line per model.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from ..errors import ModelError, get_logger
@@ -64,10 +66,12 @@ from .base_model import BaseModel
 _log = get_logger(__name__)
 
 # Clarity aliases mapping to their canonical registered base model names.
-_MODEL_ALIASES: dict[str, str] = {
-    "bq_timesfm": "timesfm",
-    "ridge_lags": "regression_lags",
-}
+_MODEL_ALIASES: Mapping[str, str] = MappingProxyType(
+    {
+        "bq_timesfm": "timesfm",
+        "ridge_lags": "regression_lags",
+    }
+)
 
 
 def base_model_name(name: str) -> str:
@@ -109,6 +113,14 @@ def list_models(
             continue
         out.append(name)
     return sorted(out)
+
+
+def list_monotonic_models(*, available_only: bool = False) -> list[str]:
+    """Return sorted registered model names supporting monotonic constraints."""
+    return list_models(
+        available_only=available_only,
+        supports_monotonic_constraints=True,
+    )
 
 
 def filter_available_models(models: Sequence[str]) -> list[str]:

@@ -18,15 +18,24 @@ is the bucket. Keeping the seam infra-agnostic is what lets all three share it.
 
 from __future__ import annotations
 
+import hashlib
 import json
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .config import RunConfig
+    from .config_schema import RunConfig
 
-# The repo's ``src/`` — the parent of this package, where the standalone launcher shim lives.
-_SRC_DIR = Path(__file__).resolve().parent.parent
+# Embedded top-level launcher shim for Dataproc Serverless / cluster jobs (P0-14 / P0-22).
+# Works identically from repo checkouts AND PyPI wheel installs where src/spark_main.py is absent.
+_SPARK_MAIN_SOURCE: str = (
+    '"""Standalone gs:// launcher shim for Dataproc Spark forecast jobs."""\n\n'
+    "from scale_forecasting.spark_entry import main\n\n"
+    'if __name__ == "__main__":\n'
+    "    main()\n"
+)
+_SPARK_MAIN_HASH: str = hashlib.md5(
+    _SPARK_MAIN_SOURCE.encode("utf-8"), usedforsecurity=False
+).hexdigest()[:8]
 
 
 def stage_config(cfg: RunConfig, run_id: str, code_bucket: str) -> str:
@@ -73,9 +82,8 @@ def stage_code(code_bucket: str) -> tuple[str, str]:
     pkg_name = f"runs/scale_forecasting-{code_hash}.zip"
     bucket.blob(pkg_name).upload_from_string(data, content_type="application/zip")
 
-    launcher_name = "runs/spark_main.py"
-    launcher_local = _SRC_DIR / "spark_main.py"
-    bucket.blob(launcher_name).upload_from_filename(str(launcher_local))
+    launcher_name = f"runs/spark_main-{_SPARK_MAIN_HASH}.py"
+    bucket.blob(launcher_name).upload_from_string(_SPARK_MAIN_SOURCE, content_type="text/x-python")
 
     return (
         f"gs://{code_bucket}/{pkg_name}",

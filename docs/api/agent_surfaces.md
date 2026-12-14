@@ -5,3 +5,5 @@ Single-source generator, drift checker, and local environment readiness probe fo
 See the [AI Agents, Portable Skills & Built-in MCP Server](../agent_and_mcp_guide.md) guide for setup instructions and architectural details.
 
 ::: scale_forecasting.agent_surfaces
+
+::: scale_forecasting.surfaces

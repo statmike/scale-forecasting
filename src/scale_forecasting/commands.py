@@ -172,7 +172,7 @@ def build_spark_commands(
         # The accelerator attachment and its knock-on sizing, from the same function `build_batch`
         # applies — ordered after the overlay and the executor cap for the same reason it is there,
         # since its memory/failure defaults read the values those two settled.
-        from .submit import apply_gpu_properties
+        from .spark_properties import apply_gpu_properties
 
         apply_gpu_properties(props, gpu_type=gpu_type, max_executors=max_executors)
     props.update(spark_executor_env(provisioned_hardware))

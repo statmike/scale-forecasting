@@ -46,7 +46,8 @@ def _to_epoch_seconds(val: object) -> float | None:
         try:
             res = ts_fn()
             return float(res) if isinstance(res, int | float) else None
-        except Exception:  # noqa: BLE001 - telemetry is best-effort, never fatal
+        except Exception as _exc:  # noqa: BLE001 - telemetry is best-effort, never fatal
+            _log.debug("Handled fallback exception in %s: %s", __name__, _exc)
             return None
     if isinstance(val, int | float):
         fval = float(val)
@@ -62,7 +63,8 @@ def _to_epoch_seconds(val: object) -> float | None:
                 if raw.replace(".", "", 1).isdigit()
                 else datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
             )
-        except Exception:  # noqa: BLE001 - malformed timestamp string degrades cleanly
+        except Exception as _exc:  # noqa: BLE001 - malformed timestamp string degrades cleanly
+            _log.debug("Handled fallback exception in %s: %s", __name__, _exc)
             return None
     return None
 
@@ -81,7 +83,8 @@ def _rfc3339_seconds(a: object, b: object) -> float | None:
         return None
     try:
         return round(max(0.0, eb - ea), 1)
-    except Exception:  # noqa: BLE001 - telemetry is best-effort, never fatal
+    except Exception as _exc:  # noqa: BLE001 - telemetry is best-effort, never fatal
+        _log.debug("Handled fallback exception in %s: %s", __name__, _exc)
         return None
 
 

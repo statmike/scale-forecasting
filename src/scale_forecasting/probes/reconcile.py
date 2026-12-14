@@ -20,7 +20,7 @@ cry wolf.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -44,7 +44,9 @@ from .vocabulary import (
     VERDICT_STALE_REGISTRY,
     VERDICT_TRUST_REGISTRY,
     VERDICT_UNKNOWN,
+    FamilyVerdict,
     ProbeHandle,
+    ProbeReport,
     ProbeResult,
 )
 from .vocabulary import (
@@ -55,7 +57,7 @@ from .vocabulary import (
 )
 
 if TYPE_CHECKING:
-    from ..review import FamilyProgress, RunProgress
+    from ..review.progress import FamilyProgress, RunProgress
     from ..settings import Settings
 
 
@@ -85,49 +87,6 @@ _STALEABLE = frozenset({_REGISTRY_RUNNING, _EMITTED})
 # the live native readings (`vocabulary.ProbeResult`, only for families that were escalated) into
 # one verdict per family. Pure and unit-tested per matrix row — the I/O caller (`probe_run`) does
 # the reads and calls the probes, then hands the assembled inputs here.
-
-
-@dataclass(frozen=True)
-class FamilyVerdict:
-    """The reconciled truth for one family: what the registry says vs. what the runtime says.
-
-    ``registry_status`` is the family's last-written job status; ``native_state`` / ``exists`` are
-    the live `vocabulary.ProbeResult` reading (``None`` for a family that wasn't escalated —
-    terminal or never launched). ``verdict`` is one of the ``VERDICT_*`` set and ``disagreement`` is
-    ``True`` only when the runtime contradicts the registry (a reader's "look here" flag).
-    ``n_done`` / ``n_expected`` are the family's landed-vs-expected cell counts (the artifact
-    evidence that splits a vanished job into ``LIKELY_COMPLETED`` vs. ``LOST``). ``detail`` is a
-    short human reason; ``telemetry`` carries anything the probe cheaply gathered.
-    """
-
-    family: str
-    runtime: str | None
-    registry_status: str | None
-    native_state: str | None
-    exists: bool | None
-    verdict: str
-    disagreement: bool
-    n_done: int
-    n_expected: int | None
-    detail: str
-    telemetry: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class ProbeReport:
-    """A run's reconciled snapshot: header status + one `FamilyVerdict` per family.
-
-    ``escalated`` is ``True`` when at least one family was probed against its runtime (``False`` for
-    a routine poll of an all-terminal run — the terminal short-circuit that keeps polling native-
-    call-free). ``disagreement`` is the run-wide roll-up: ``True`` when any family's runtime
-    contradicts its registry status.
-    """
-
-    run_id: str
-    status: str | None
-    escalated: bool
-    families: tuple[FamilyVerdict, ...]
-    disagreement: bool
 
 
 def _is_stale(fp: FamilyProgress, stale_after_s: float | None) -> bool:
@@ -506,7 +465,7 @@ def read_and_probe(
     from ..config import RunConfig
     from ..registry.jobs import read_run_jobs
     from ..registry.reads import read_progress, read_run_config, read_run_summary
-    from ..review import assemble_progress as _assemble_progress
+    from ..review.progress import assemble_progress as _assemble_progress
 
     summary = read_run_summary(run_id, settings=settings)
     raw = read_run_config(run_id, settings=settings)

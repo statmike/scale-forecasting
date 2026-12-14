@@ -15,6 +15,8 @@ the Ray/Spark extras — only the chosen runtime's path loads them.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol
 
 from .errors import ConfigError
@@ -494,14 +496,16 @@ class VertexAutoMLSubmitter:
 
 
 # Registered by cfg.python_runtime. A new runtime = one class + one entry here.
-_SUBMITTERS: dict[str, RuntimeSubmitter] = {
-    SparkSubmitter.name: SparkSubmitter(),
-    RaySubmitter.name: RaySubmitter(),
-    VertexSubmitter.name: VertexSubmitter(),
-    GceSubmitter.name: GceSubmitter(),
-    GkeSubmitter.name: GkeSubmitter(),
-    VertexAutoMLSubmitter.name: VertexAutoMLSubmitter(),
-}
+_SUBMITTERS: Mapping[str, RuntimeSubmitter] = MappingProxyType(
+    {
+        SparkSubmitter.name: SparkSubmitter(),
+        RaySubmitter.name: RaySubmitter(),
+        VertexSubmitter.name: VertexSubmitter(),
+        GceSubmitter.name: GceSubmitter(),
+        GkeSubmitter.name: GkeSubmitter(),
+        VertexAutoMLSubmitter.name: VertexAutoMLSubmitter(),
+    }
+)
 
 
 def get_submitter(python_runtime: str) -> RuntimeSubmitter:

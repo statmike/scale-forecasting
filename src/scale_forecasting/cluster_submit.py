@@ -372,12 +372,10 @@ def submit_cluster_job(
         # without one: the id is ours and we already know it, so there is no reason to return "".
         final_id = submitted_id or job_id or ""
         if wait and job_id is not None:
-            import contextlib
-
             from .registry.jobs import update_job
 
             exec_s = round(max(0.0, time.perf_counter() - t_job_start), 1)
-            with contextlib.suppress(Exception):
+            try:
                 update_job(
                     job_id,
                     settings=settings,
@@ -389,6 +387,8 @@ def submit_cluster_job(
                         }
                     },
                 )
+            except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+                _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
         if wait and state_name != "DONE":
             raise EngineError(
                 f"cluster job {final_id} terminal state {state_name}: {detail or '(no detail)'}"

@@ -12,30 +12,33 @@ reason: both tables' writers need them, so neither writer can own them.
 from __future__ import annotations
 
 import re
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
 # run_registry columns that may be set by write_header / update_header, with their BQ types.
-_HEADER_PARAM_TYPES: dict[str, str] = {
-    "run_id": "STRING",
-    "created_at": "TIMESTAMP",
-    "snapshot_millis": "INT64",
-    "user_id": "STRING",
-    "git_sha": "STRING",
-    "python_runtime": "STRING",
-    "bq_models": "ARRAY<STRING>",
-    "backtest_on": "BOOL",
-    "decision_metric": "STRING",
-    "ensemble_strategies": "ARRAY<STRING>",
-    "raw_config": "JSON",
-    "status": "STRING",
-    "n_series": "INT64",
-    "n_models": "INT64",
-    "runtime_seconds": "FLOAT64",
-    "job_telemetry": "JSON",
-}
+_HEADER_PARAM_TYPES: Mapping[str, str] = MappingProxyType(
+    {
+        "run_id": "STRING",
+        "created_at": "TIMESTAMP",
+        "snapshot_millis": "INT64",
+        "user_id": "STRING",
+        "git_sha": "STRING",
+        "python_runtime": "STRING",
+        "bq_models": "ARRAY<STRING>",
+        "backtest_on": "BOOL",
+        "decision_metric": "STRING",
+        "ensemble_strategies": "ARRAY<STRING>",
+        "raw_config": "JSON",
+        "status": "STRING",
+        "n_series": "INT64",
+        "n_models": "INT64",
+        "runtime_seconds": "FLOAT64",
+        "job_telemetry": "JSON",
+    }
+)
 
 
 def header_param(name: str, value: Any) -> Any:
@@ -50,29 +53,34 @@ def header_param(name: str, value: Any) -> Any:
 
 
 # run_jobs columns that may be set by write_job / update_job, with their BQ types.
-_JOB_PARAM_TYPES: dict[str, str] = {
-    "job_id": "STRING",
-    "run_id": "STRING",
-    "family": "STRING",
-    "attempt": "INT64",
-    "runtime": "STRING",
-    "spark_mode": "STRING",
-    "hardware": "STRING",
-    "gpu_type": "STRING",
-    "system_job_id": "STRING",
-    "status": "STRING",
-    "created_at": "TIMESTAMP",
-    "started_at": "TIMESTAMP",
-    "ended_at": "TIMESTAMP",
-    "runtime_seconds": "FLOAT64",
-    # Why a FAILED row failed, as a short machine-readable token (`capacity.CAPACITY_EXHAUSTED` is
-    # the first). A column rather than another JSON path because this is the field an operator
-    # filters a whole registry on — "show me every job that ran out of regions" has to be a WHERE
-    # clause, not something you need to know a JSON path to find. NULL for every other failure and
-    # for every row written before it existed.
-    "failure_reason": "STRING",
-    "job_telemetry": "JSON",
-}
+_JOB_PARAM_TYPES: Mapping[str, str] = MappingProxyType(
+    {
+        "job_id": "STRING",
+        "run_id": "STRING",
+        "family": "STRING",
+        "attempt": "INT64",
+        "runtime": "STRING",
+        "spark_mode": "STRING",
+        "hardware": "STRING",
+        "gpu_type": "STRING",
+        "system_job_id": "STRING",
+        "status": "STRING",
+        "created_at": "TIMESTAMP",
+        "started_at": "TIMESTAMP",
+        "ended_at": "TIMESTAMP",
+        "runtime_seconds": "FLOAT64",
+        # Why a FAILED row failed, as a short machine-readable token (`capacity.CAPACITY_EXHAUSTED`
+        # is
+        # the first). A column rather than another JSON path because this is the field an operator
+        # filters a whole registry on — "show me every job that ran out of regions" has to be a
+        # WHERE
+        # clause, not something you need to know a JSON path to find. NULL for every other failure
+        # and
+        # for every row written before it existed.
+        "failure_reason": "STRING",
+        "job_telemetry": "JSON",
+    }
+)
 
 
 def _job_param(name: str, value: Any) -> Any:

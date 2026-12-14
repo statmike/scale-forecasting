@@ -33,13 +33,15 @@ import numpy as np
 import pandas as pd
 
 from ..errors import ConfigError, ModelError
-from ..features import invert_transform
+from ..transforms import invert_transform
 from .base_model import DEFAULT_QUANTILES, BaseModel
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     import optuna
+
+_log = logging.getLogger(__name__)
 
 # Fixed symmetric quantile band fit via MQLoss; sigma is backed out for arbitrary predict quantiles.
 _BAND: tuple[float, float, float] = (0.1, 0.5, 0.9)
@@ -256,7 +258,8 @@ class NeuralForecastBaseModel(BaseModel):
                 self._fitted_device = "cpu"
                 return
             self._fitted_device = "cuda" if torch.cuda.is_available() else "cpu"
-        except Exception:  # noqa: BLE001
+        except Exception as _exc:  # noqa: BLE001
+            _log.debug("Handled fallback exception in %s: %s", __name__, _exc)
             self._fitted_device = None
 
     def fit(self, y: pd.Series, X: pd.DataFrame | None = None) -> None:
@@ -325,7 +328,10 @@ class NeuralForecastBaseModel(BaseModel):
         self, steps: int, full_exog: pd.DataFrame | None
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Predict ``steps`` forward from ``self._train_df``, rolling if ``steps > self._fit_h``."""
-        assert self._train_df is not None and self._nf is not None
+        if not (self._train_df is not None and self._nf is not None):
+            raise RuntimeError(
+                "Invariant failed: self._train_df is not None and self._nf is not None"
+            )
         hist_df = self._train_df.copy()
         cur_last = pd.Timestamp(hist_df["ds"].iloc[-1])
         alias = self._nf_model_name
@@ -380,7 +386,8 @@ class NeuralForecastBaseModel(BaseModel):
                     "y": chunk_mean,
                 }
                 for col in self._futr_cols:
-                    assert futr_df is not None
+                    if not (futr_df is not None):
+                        raise RuntimeError("Invariant failed: futr_df is not None")
                     next_rows[col] = futr_df[col].to_numpy(dtype=float)
                 for col in self._hist_cols:
                     next_rows[col] = np.full(self._fit_h, float(hist_df[col].iloc[-1]), dtype=float)

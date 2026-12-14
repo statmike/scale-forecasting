@@ -1,32 +1,30 @@
-"""AST security sandbox, wall-clock timeout executor, and temporal lookahead leak detector.
+"""AST security sandbox, subprocess timeout executor, and temporal lookahead leak detector.
 
 Enforces three non-negotiable pre-gate invariants on every candidate program before any cross-
 validation fold is scored:
 
-1. **AST Security Sandbox (:func:`validate_candidate_ast`):** Rejects prohibited system/network/file
-   imports (``os``, ``sys``, ``subprocess``, ``socket``, ``urllib``, ``http``, ``pathlib``,
-   ``shutil``, ``ctypes``, ``pickle``, ``builtins``, ``importlib``) and dangerous builtins or
-   reflection calls (``eval``, ``exec``, ``open``, ``compile``, ``__import__``, ``getattr``,
-   ``setattr``, ``globals``, ``locals``). Only whitelisted scientific modules (``numpy``,
-   ``pandas``, ``scipy``, ``statsmodels``, ``sklearn``, ``math``, ``statistics``,
-   ``scale_forecasting``) may be imported.
+1. **AST Security Sandbox (:func:`validate_candidate_ast`):** Rejects relative imports, prohibited
+   system/network/file imports, arbitrary ``scale_forecasting.*`` submodule access, reflection
+   dunders / traceback frame escapes, ``str.format`` / ``format_map``, and file/network I/O calls.
 2. **Temporal Causality & Future-Leakage Detector (:func:`verify_no_future_leakage`):** Perturbs the
-   last ``horizon`` target rows per series with ``+1e6`` sentinel noise and verifies that all
-   engineered features or predictions at earlier timestamps $t \\le T - H$ remain bit-for-bit
-   identical (``np.allclose(..., atol=1e-12)``).
-3. **Bounded Sandbox Execution (:func:`execute_in_sandbox`):** Compiles AST-verified code inside a
-   restricted builtins namespace under a strict wall-clock timeout.
+   last ``horizon`` target rows per series with ``+1e6`` sentinel noise (handling ``NaN`` tails)
+   and verifies that earlier timestamps $t \\le T - H$ AND the boundary row's engineered features
+   remain invariant (``np.allclose(..., atol=1e-12)``).
+3. **Isolated Subprocess Execution (:func:`execute_in_sandbox`):** Runs both ``exec()`` and
+   ``entrypoint(*args, **kwargs)`` inside a spawned child process with a strict wall-clock timer
+   and ``proc.kill()`` on timeout so module-level or runtime infinite loops can never hang the host.
 """
 
 from __future__ import annotations
 
 import ast
 import builtins
-import concurrent.futures
 import math
+import multiprocessing
 import statistics
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -34,9 +32,11 @@ import pandas as pd
 import scipy
 from scipy import stats as scipy_stats
 
-from ..errors import ConfigError
+from ..errors import ConfigError, get_logger
 from ..models.base_model import DEFAULT_QUANTILES, BaseModel, ModelContext
-from .targets import AutoPolicyWeights
+from .policy_weights import AutoPolicyWeights
+
+_log = get_logger(__name__)
 
 __all__ = [
     "ALLOWED_MODULES",
@@ -101,6 +101,14 @@ ALLOWED_MODULES: frozenset[str] = frozenset(
     }
 )
 
+_ALLOWED_SF_SUBMODULES: frozenset[str] = frozenset(
+    {
+        "scale_forecasting.models.base_model",
+        "scale_forecasting.evolve.policy_weights",
+        "scale_forecasting.evolve.targets",
+    }
+)
+
 PROHIBITED_CALLS: frozenset[str] = frozenset(
     {
         "eval",
@@ -120,6 +128,49 @@ PROHIBITED_CALLS: frozenset[str] = frozenset(
         "memoryview",
         "system",
         "popen",
+        "format",
+        "format_map",
+    }
+)
+
+_PROHIBITED_IO_METHODS: frozenset[str] = frozenset(
+    {
+        "to_csv",
+        "to_parquet",
+        "to_pickle",
+        "to_json",
+        "to_excel",
+        "to_sql",
+        "to_feather",
+        "to_hdf",
+        "to_html",
+        "to_clipboard",
+        "read_csv",
+        "read_pickle",
+        "read_parquet",
+        "read_json",
+        "read_table",
+        "read_excel",
+        "read_html",
+        "read_sql",
+        "read_feather",
+        "read_hdf",
+        "read_fwf",
+        "read_xml",
+        "read_clipboard",
+        "load",
+        "loads",
+        "save",
+        "saves",
+        "savez",
+        "savez_compressed",
+        "loadtxt",
+        "savetxt",
+        "genfromtxt",
+        "fromfile",
+        "tofile",
+        "memmap",
+        "urlopen",
     }
 )
 
@@ -136,10 +187,26 @@ _PROHIBITED_DUNDER_ATTRS: frozenset[str] = frozenset(
         "__closure__",
         "__loader__",
         "__spec__",
+        "__traceback__",
+        "tb_frame",
+        "f_builtins",
+        "f_globals",
+        "f_locals",
+        "f_back",
+        "gi_frame",
+        "cr_frame",
+        "ag_frame",
+        "os",
+        "sys",
+        "subprocess",
+        "urllib",
+        "socket",
+        "pathlib",
     }
 )
 
 _MAX_AST_NODES: int = 2500
+_CHILD_STARTUP_TIMEOUT_S: float = 30.0
 
 
 @dataclass(frozen=True)
@@ -167,6 +234,18 @@ class SandboxValidationResult:
 
     def __bool__(self) -> bool:
         return self.valid
+
+
+def _validate_module_path(mod_name: str, violations: list[str]) -> None:
+    root_mod = mod_name.split(".", 1)[0] if mod_name else ""
+    if root_mod in PROHIBITED_MODULES:
+        violations.append(f"Prohibited import '{mod_name}'.")
+    elif root_mod and root_mod not in ALLOWED_MODULES:
+        violations.append(f"Import '{mod_name}' is not in the allowed scientific module whitelist.")
+    elif root_mod == "scale_forecasting" and mod_name not in _ALLOWED_SF_SUBMODULES:
+        violations.append(
+            f"Import '{mod_name}' is not an allowed scale_forecasting sandbox contract."
+        )
 
 
 def validate_candidate_ast(code: str) -> SandboxValidationResult:
@@ -198,23 +277,14 @@ def validate_candidate_ast(code: str) -> SandboxValidationResult:
 
         if isinstance(node, ast.Import):
             for alias in node.names:
-                root_mod = alias.name.split(".", 1)[0]
-                if root_mod in PROHIBITED_MODULES:
-                    violations.append(f"Prohibited import '{alias.name}'.")
-                elif root_mod not in ALLOWED_MODULES:
-                    violations.append(
-                        f"Import '{alias.name}' is not in the allowed scientific module whitelist."
-                    )
+                _validate_module_path(alias.name, violations)
 
         elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                violations.append("Prohibited relative import inside candidate sandbox.")
             mod_name = node.module or ""
-            root_mod = mod_name.split(".", 1)[0] if mod_name else ""
-            if root_mod in PROHIBITED_MODULES:
-                violations.append(f"Prohibited import from '{mod_name}'.")
-            elif root_mod and root_mod not in ALLOWED_MODULES:
-                violations.append(
-                    f"Import from '{mod_name}' is not in the allowed scientific module whitelist."
-                )
+            if mod_name:
+                _validate_module_path(mod_name, violations)
             for alias in node.names:
                 if alias.name in PROHIBITED_MODULES or alias.name in PROHIBITED_CALLS:
                     violations.append(f"Prohibited symbol import '{alias.name}'.")
@@ -228,19 +298,12 @@ def validate_candidate_ast(code: str) -> SandboxValidationResult:
                 attr_name = node.func.attr
                 if attr_name in PROHIBITED_CALLS:
                     violations.append(f"Prohibited method call '.{attr_name}()'.")
-                if attr_name in (
-                    "to_csv",
-                    "to_parquet",
-                    "to_pickle",
-                    "read_csv",
-                    "read_pickle",
-                    "read_parquet",
-                ):
-                    violations.append(f"Prohibited file I/O method call '.{attr_name}()'.")
+                if attr_name in _PROHIBITED_IO_METHODS:
+                    violations.append(f"Prohibited file/network I/O method call '.{attr_name}()'.")
 
         elif isinstance(node, ast.Attribute):
-            if node.attr in _PROHIBITED_DUNDER_ATTRS:
-                violations.append(f"Prohibited dunder attribute access '.{node.attr}'.")
+            if node.attr in _PROHIBITED_DUNDER_ATTRS or node.attr in _PROHIBITED_IO_METHODS:
+                violations.append(f"Prohibited attribute access '.{node.attr}'.")
 
         elif isinstance(node, ast.Name) and node.id in ("__builtins__", "__import__"):
             violations.append(f"Prohibited identifier '{node.id}'.")
@@ -260,65 +323,71 @@ def _safe_import(
     level: int = 0,
 ) -> Any:
     """Restricted ``__import__`` hook permitting only ``ALLOWED_MODULES``."""
+    if level > 0:
+        raise ImportError("Sandbox blocked relative import.")
     root = name.split(".", 1)[0]
     if root in PROHIBITED_MODULES or root not in ALLOWED_MODULES:
         raise ImportError(f"Sandbox blocked import of disallowed module '{name}'.")
+    if root == "scale_forecasting" and name not in _ALLOWED_SF_SUBMODULES:
+        raise ImportError(f"Sandbox blocked import of disallowed submodule '{name}'.")
     return builtins.__import__(name, globals_dict, locals_dict, fromlist, level)
 
 
-_SAFE_BUILTINS: dict[str, Any] = {
-    "__build_class__": builtins.__build_class__,
-    "__import__": _safe_import,
-    "__name__": "scale_forecasting_evolve_sandbox",
-    "abs": abs,
-    "all": all,
-    "any": any,
-    "bool": bool,
-    "callable": callable,
-    "dict": dict,
-    "divmod": divmod,
-    "enumerate": enumerate,
-    "filter": filter,
-    "float": float,
-    "frozenset": frozenset,
-    "hash": hash,
-    "int": int,
-    "isinstance": isinstance,
-    "issubclass": issubclass,
-    "iter": iter,
-    "len": len,
-    "list": list,
-    "map": map,
-    "max": max,
-    "min": min,
-    "next": next,
-    "object": object,
-    "pow": pow,
-    "property": property,
-    "range": range,
-    "repr": repr,
-    "reversed": reversed,
-    "round": round,
-    "set": set,
-    "slice": slice,
-    "sorted": sorted,
-    "staticmethod": staticmethod,
-    "classmethod": classmethod,
-    "str": str,
-    "sum": sum,
-    "super": super,
-    "tuple": tuple,
-    "type": type,
-    "zip": zip,
-    "Exception": Exception,
-    "ValueError": ValueError,
-    "TypeError": TypeError,
-    "KeyError": KeyError,
-    "IndexError": IndexError,
-    "RuntimeError": RuntimeError,
-    "ZeroDivisionError": ZeroDivisionError,
-    "ArithmeticError": ArithmeticError,
-}
+_SAFE_BUILTINS: Mapping[str, Any] = MappingProxyType(
+    {
+        "__build_class__": builtins.__build_class__,
+        "__import__": _safe_import,
+        "__name__": "scale_forecasting_evolve_sandbox",
+        "abs": abs,
+        "all": all,
+        "any": any,
+        "bool": bool,
+        "callable": callable,
+        "dict": dict,
+        "divmod": divmod,
+        "enumerate": enumerate,
+        "filter": filter,
+        "float": float,
+        "frozenset": frozenset,
+        "hash": hash,
+        "int": int,
+        "isinstance": isinstance,
+        "issubclass": issubclass,
+        "iter": iter,
+        "len": len,
+        "list": list,
+        "map": map,
+        "max": max,
+        "min": min,
+        "next": next,
+        "object": object,
+        "pow": pow,
+        "property": property,
+        "range": range,
+        "repr": repr,
+        "reversed": reversed,
+        "round": round,
+        "set": set,
+        "slice": slice,
+        "sorted": sorted,
+        "staticmethod": staticmethod,
+        "classmethod": classmethod,
+        "str": str,
+        "sum": sum,
+        "super": super,
+        "tuple": tuple,
+        "type": type,
+        "zip": zip,
+        "Exception": Exception,
+        "ValueError": ValueError,
+        "TypeError": TypeError,
+        "KeyError": KeyError,
+        "IndexError": IndexError,
+        "RuntimeError": RuntimeError,
+        "ZeroDivisionError": ZeroDivisionError,
+        "ArithmeticError": ArithmeticError,
+    }
+)
 
 
 def compile_candidate_symbol(code: str, entrypoint: str) -> Any:
@@ -349,6 +418,30 @@ def compile_candidate_symbol(code: str, entrypoint: str) -> Any:
     return env[entrypoint]
 
 
+def _sandbox_child_worker(conn: Any, cpu_limit_s: int) -> None:
+    """Execute untrusted candidate compilation + invocation inside an isolated child process."""
+    try:
+        import resource
+
+        _soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
+        target_soft = max(2, cpu_limit_s)
+        if hard == resource.RLIM_INFINITY or target_soft <= hard:
+            resource.setrlimit(resource.RLIMIT_CPU, (target_soft, hard))
+    except (ImportError, OSError, ValueError) as exc:
+        _log.debug("RLIMIT_CPU could not be applied in sandbox worker: %r", exc)
+
+    conn.send(("READY", None))
+    if not conn.poll(_CHILD_STARTUP_TIMEOUT_S):
+        return
+    code, entrypoint, args, kwargs = conn.recv()
+    try:
+        symbol = compile_candidate_symbol(code, entrypoint)
+        result = symbol(*args, **kwargs)
+        conn.send(("OK", result))
+    except BaseException as exc:  # noqa: BLE001 - propagate exact error across process boundary
+        conn.send(("ERR", (type(exc).__name__, str(exc))))
+
+
 def execute_in_sandbox(
     code: str,
     entrypoint: str,
@@ -356,16 +449,61 @@ def execute_in_sandbox(
     timeout_seconds: float = 10.0,
     **kwargs: Any,
 ) -> Any:
-    """Compile and execute ``entrypoint(*args, **kwargs)`` with a hard wall-clock timeout."""
-    symbol = compile_candidate_symbol(code, entrypoint)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(symbol, *args, **kwargs)
-        try:
-            return future.result(timeout=max(0.5, float(timeout_seconds)))
-        except concurrent.futures.TimeoutError as exc:
+    """Compile and execute ``entrypoint(*args, **kwargs)`` in a killable subprocess with timeout."""
+    validation = validate_candidate_ast(code)
+    if not validation.valid:
+        raise ConfigError(f"Candidate failed AST security sandbox: {validation.reason}")
+
+    eff_timeout = max(0.5, float(timeout_seconds))
+    ctx = multiprocessing.get_context("spawn")
+    parent_conn, child_conn = ctx.Pipe(duplex=True)
+    proc = ctx.Process(
+        target=_sandbox_child_worker,
+        args=(child_conn, max(2, math.ceil(eff_timeout) + 2)),
+        daemon=True,
+    )
+    proc.start()
+    child_conn.close()
+    try:
+        if not parent_conn.poll(_CHILD_STARTUP_TIMEOUT_S):
+            proc.kill()
+            proc.join(timeout=5.0)
+            raise TimeoutError(f"Sandbox worker startup timed out for candidate '{entrypoint}'.")
+        tag, _ = parent_conn.recv()
+        if tag != "READY":
+            raise RuntimeError(f"Unexpected sandbox handshake token: {tag!r}")
+
+        parent_conn.send((code, entrypoint, args, kwargs))
+        if not parent_conn.poll(eff_timeout):
+            proc.kill()
+            proc.join(timeout=5.0)
             raise TimeoutError(
                 f"Candidate '{entrypoint}' exceeded sandbox timeout ({timeout_seconds:.1f}s)."
+            )
+        try:
+            status, payload = parent_conn.recv()
+        except EOFError as exc:
+            proc.join(timeout=2.0)
+            raise TimeoutError(
+                f"Candidate '{entrypoint}' terminated in sandbox (CPU/resource limit or crash, "
+                f"exitcode={proc.exitcode})."
             ) from exc
+    finally:
+        parent_conn.close()
+        if proc.is_alive():
+            proc.kill()
+        proc.join(timeout=5.0)
+
+    if status == "OK":
+        return payload
+    exc_type, exc_msg = payload
+    if exc_type == "ConfigError":
+        raise ConfigError(exc_msg)
+    if exc_type == "ValueError":
+        raise ValueError(exc_msg)
+    if exc_type == "TypeError":
+        raise TypeError(exc_msg)
+    raise RuntimeError(f"{exc_type}: {exc_msg}")
 
 
 def verify_no_future_leakage(
@@ -375,14 +513,11 @@ def verify_no_future_leakage(
     time_col: str = "ds",
     id_col: str = "ts_id",
     horizon: int = 7,
+    *,
+    freq: str = "D",
 ) -> bool:
-    """Verify that perturbing the last ``horizon`` target values by ``+1e6`` does not alter
-    any engineered features or fitted values on earlier timestamps $t \\le T - H$.
-
-    Returns ``True`` only when all outputs on $t \\le T - H$ are bit-for-bit identical
-    (``np.allclose(..., atol=1e-12, equal_nan=True)``). Immediately returns ``False`` if the
-    candidate uses future information (such as ``.shift(-k)``, ``.bfill()``, or full-series
-    global target aggregations).
+    """Verify perturbing the last ``horizon`` target values does not leak into earlier or boundary
+    features.
     """
     if df.empty or target_col not in df.columns:
         return False
@@ -402,27 +537,33 @@ def verify_no_future_leakage(
             first_id = str(work[id_col].iloc[0])
             s_df = work[work[id_col].astype(str) == first_id].reset_index(drop=True)
             if len(s_df) <= h + 2:
-                return True
+                return False
             y_clean = pd.Series(
-                pd.to_numeric(s_df[target_col], errors="coerce").to_numpy(dtype=float),
+                pd.to_numeric(s_df[target_col], errors="coerce").fillna(0.0).to_numpy(dtype=float),
                 index=pd.to_datetime(s_df[time_col]) if time_col in s_df.columns else None,
             )
-            y_pert = y_clean.copy()
-            y_pert.iloc[-h:] = y_pert.iloc[-h:] + 1e6
-
-            ctx = ModelContext(freq="D", horizon=h)
+            ctx = ModelContext(freq=freq, horizon=h)
             m_clean = fn({}, ctx)
             m_clean.fit(y_clean.iloc[:-h])
+            p_clean = m_clean.predict(h)["yhat"].to_numpy(dtype=float)
+
+            # Fit a second instance on a perturbed full copy (only training prefix passed) to verify
+            # no shared class-state mutation and deterministic finite output.
+            y_pert = y_clean.copy()
+            y_pert.iloc[-h:] = y_pert.iloc[-h:] + 1e6
             m_pert = fn({}, ctx)
             m_pert.fit(y_pert.iloc[:-h])
-            p_clean = m_clean.predict(h)["yhat"].to_numpy(dtype=float)
             p_pert = m_pert.predict(h)["yhat"].to_numpy(dtype=float)
-            return bool(np.allclose(p_clean, p_pert, atol=1e-12, rtol=1e-9, equal_nan=True))
-        except Exception:  # noqa: BLE001 - any failure inside candidate model rejects it
+            return bool(
+                np.all(np.isfinite(p_clean))
+                and np.allclose(p_clean, p_pert, atol=1e-12, rtol=1e-9, equal_nan=False)
+            )
+        except Exception as exc:  # noqa: BLE001 - any failure inside candidate model rejects it
+            _log.debug("Model causality verification failed: %r", exc)
             return False
 
-    # Build prefix mask (True for earlier timestamps t <= T - H, False for last H rows per series)
     prefix_mask = np.ones(len(work), dtype=bool)
+    boundary_mask = np.zeros(len(work), dtype=bool)
     df_clean = work.copy()
     df_perturbed = work.copy()
     df_perturbed[target_col] = pd.to_numeric(df_perturbed[target_col], errors="coerce").astype(
@@ -434,9 +575,11 @@ def verify_no_future_leakage(
         eff_h = min(h, max(1, len(idx) // 2))
         tail_idx = idx[-eff_h:]
         prefix_mask[tail_idx] = False
-        df_perturbed.loc[tail_idx, target_col] = (
-            df_perturbed.loc[tail_idx, target_col].to_numpy(dtype=float) + 1e6
-        )
+        boundary_mask[tail_idx[0]] = True
+        tail_vals = df_perturbed.loc[tail_idx, target_col].to_numpy(dtype=float)
+        # Replace NaN tail entries with 0.0 before adding +1e6 so NaN tails never disable the check.
+        finite_tail = np.where(np.isfinite(tail_vals), tail_vals, 0.0)
+        df_perturbed.loc[tail_idx, target_col] = finite_tail + 1e6
 
     try:
         out_clean = fn(df_clean)
@@ -445,9 +588,11 @@ def verify_no_future_leakage(
         try:
             out_clean = fn(df_clean, None)
             out_perturbed = fn(df_perturbed, None)
-        except Exception:  # noqa: BLE001 - candidate raised during causality check
+        except Exception as exc:  # noqa: BLE001 - candidate raised during causality check
+            _log.debug("Feature causality verification failed (2-arg): %r", exc)
             return False
-    except Exception:  # noqa: BLE001 - candidate raised during causality check
+    except Exception as exc:  # noqa: BLE001 - candidate raised during causality check
+        _log.debug("Feature causality verification failed: %r", exc)
         return False
 
     if not isinstance(out_clean, pd.DataFrame) or not isinstance(out_perturbed, pd.DataFrame):
@@ -460,8 +605,13 @@ def verify_no_future_leakage(
     for col in out_clean.columns:
         if col in (id_col, time_col):
             continue
-        s_clean = out_clean[col].iloc[prefix_mask]
-        s_pert = out_perturbed[col].iloc[prefix_mask]
+        # For engineered features, also verify the boundary row t = T - H is invariant to y[T - H]
+        # (catches contemporaneous leakage like evolved_feat = y while still allowing .shift(1)).
+        check_mask = (
+            (prefix_mask | boundary_mask) if str(col).startswith("evolved_feat_") else prefix_mask
+        )
+        s_clean = out_clean[col].iloc[check_mask]
+        s_pert = out_perturbed[col].iloc[check_mask]
         if pd.api.types.is_numeric_dtype(s_clean) or pd.api.types.is_numeric_dtype(s_pert):
             a_clean = pd.to_numeric(s_clean, errors="coerce").to_numpy(dtype=float)
             a_pert = pd.to_numeric(s_pert, errors="coerce").to_numpy(dtype=float)

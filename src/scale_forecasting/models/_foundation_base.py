@@ -28,7 +28,7 @@ import numpy as np
 import pandas as pd
 
 from ..errors import ConfigError, ModelError
-from ..features import invert_transform
+from ..transforms import invert_transform
 from .base_model import DEFAULT_QUANTILES, BaseModel, ModelContext
 
 if TYPE_CHECKING:
@@ -142,7 +142,8 @@ def _checkpoint_load_lock(cache_dir: str) -> Iterator[None]:
         import fcntl
 
         lock_file = open(lock_path, "a+", encoding="utf-8")  # noqa: SIM115
-    except Exception:  # noqa: BLE001 - fallback when fcntl or lock file is unavailable
+    except Exception as exc:  # noqa: BLE001 - fallback when fcntl or lock file is unavailable
+        _log.debug("Checkpoint file lock unavailable for %s: %r", cache_dir, exc)
         yield
         return
 
@@ -150,16 +151,18 @@ def _checkpoint_load_lock(cache_dir: str) -> Iterator[None]:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         yield
     finally:
-        with contextlib.suppress(Exception):
+        try:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-        with contextlib.suppress(Exception):
+        except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+            _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
+        try:
             lock_file.close()
+        except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+            _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
 
 
-# Apply environment guards at import time before upstream libraries initialize constants.
-_ensure_writable_hf_cache()
-if not _has_c_compiler():
-    os.environ.setdefault("TORCH_DISABLE_NATIVE_JIT", "1")
+# Environment guards are applied lazily inside get_or_load_foundation_pipeline() so importing
+# scale_forecasting.models never mutates os.environ or scans PATH on CPU/offline runs.
 
 
 def _release_accelerator_memory() -> None:

@@ -48,8 +48,8 @@ Public surface: ``cluster_resource_path``, ``cluster_labels``, ``list_clusters``
 from __future__ import annotations
 
 import re
+import sys
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from .capacity import (
@@ -61,13 +61,19 @@ from .capacity import (
     current_publisher,
 )
 from .capacity import walk as capacity_walk
+from .clusters.ray_spec import (
+    APP_LABEL,
+    RayCluster,
+    cluster_labels,
+)
+from .clusters.ray_spec import (
+    REGISTRY_LABEL_KEY as REGISTRY_LABEL_KEY,
+)
 from .engines import ray_io
 from .errors import get_logger
 from .ray_infra import RayInfra
 
 if TYPE_CHECKING:
-    from datetime import datetime
-
     from .config import RunConfig
     from .settings import Settings
 
@@ -243,45 +249,8 @@ def cluster_resource_path(settings: Settings, name: str, region: str | None = No
     return f"projects/{settings.project_id}/locations/{loc}/persistentResources/{name}"
 
 
-#: Label key/value that marks a cluster as this product's work, whoever deployed it.
-APP_LABEL = ("app", "scale-forecasting")
-#: Label key holding the registry a cluster's run belongs to. See `cluster_labels`.
-REGISTRY_LABEL_KEY = "registry"
-
-
-def cluster_labels(settings: Settings) -> dict[str, str]:
-    """The labels every cluster we create carries: what made it, and which registry it answers to.
-
-    The ``app`` label alone answers "did we build this?", which is enough to *find* our clusters but
-    not enough to safely delete one: two deployments sharing a project would each see the other's
-    clusters as unexplained. The ``registry`` label closes that — it names the dataset holding the
-    run rows that decide whether a cluster is still needed, so `ray_reaper` can leave anything
-    keyed to a different registry strictly alone. It is the same scoping argument that makes
-    `registry.ops.sweep_orphans` safe, applied to compute instead of storage.
-
-    Vertex label values are lowercase letters, digits, ``-`` and ``_`` only, so a dataset id is
-    lowercased and anything else folded to ``-`` (BigQuery permits uppercase; Vertex does not).
-    """
-    dataset = re.sub(r"[^a-z0-9_-]", "-", settings.registry_dataset_id.lower())[:63]
-    return {APP_LABEL[0]: APP_LABEL[1], REGISTRY_LABEL_KEY: dataset}
-
-
-@dataclass(frozen=True)
-class RayCluster:
-    """One of our Vertex Ray clusters as a plain value — enough to judge it without re-reading it.
-
-    ``name`` is the resource id (the last path segment), which is the *cluster name* the product
-    chose, not Vertex's optional ``display_name``. ``create_time`` is timezone-aware, or ``None``
-    if Vertex returned a resource without one; `ray_reaper` treats a missing time as "cannot age
-    this, leave it alone" rather than as age zero.
-    """
-
-    name: str
-    region: str
-    resource_name: str
-    state: str
-    labels: dict[str, str]
-    create_time: datetime | None
+# APP_LABEL, REGISTRY_LABEL_KEY, cluster_labels, and RayCluster are defined in
+# ``clusters.ray_spec`` and re-exported here for backward compatibility.
 
 
 def list_clusters(
@@ -423,12 +392,15 @@ def _apply_quota_preflight(
     diagnostic that can block a launch is worse than no diagnostic. The zero elapsed time on the
     recorded attempts is deliberate and honest: nothing was spent establishing them.
     """
-    from . import quota
+    from .quota.demands import apply_to_ray_plan, preflight_ray
+    from .quota.reconcile import regions_without_attachment
 
     # getattr, not attribute access: the preflight is a diagnostic layered over the launch path and
     # must degrade to "I know nothing" rather than raise on an infra object it did not expect.
     attachment = getattr(infra, "network_attachment", None)
-    unreachable = quota.regions_without_attachment(attachment, regions)
+    quota_pkg = sys.modules.get("scale_forecasting.quota")
+    regions_fn = getattr(quota_pkg, "regions_without_attachment", regions_without_attachment)
+    unreachable = regions_fn(attachment, regions)
     for region, reason in unreachable.items():
         _log.warning("preflight rules out %s without attempting a create: %s", region, reason)
         ledger.record(region, HARD_CEILING, f"preflight: {reason}", 0.0)
@@ -436,8 +408,9 @@ def _apply_quota_preflight(
     if not candidates:
         return {}
 
+    preflight_fn = getattr(quota_pkg, "preflight_ray", preflight_ray)
     try:
-        preflights = quota.preflight_ray(plan, candidates, settings.project_id)
+        preflights = preflight_fn(plan, candidates, settings.project_id)
     except Exception as exc:  # noqa: BLE001 - a diagnostic must never sink a launch
         _log.debug("quota preflight unavailable (non-fatal): %r", exc)
         return {}
@@ -455,7 +428,7 @@ def _apply_quota_preflight(
             )
             ledger.record(region, HARD_CEILING, f"quota preflight: {preflight.block_reason}", 0.0)
             continue
-        plans[region] = quota.apply_to_ray_plan(plan, preflight)
+        plans[region] = apply_to_ray_plan(plan, preflight)
     return plans
 
 
@@ -479,6 +452,7 @@ def _create_cluster_across_regions(
     ledger: CapacityLedger | None = None,
     on_state: Callable[[CapacityLedger], None] | None = None,
     preflight: bool = True,
+    on_before_create: Any = None,
 ) -> tuple[str, str]:  # pragma: no cover - orchestrates live Vertex I/O; @gpu smoke exercises it
     """Create the cluster, walking ``regions`` until one can provision it.
 
@@ -504,14 +478,8 @@ def _create_cluster_across_regions(
     ``on_state`` publishes ``AWAITING_CAPACITY`` while the walk is still running, defaulting to
     whatever `capacity.publishing_to` installed for this family (`job_launch` does).
     """
-    from .ray_reaper import sweep_on_launch
-
-    # Before adding a cluster, take back the ones a killed launcher left behind. This is as close to
-    # an always-on ceiling as Vertex allows (`ray_reaper.sweep_on_launch` explains why there is no
-    # TTL to set instead), and the moment it matters most: a leaked cluster is holding the regional
-    # quota the create below is about to ask for. Best effort by construction — it swallows its own
-    # failures — and it cannot see a reuse target, because reuse never reaches this function.
-    sweep_on_launch(settings, regions)
+    if on_before_create is not None:
+        on_before_create(settings, regions)
     ledger = ledger if ledger is not None else CapacityLedger(service="ray")
     plans = _apply_quota_preflight(plan, infra, settings, regions, ledger) if preflight else {}
     live = [region for region in regions if region not in ledger.dead_candidates]
@@ -689,6 +657,7 @@ def provision_shared_cluster(
     gpu_type: str | None = None,
     settings: Settings | None = None,
     infra: RayInfra | None = None,
+    on_before_create: Any = None,
 ) -> tuple[str, str]:  # pragma: no cover - live Vertex I/O, exercised by the @gpu smoke
     """Create one shared ephemeral Ray cluster for a run's Ray families; return ``(name, region)``.
 
@@ -737,6 +706,7 @@ def provision_shared_cluster(
         regions,
         policy=cfg.compute.capacity.policy_for("ray"),
         preflight=cfg.compute.capacity.preflight,
+        on_before_create=on_before_create,
     )
     return plan.cluster_name, region
 

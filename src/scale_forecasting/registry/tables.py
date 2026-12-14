@@ -72,8 +72,6 @@ def ensure_tables(
     signature symmetry with the other writers but is unused — the schema is fixed, not
     config-driven. Raises `RegistryError` on a DDL failure.
     """
-    from google.cloud import bigquery
-
     from ..errors import RegistryError
     from .ddl import (
         REGISTRY_TABLE_NAMES,
@@ -93,7 +91,7 @@ def ensure_tables(
         warehouse_uri=resolved.warehouse_uri,
         source_dataset=resolved.dataset_ref,
     )
-    client = bigquery.Client(project=resolved.project_id)
+    client = bigquery_client(resolved.project_id)
     for name, statement in ddl.items():
         try:
             client.query(statement).result()
@@ -141,15 +139,13 @@ def ensure_views(
     for the resolved dataset and executes each. Called by `ensure_tables`; safe to call on its
     own to refresh view definitions after a change. Raises `RegistryError` on failure.
     """
-    from google.cloud import bigquery
-
     from ..errors import RegistryError
     from .metadata import sync_existing_descriptions
     from .views import VIEW_NAMES, render_create_views
 
     resolved = resolve_settings(settings)
     views = render_create_views(resolved.registry_dataset_ref)
-    client = bigquery.Client(project=resolved.project_id)
+    client = bigquery_client(resolved.project_id)
     for name, statement in views.items():
         try:
             client.query(statement).result()

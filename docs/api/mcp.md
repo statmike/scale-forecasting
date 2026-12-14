@@ -5,3 +5,5 @@ Built-in, zero-extra JSON-RPC 2.0 Model Context Protocol (MCP) server over `stdi
 See the [AI Agents, Portable Skills & Built-in MCP Server](../agent_and_mcp_guide.md) guide for client configuration and tool examples.
 
 ::: scale_forecasting.mcp
+
+::: scale_forecasting.mcp_server

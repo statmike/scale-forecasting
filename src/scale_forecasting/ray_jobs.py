@@ -27,6 +27,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable, Sequence
+from types import MappingProxyType
 from typing import Any
 
 from .errors import JobIdTaken, get_logger
@@ -89,12 +90,15 @@ _POLL_FAULT_TRANSPORT = "transport"
 # Shaped like the SDK's own ``_raise_error`` rendering, because the classifiers read the *string*:
 # a message that failed to match would inject an *unrecoverable* fault and kill the run it rode in
 # on. `test_every_armed_fault_is_one_the_poll_forgives` is what keeps these two facts together.
-_POLL_FAULT_MESSAGES = {
-    _POLL_FAULT_AUTH: "Request failed with status code 401: Unauthorized (SF_RAY_POLL_FAULT)",
-    _POLL_FAULT_TRANSPORT: (
-        "Request failed with status code 503: Service Temporarily Unavailable (SF_RAY_POLL_FAULT)"
-    ),
-}
+_POLL_FAULT_MESSAGES = MappingProxyType(
+    {
+        _POLL_FAULT_AUTH: "Request failed with status code 401: Unauthorized (SF_RAY_POLL_FAULT)",
+        _POLL_FAULT_TRANSPORT: (
+            "Request failed with status code 503: Service Temporarily Unavailable "
+            "(SF_RAY_POLL_FAULT)"
+        ),
+    }
+)
 
 
 def _is_submission_id_taken_error(exc: Exception) -> bool:
@@ -120,6 +124,8 @@ def _is_dashboard_warmup_error(exc: Exception) -> bool:
     """
     low = str(exc).lower()
     transient_markers = (
+        " 429",
+        " 500",
         " 502",
         " 503",
         " 504",
@@ -130,6 +136,10 @@ def _is_dashboard_warmup_error(exc: Exception) -> bool:
         "connection",
         "temporarily unavailable",
         "max retries",
+        "ssleoferror",
+        "unexpected_eof_while_reading",
+        "brokenpipeerror",
+        "remotedisconnected",
     )
     return any(marker in low for marker in transient_markers)
 
@@ -341,7 +351,8 @@ def _connect_job_client(
             )
         _log.info("retrying Ray dashboard connect in %ds", _DASHBOARD_CONNECT_BACKOFF_SECONDS)
         time.sleep(_DASHBOARD_CONNECT_BACKOFF_SECONDS)
-    assert last_exc is not None
+    if not (last_exc is not None):
+        raise RuntimeError("Invariant failed: last_exc is not None")
     raise last_exc
 
 

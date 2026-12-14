@@ -26,8 +26,10 @@ are pinned here so the specs and their tests stay deterministic.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from datetime import timedelta
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from .batch_infra import BatchInfra
@@ -91,18 +93,22 @@ _DEFAULT_WORKER_MACHINE = f"{_AUTO_MACHINE_FAMILY}-standard-{_WORKER_CORES}"
 # GPU worker machine + Vertex/Compute accelerator enum per short gpu_type. A T4 is an add-on card on
 # an n1 worker; an L4 is bundled into a g2 machine. (Both still declare an AcceleratorConfig so
 # Dataproc exposes the device to Spark.)
-_GPU_WORKER_MACHINE = {
-    "T4": "n1-standard-8",
-    "L4": "g2-standard-8",
-    "A100": "a2-highgpu-1g",
-    "A100_80GB": "a2-ultragpu-1g",
-}
-_GPU_ACCELERATOR_TYPE = {
-    "T4": "nvidia-tesla-t4",
-    "L4": "nvidia-l4",
-    "A100": "nvidia-tesla-a100",
-    "A100_80GB": "nvidia-a100-80gb",
-}
+_GPU_WORKER_MACHINE = MappingProxyType(
+    {
+        "T4": "n1-standard-8",
+        "L4": "g2-standard-8",
+        "A100": "a2-highgpu-1g",
+        "A100_80GB": "a2-ultragpu-1g",
+    }
+)
+_GPU_ACCELERATOR_TYPE = MappingProxyType(
+    {
+        "T4": "nvidia-tesla-t4",
+        "L4": "nvidia-l4",
+        "A100": "nvidia-tesla-a100",
+        "A100_80GB": "nvidia-a100-80gb",
+    }
+)
 
 # The stock Dataproc GPU-driver install action — installs the NVIDIA driver on each node at create,
 # so the executor's Python worker can use the GPU for the torch fit inside the pandas UDF.
@@ -634,7 +640,10 @@ def _apply_quota_preflight(
     Degrades to "everything as planned" if the read fails. A diagnostic that can block a launch is
     worse than no diagnostic.
     """
-    from . import quota
+    from .quota.demands import clamp_worker_count, preflight_cluster
+
+    _quota_mod = sys.modules.get("scale_forecasting.quota")
+    eff_preflight = getattr(_quota_mod, "preflight_cluster", preflight_cluster)
 
     hardware = build_kwargs.get("hardware", "cpu")
     gpu_type = build_kwargs.get("gpu_type")
@@ -643,7 +652,7 @@ def _apply_quota_preflight(
     regions = list(dict.fromkeys(cand.region for cand in candidates))
 
     try:
-        preflights = quota.preflight_cluster(
+        preflights = eff_preflight(
             regions,
             project_id,
             master_machine_type=master_machine_type(machine_family),
@@ -671,7 +680,7 @@ def _apply_quota_preflight(
             )
             blocked.add(region)
             continue
-        granted[region] = quota.clamp_worker_count(workers, preflight)
+        granted[region] = clamp_worker_count(workers, preflight)
 
     for cand in candidates:
         if cand.region in blocked:

@@ -88,7 +88,7 @@ erDiagram
 
 ### 3. Queries & Operator Maintenance
 - **[`reads.py`](./reads.py):** Read queries backing the SDK, ensembler, and run reviewer (`run_exists`, `read_run_config`, `read_progress`, `read_metric_aggregates`, `read_cell_metrics`, `read_feature_attributions`, `fetch_oof_and_forecasts`, `fetch_completed_cells`).
-- **[`ops.py`](./ops.py):** Implements the 8 operator maintenance verbs (exposed via `python -m scale_forecasting.registry.ops <verb>` and the `Registry` SDK class in [`sdk.py`](../sdk.py)):
+- **[`ops.py`](./ops.py):** Implements the 8 operator maintenance verbs (exposed via `python -m scale_forecasting.registry.ops <verb>` and the `Registry` SDK class in [`sdk.py`](../sdk/__init__.py)):
   - `init`: Ensure all registry tables and analyst views exist.
   - `doctor`: Read-only health check reporting table row counts, runs stuck at `RUNNING`, and orphaned GCS/BQML artifacts.
   - `close-runs`: Roll terminal `run_jobs` rows up against the run's planned DAG to close abandoned `RUNNING`/`STAGED` headers (`preview=True` by default).

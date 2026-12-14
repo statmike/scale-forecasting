@@ -8,3 +8,5 @@ flowchart TD
 ```
 
 ::: scale_forecasting.scenario_optimizer
+
+::: scale_forecasting.scenario_optimization

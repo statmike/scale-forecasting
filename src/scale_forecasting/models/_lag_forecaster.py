@@ -11,6 +11,7 @@ Not a public API: the leading underscore marks it internal to ``models``.
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
@@ -19,6 +20,8 @@ import numpy as np
 import pandas as pd
 
 from ..errors import ModelError
+
+_log = logging.getLogger(__name__)
 
 
 class SupportsPredict(Protocol):
@@ -320,7 +323,8 @@ def _step_shap_or_linear_contribs(
                 else np.full(d, delta / max(1, d), dtype=float)
             )
             base_val = float(baseline_score)
-    except Exception:  # noqa: BLE001 - explainability is best-effort
+    except Exception as _exc:  # noqa: BLE001 - explainability is best-effort
+        _log.debug("Handled fallback exception in %s: %s", __name__, _exc)
         return None
 
     if contribs is None or base_val is None or not math.isfinite(base_val):

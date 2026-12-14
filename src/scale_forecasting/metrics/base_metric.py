@@ -112,14 +112,20 @@ class MetricContext:
         if yt.size == 0:
             raise ValueError("y_true is empty")
         err = yh - yt
+        lo_arr = None if lower is None else np.asarray(lower, dtype=float)
+        hi_arr = None if upper is None else np.asarray(upper, dtype=float)
+        if lo_arr is not None and lo_arr.shape != yt.shape:
+            raise ValueError(f"y_true and lower shape mismatch: {yt.shape} vs {lo_arr.shape}")
+        if hi_arr is not None and hi_arr.shape != yt.shape:
+            raise ValueError(f"y_true and upper shape mismatch: {yt.shape} vs {hi_arr.shape}")
         return cls(
             y_true=yt,
             yhat=yh,
             err=err,
             abs_err=np.abs(err),
             y_train=None if y_train is None else np.asarray(y_train, dtype=float),
-            lower=None if lower is None else np.asarray(lower, dtype=float),
-            upper=None if upper is None else np.asarray(upper, dtype=float),
+            lower=lo_arr,
+            upper=hi_arr,
             seasonal_period=seasonal_period,
         )
 

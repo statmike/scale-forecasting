@@ -290,7 +290,6 @@ def _chunk_rows(serialized: list[bytes]) -> list[list[bytes]]:
 
 def _decode_proto_rows(proto_descriptor: Any, serialized: list[bytes]) -> list[dict[str, Any]]:
     """Decode serialized protobuf rows back into JSON-loadable dicts for batch-load fallback."""
-    import contextlib
     import json
 
     from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
@@ -313,8 +312,10 @@ def _decode_proto_rows(proto_descriptor: Any, serialized: list[bytes]) -> list[d
         for field_desc, val in msg.ListFields():
             col = field_desc.name
             if col in _JSON_COLUMNS and isinstance(val, str) and val:
-                with contextlib.suppress(Exception):
+                try:
                     val = json.loads(val)
+                except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+                    _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
             d[col] = val
         out.append(d)
     return out

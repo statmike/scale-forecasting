@@ -8,3 +8,5 @@ flowchart TD
 ```
 
 ::: scale_forecasting.inventory_optimizer
+
+::: scale_forecasting.inventory

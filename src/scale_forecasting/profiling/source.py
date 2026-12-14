@@ -23,6 +23,7 @@ chain and the whole pre-pass are exercised offline against deterministic stand-i
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -249,11 +250,12 @@ def _measured_at(rows: Iterable[Mapping[str, Any]]) -> str | None:
     return max(stamps) if stamps else None
 
 
-# Resolved profiles, keyed by what determines them. Sizing is consulted once per family job — four
-# jobs on one submit host is four identical BigQuery round-trips otherwise, and (worse) an `auto`
-# that re-discovers between them could hand two jobs of the same run different fleets. Process-local
-# and bounded by the handful of distinct keys a run produces; nothing here outlives the process.
-_RESOLVED: dict[tuple[Any, ...], ComputeProfile | None] = {}
+# Resolved profiles, keyed by what determines them (including project & registry dataset).
+# Sizing is consulted once per family job — four jobs on one submit host is four identical BigQuery
+# round-trips otherwise, and an `auto` that re-discovers between them could hand two jobs of the
+# same run different fleets. Process-local and lock-guarded.
+_resolved_cache: dict[tuple[Any, ...], ComputeProfile | None] = {}
+_resolved_cache_lock = threading.Lock()
 
 
 def profile_for_run(cfg: RunConfig, *, settings: Settings | None = None) -> ComputeProfile | None:
@@ -273,6 +275,8 @@ def profile_for_run(cfg: RunConfig, *, settings: Settings | None = None) -> Comp
 
     signature = signature_from_config(cfg)
     key = (
+        getattr(settings, "project_id", None) if settings is not None else None,
+        getattr(settings, "registry_dataset_ref", None) if settings is not None else None,
         profile_cfg.source,
         signature.source_table,
         signature.freq,
@@ -281,8 +285,9 @@ def profile_for_run(cfg: RunConfig, *, settings: Settings | None = None) -> Comp
         profile_cfg.memory_margin,
         profile_cfg.time_margin,
     )
-    if key in _RESOLVED:
-        return _RESOLVED[key]
+    with _resolved_cache_lock:
+        if key in _resolved_cache:
+            return _resolved_cache[key]
 
     from ..registry.harvest import discover_harvest_run, read_compute_harvest
 
@@ -308,7 +313,8 @@ def profile_for_run(cfg: RunConfig, *, settings: Settings | None = None) -> Comp
             resolved.provenance.run_id,
             resolved.provenance.measured_at,
         )
-    _RESOLVED[key] = resolved
+    with _resolved_cache_lock:
+        _resolved_cache[key] = resolved
     return resolved
 
 
@@ -342,7 +348,8 @@ def _profilable_models(models: Sequence[str]) -> list[str]:
         try:
             if get_model(name).runtime != "bigquery":
                 keep.append(name)
-        except Exception:  # noqa: BLE001 - a name we cannot resolve is simply not profilable
+        except Exception as _exc:  # noqa: BLE001 - a name we cannot resolve is simply not profilable
+            _log.debug("Handled fallback exception in %s: %s", __name__, _exc)
             continue
     return keep
 

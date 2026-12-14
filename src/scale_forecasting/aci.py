@@ -31,7 +31,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
-from .calibration import (
+from .calibration_primitives import (
     MIN_RESIDUALS_TOTAL,
     Calibration,
     StepCalibration,
@@ -42,7 +42,7 @@ from .calibration import (
 from .models.base_model import DEFAULT_QUANTILES
 
 if TYPE_CHECKING:
-    from .config import CalibrationMethod
+    from .config_literals import CalibrationMethod
 
 _ALPHA_MIN = 0.005
 _ALPHA_MAX = 0.995
@@ -173,7 +173,7 @@ def _run_single_series_aci(
     alpha_traj = np.zeros(n, dtype=float)
     err_traj = np.zeros(n, dtype=int)
     vol_scale_arr = np.ones(n, dtype=float)
-    static_cov_Point = np.zeros(n, dtype=int)
+    static_cov_point = np.zeros(n, dtype=int)
     aci_cov_point = np.zeros(n, dtype=int)
     drift_flags = np.zeros(n, dtype=bool)
 
@@ -238,10 +238,10 @@ def _run_single_series_aci(
                 # Unnormalized online ACI: recent sliding window empirical quantile + tail expansion
                 recent_window = avail_errs[-min(avail_errs.size, 15) :]
                 emp_q = float(np.quantile(recent_window, min(q_level_eff, 0.98)))
-                recent_med = float(np.mean(recent_window[-min(recent_window.size, 5) :]))
+                recent_mean = float(np.mean(recent_window[-min(recent_window.size, 5) :]))
                 aci_hw = max(
                     emp_q * z_ratio,
-                    recent_med * float(norm.ppf(1.0 - 0.5 * alpha_curr)),
+                    recent_mean * float(norm.ppf(1.0 - 0.5 * alpha_curr)),
                 )
         else:
             aci_hw = base_half_width * vol_mult * z_ratio
@@ -256,7 +256,7 @@ def _run_single_series_aci(
         else:
             s_cov = 1
             a_cov = 1
-        static_cov_Point[t] = s_cov
+        static_cov_point[t] = s_cov
         aci_cov_point[t] = a_cov
         err_traj[t] = 1 - a_cov
 
@@ -290,7 +290,7 @@ def _run_single_series_aci(
 
     # Cumulative / rolling coverage
     rolling_static = (
-        pd.Series(static_cov_Point, dtype=float)
+        pd.Series(static_cov_point, dtype=float)
         .expanding(min_periods=1)
         .mean()
         .to_numpy(dtype=float)
@@ -328,9 +328,9 @@ def _run_single_series_aci(
             "upper_split": static_upper,
             "lower_aci": aci_lower,
             "upper_aci": aci_upper,
-            "static_covered": static_cov_Point.astype(bool),
+            "static_covered": static_cov_point.astype(bool),
             "aci_covered": aci_cov_point.astype(bool),
-            "covered_split": static_cov_Point.astype(bool),
+            "covered_split": static_cov_point.astype(bool),
             "covered_aci": aci_cov_point.astype(bool),
             "static_coverage": rolling_static,
             "aci_coverage": rolling_aci,
@@ -357,7 +357,7 @@ def _run_single_series_aci(
         target_alpha=alpha_target,
         gamma=gamma_val,
         terminal_alpha=round(float(terminal_alpha), 6),
-        empirical_coverage_split=round(float(np.mean(static_cov_Point)), 6),
+        empirical_coverage_split=round(float(np.mean(static_cov_point)), 6),
         empirical_coverage_aci=round(float(np.mean(aci_cov_point)), 6),
         mean_width_split=round(float(np.mean(static_width)), 6),
         mean_width_aci=round(float(np.mean(aci_width)), 6),

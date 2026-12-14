@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping
+from types import MappingProxyType
 
 # --- fallbacks: what a slot is worth when nothing measured it ------------------
 
@@ -92,22 +94,24 @@ def device_floor_fraction(schedulable_cores: int, accelerators: int) -> float:
 # the only handle we have. Values are the published GCE ratios; the *class* is what
 # carries them (a "highmem" node holds roughly seven times the cells of a "highcpu" one at
 # the same core count, which is the whole reason this is a table and not a constant).
-_MEMORY_PER_CORE_GIB = {
-    "n1-standard": 3.75,
-    "n1-highmem": 6.5,
-    "n1-highcpu": 0.9,
-    "n2-standard": 4.0,
-    "n2-highmem": 8.0,
-    "n2-highcpu": 1.0,
-    "n2d-standard": 4.0,
-    "n2d-highmem": 8.0,
-    "n2d-highcpu": 1.0,
-    "e2-standard": 4.0,
-    "e2-highmem": 8.0,
-    "e2-highcpu": 1.0,
-    "c2-standard": 4.0,
-    "g2-standard": 4.0,  # L4 machines; the card is bundled into the machine type
-}
+_MEMORY_PER_CORE_GIB = MappingProxyType(
+    {
+        "n1-standard": 3.75,
+        "n1-highmem": 6.5,
+        "n1-highcpu": 0.9,
+        "n2-standard": 4.0,
+        "n2-highmem": 8.0,
+        "n2-highcpu": 1.0,
+        "n2d-standard": 4.0,
+        "n2d-highmem": 8.0,
+        "n2d-highcpu": 1.0,
+        "e2-standard": 4.0,
+        "e2-highmem": 8.0,
+        "e2-highcpu": 1.0,
+        "c2-standard": 4.0,
+        "g2-standard": 4.0,  # L4 machines; the card is bundled into the machine type
+    }
+)
 
 # Unrecognised machine type → assume the smallest *standard* ratio. Same asymmetry as
 # ``ray_io._DEFAULT_DEVICE_MEMORY_BYTES``: guessing low under-packs the node (we pay for
@@ -128,17 +132,19 @@ _MACHINE_TYPE_RE = r"^([a-z0-9]+-[a-z]+)-(\d+)$"
 
 # Fixed ``(vcpus, memory_gib)`` for accelerator-optimized machine shapes whose suffix encodes
 # GPU count (``-1g``, ``-2g``, ...) rather than vCPU count.
-_FIXED_MACHINE_SHAPES: dict[str, tuple[int, int]] = {
-    "a2-highgpu-1g": (12, 85),
-    "a2-highgpu-2g": (24, 170),
-    "a2-highgpu-4g": (48, 340),
-    "a2-highgpu-8g": (96, 680),
-    "a2-megagpu-16g": (96, 1360),
-    "a2-ultragpu-1g": (12, 170),
-    "a2-ultragpu-2g": (24, 340),
-    "a2-ultragpu-4g": (48, 680),
-    "a2-ultragpu-8g": (96, 1360),
-}
+_FIXED_MACHINE_SHAPES: Mapping[str, tuple[int, int]] = MappingProxyType(
+    {
+        "a2-highgpu-1g": (12, 85),
+        "a2-highgpu-2g": (24, 170),
+        "a2-highgpu-4g": (48, 340),
+        "a2-highgpu-8g": (96, 680),
+        "a2-megagpu-16g": (96, 1360),
+        "a2-ultragpu-1g": (12, 170),
+        "a2-ultragpu-2g": (24, 340),
+        "a2-ultragpu-4g": (48, 680),
+        "a2-ultragpu-8g": (96, 1360),
+    }
+)
 
 # Share of a node's RAM that is actually schedulable. Ray reserves ~30% of available
 # memory for the plasma object store by default and subtracts it from the node's ``memory``

@@ -19,19 +19,26 @@ Public surface: ``SUPPORTED_FREQS``, ``seasonal_period``, ``periods_per_year``,
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from types import MappingProxyType
+
 # Steps in one dominant seasonal cycle, per frequency (the SARIMA "m", STL period, …).
 # Weekly-for-daily, yearly-for-the-rest — the cycle each model can actually estimate from
 # a few years of history. Kept modest so a 100k-series batch stays tractable.
-_SEASONAL_PERIOD: dict[str, int] = {"D": 7, "W": 52, "MS": 12, "ME": 12, "h": 24}
+_SEASONAL_PERIOD: Mapping[str, int] = MappingProxyType(
+    {"D": 7, "W": 52, "MS": 12, "ME": 12, "h": 24}
+)
 
 # Steps in one year, per frequency — the period for the yearly Fourier terms.
-_PERIODS_PER_YEAR: dict[str, float] = {
-    "D": 365.25,
-    "W": 52.18,
-    "MS": 12.0,
-    "ME": 12.0,
-    "h": 8766.0,  # 365.25 × 24
-}
+_PERIODS_PER_YEAR: Mapping[str, float] = MappingProxyType(
+    {
+        "D": 365.25,
+        "W": 52.18,
+        "MS": 12.0,
+        "ME": 12.0,
+        "h": 8766.0,  # 365.25 × 24
+    }
+)
 
 # The frequencies the product understands end-to-end (config → features → models → axis).
 # pandas ≥2.2 / 3.x spellings (M→ME, H→h were removed in pandas 3).

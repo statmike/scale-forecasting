@@ -185,7 +185,8 @@ class _FakeOperationsClient:
         self._exc = exc
         self.cancelled: list[str] = []
 
-    def cancel_operation(self, *, name: str) -> None:
+    def cancel_operation(self, *, name: str, timeout: float | None = None) -> None:
+        del timeout
         if self._exc is not None:
             raise self._exc
         self.cancelled.append(name)

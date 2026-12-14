@@ -441,7 +441,8 @@ def _empty_baseline_targets(
             rows = list(client.query(f"SELECT 1 FROM `{table_ref}` LIMIT 1").result())
             if not rows:
                 empty.append((name, is_iceberg))
-        except Exception:  # noqa: BLE001 - skip backfill safely if check fails
+        except Exception as _exc:  # noqa: BLE001 - skip backfill safely if check fails
+            _log.debug("Handled fallback exception in %s: %s", __name__, _exc)
             continue
     return tuple(empty)
 

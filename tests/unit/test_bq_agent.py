@@ -1253,9 +1253,15 @@ def test_run_result_ask_airflow_finalize_retry_and_mcp_ensure_polish(
         {"mode": "ensure", "project_id": _PROJECT, "dataset_id": _DATASET, "run_scans": False},
     )
     assert ens_env["isError"] is False
-    assert json.loads(ens_env["content"][0]["text"])["agent_id"] == f"sf-registry-{_DATASET}"
+    assert json.loads(ens_env["content"][0]["text"])["allowed"] is False
 
     srv_launch = McpServer(allow_launch=True)
+    ens_ok = srv_launch.call_tool(
+        "ask_forecast_registry",
+        {"mode": "ensure", "project_id": _PROJECT, "dataset_id": _DATASET, "run_scans": False},
+    )
+    assert ens_ok["isError"] is False
+    assert json.loads(ens_ok["content"][0]["text"])["agent_id"] == f"sf-registry-{_DATASET}"
     scans_ok = srv_launch.call_tool(
         "ask_forecast_registry",
         {"mode": "ensure", "project_id": _PROJECT, "dataset_id": _DATASET, "run_scans": True},

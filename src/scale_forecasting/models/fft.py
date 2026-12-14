@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 from ..errors import ModelError
-from ..features import invert_transform
+from ..transforms import invert_transform
 from .base_model import DEFAULT_QUANTILES, BaseModel, register
 
 if TYPE_CHECKING:

@@ -7,9 +7,13 @@ only when a caller would branch on it, not for decoration.
 
 from __future__ import annotations
 
+import importlib.metadata
 import logging
 import os
-from collections.abc import Sequence
+import re
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from types import MappingProxyType
 
 
 class ScaleForecastError(Exception):
@@ -100,14 +104,37 @@ _GCP_MODULES: tuple[str, ...] = (
     "google.cloud.dataproc_v1",
     "google.cloud.aiplatform",
 )
-EXTRA_MODULES: dict[str, tuple[str, ...]] = {
-    "gcp": _GCP_MODULES,
-    "notebook": ("matplotlib",),
-    "spark": (*_GCP_MODULES, "pyspark"),
-    "ray": (*_GCP_MODULES, "ray"),
-    "submit": (*_GCP_MODULES, "ray"),
-    "models-automl": (*_GCP_MODULES, "google_cloud_pipeline_components"),
-}
+EXTRA_MODULES: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "gcp": _GCP_MODULES,
+        "notebook": ("matplotlib",),
+        "spark": (*_GCP_MODULES, "pyspark"),
+        "ray": (*_GCP_MODULES, "ray"),
+        "submit": (*_GCP_MODULES, "ray"),
+        "models-automl": (*_GCP_MODULES, "google_cloud_pipeline_components"),
+    }
+)
+
+
+def package_version() -> str:
+    """Return the installed distribution version without importing package root.
+
+    Falls back to reading the literal ``__version__`` fallback in ``__init__.py``
+    when running from an uninstalled source checkout or container without
+    ``.dist-info`` metadata.
+    """
+    try:
+        return importlib.metadata.version("scale-forecasting")
+    except importlib.metadata.PackageNotFoundError:
+        init_path = Path(__file__).resolve().parent / "__init__.py"
+        if init_path.is_file():
+            match = re.search(
+                r'__version__\s*=\s*"([^"]+)"',
+                init_path.read_text(encoding="utf-8"),
+            )
+            if match:
+                return match.group(1)
+        return "0.0.0"
 
 
 def is_importable(module: str) -> bool:

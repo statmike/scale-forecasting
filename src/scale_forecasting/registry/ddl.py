@@ -52,7 +52,9 @@ Public surface: ``TABLE_NAMES``, ``REGISTRY_TABLE_NAMES``, ``SOURCE_TABLE_NAMES`
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import re
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 
 from ..metrics import METRIC_NAMES
 from .metadata import column_description, object_description, sql_escape_description
@@ -60,7 +62,7 @@ from .metadata import column_description, object_description, sql_escape_descrip
 # Table bodies: columns + PARTITION BY + CLUSTER BY.
 # `{d}` is the dataset ref (`project.dataset` or `dataset`). No trailing semicolon —
 # the renderer appends the OPTIONS clause and the semicolon.
-_TABLE_BODIES: dict[str, str] = {
+_raw_table_bodies: dict[str, str] = {
     "run_registry": """\
 CREATE TABLE IF NOT EXISTS `{d}.run_registry` (
   run_id            STRING NOT NULL,
@@ -206,7 +208,7 @@ CLUSTER BY run_id, ts_id""",
 # dataset. BigQuery's namespace then makes `project.dataset` a guaranteed-unique registry key for
 # free — a dataset can hold exactly one table called `run_registry` — so nothing has to validate
 # uniqueness, and the key is safe to reuse verbatim as a GCS path segment.
-REGISTRY_TABLE_NAMES: tuple[str, ...] = tuple(_TABLE_BODIES)
+REGISTRY_TABLE_NAMES: tuple[str, ...] = tuple(_raw_table_bodies)
 
 # The example input table, shipped in BOTH storage formats so a deployment can benchmark the
 # identical series as managed Iceberg vs native BigQuery (the engines read either transparently
@@ -234,7 +236,7 @@ SOURCE_TABLE_NATIVE = "source_series_native"
 SOURCE_TABLE_NAMES: tuple[str, ...] = (SOURCE_TABLE_ICEBERG, SOURCE_TABLE_NATIVE)
 
 for _src in SOURCE_TABLE_NAMES:
-    _TABLE_BODIES[_src] = _SOURCE_BODY_TEMPLATE.format(name=_src)
+    _raw_table_bodies[_src] = _SOURCE_BODY_TEMPLATE.format(name=_src)
 
 # The metric panel's columns, generated from the metric registry rather than typed out beside it.
 # `metrics/` is the one place that says which metrics exist and in what order; this, the Storage
@@ -245,9 +247,10 @@ for _src in SOURCE_TABLE_NAMES:
 # One column per line, in panel order, because `additive_columns` splits this block on commas and
 # a reader comparing the table to the panel should be able to do it by eye. The trailing comma is
 # the one that continues the column list into `fit_seconds`.
-_TABLE_BODIES["forecast_metadata"] = _TABLE_BODIES["forecast_metadata"].replace(
+_raw_table_bodies["forecast_metadata"] = _raw_table_bodies["forecast_metadata"].replace(
     "{metrics}", ",\n".join(f"  {_name} FLOAT64" for _name in METRIC_NAMES) + ","
 )
+_TABLE_BODIES: Mapping[str, str] = MappingProxyType(_raw_table_bodies)
 
 # Both families. Kept as the default subset for every renderer so existing callers are unchanged.
 TABLE_NAMES: tuple[str, ...] = tuple(_TABLE_BODIES)
@@ -368,9 +371,41 @@ def _native_options(table_name: str) -> str:
     return f"OPTIONS (\n  description = '{escaped}'\n)"
 
 
+_CONNECTION_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,512}$")
+_UNSAFE_STORAGE_URI_RE = re.compile(r"['\\\s\x00-\x1f\x7f;]")
+
+
+def _validate_iceberg_target(connection: str, warehouse_uri: str) -> tuple[str, str]:
+    """Validate BigLake connection and GCS warehouse URI before SQL interpolation."""
+    clean_conn = connection.strip()
+    if not clean_conn or not _CONNECTION_RE.fullmatch(clean_conn) or "`" in clean_conn:
+        raise ValueError(f"invalid BigLake connection identifier: {connection!r}")
+    clean_uri = warehouse_uri.strip().rstrip("/")
+    if (
+        not clean_uri.startswith("gs://")
+        or len(clean_uri) <= 5
+        or _UNSAFE_STORAGE_URI_RE.search(clean_uri)
+    ):
+        raise ValueError(
+            f"warehouse_uri must be a valid gs:// URI without quotes, spaces, or control chars: "
+            f"{warehouse_uri!r}"
+        )
+    return clean_conn, clean_uri
+
+
 def _iceberg_options(table_name: str, warehouse_uri: str) -> str:
     """The OPTIONS block that makes a table a managed Iceberg table with its description."""
-    storage_uri = f"{warehouse_uri.rstrip('/')}/{table_name}"
+    clean_uri = warehouse_uri.strip().rstrip("/")
+    if (
+        not clean_uri.startswith("gs://")
+        or len(clean_uri) <= 5
+        or _UNSAFE_STORAGE_URI_RE.search(clean_uri)
+    ):
+        raise ValueError(
+            f"warehouse_uri must be a valid gs:// URI without quotes, spaces, or control chars: "
+            f"{warehouse_uri!r}"
+        )
+    storage_uri = f"{clean_uri}/{table_name}"
     escaped = sql_escape_description(object_description(table_name))
     return (
         "OPTIONS (\n"
@@ -424,9 +459,11 @@ def _render_one(
     """Render a single ``CREATE TABLE`` statement, Iceberg-wrapped iff ``iceberg``."""
     stmt = _inject_column_descriptions(name, _TABLE_BODIES[name].format(d=dataset))
     if iceberg:
-        assert warehouse_uri is not None  # callers pass both when iceberg=True
-        options = _iceberg_options(name, warehouse_uri)
-        stmt = f"{stmt}\nWITH CONNECTION `{connection}`\n{options}"
+        if connection is None or warehouse_uri is None:
+            raise ValueError("iceberg=True requires both 'connection' and 'warehouse_uri'")
+        clean_conn, clean_uri = _validate_iceberg_target(connection, warehouse_uri)
+        options = _iceberg_options(name, clean_uri)
+        stmt = f"{stmt}\nWITH CONNECTION `{clean_conn}`\n{options}"
     else:
         stmt = f"{stmt}\n{_native_options(name)}"
     return stmt + ";"

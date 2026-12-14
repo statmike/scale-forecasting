@@ -67,10 +67,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from .clusters.ray_spec import REGISTRY_LABEL_KEY, RayCluster, sanitize_gcp_label_value
 from .engines.ray_io import run_id_prefix_from_cluster_name
 from .errors import get_logger
-from .ray_cluster import REGISTRY_LABEL_KEY, RayCluster
-from .registry.ops import LIVE_STATUSES
+from .registry.statuses import LIVE_STATUSES
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -149,6 +149,7 @@ def _verdict(
     *,
     age: float | None,
     min_age_seconds: float,
+    completed_grace_seconds: float = 0.0,
 ) -> tuple[bool, str]:
     """``(reap?, reason)`` for one cluster that has already passed the label and name checks."""
     live = tuple(r for r in matched if (status_by_run.get(r) or "").upper() in LIVE_STATUSES)
@@ -157,6 +158,13 @@ def _verdict(
         return False, f"still in flight: {statuses}"
     if matched:
         statuses = ", ".join(f"{r} is {status_by_run.get(r)}" for r in matched)
+        if completed_grace_seconds > 0.0 and (age is None or age < completed_grace_seconds):
+            age_desc = "unknown age" if age is None else f"{age:.0f}s old"
+            return (
+                False,
+                f"run finished ({statuses}), but cluster is {age_desc} "
+                f"(under {completed_grace_seconds:.0f}s grace window for --force re-runs)",
+            )
         return True, f"run finished but the cluster is still up: {statuses}"
     if age is None:
         return False, "no run header, and Vertex reported no create time — cannot age it"
@@ -175,6 +183,7 @@ def classify_clusters(
     registry_dataset_id: str,
     now: datetime,
     min_age_seconds: float = DEFAULT_MIN_AGE_SECONDS,
+    completed_grace_seconds: float = 0.0,
 ) -> tuple[ReapCandidate, ...]:
     """Decide each cluster's fate (pure). Every cluster comes back with a verdict and a reason.
 
@@ -183,14 +192,20 @@ def classify_clusters(
     anything has to reason about run ids. ``status_by_run`` is the whole registry's latest header
     per run; a run id missing from it is a run this registry has never heard of.
     """
+    expected_owner = sanitize_gcp_label_value(registry_dataset_id)
     out: list[ReapCandidate] = []
     for cluster in clusters:
         prefix = run_id_prefix_from_cluster_name(cluster.name)
         matched = tuple(sorted(r for r in status_by_run if prefix and r.startswith(prefix)))
 
         owner = cluster.labels.get(REGISTRY_LABEL_KEY)
-        if owner is not None and owner != registry_dataset_id:
+        if owner is not None and owner != expected_owner:
             reap, reason = False, f"belongs to registry '{owner}', not this one"
+        elif owner is None and not matched:
+            reap, reason = (
+                False,
+                f"missing '{REGISTRY_LABEL_KEY}' label and no matching run — refusing to delete",
+            )
         elif prefix is None:
             reap, reason = False, "not a run-derived cluster — a reuse target we must never delete"
         elif cluster.state == _GOING_AWAY:
@@ -201,6 +216,7 @@ def classify_clusters(
                 status_by_run,
                 age=_age_seconds(cluster, now),
                 min_age_seconds=min_age_seconds,
+                completed_grace_seconds=completed_grace_seconds,
             )
         out.append(
             ReapCandidate(
@@ -254,6 +270,7 @@ def plan_reap_clusters(
     settings: Settings | None = None,
     regions: Sequence[str] | None = None,
     min_age_seconds: float = DEFAULT_MIN_AGE_SECONDS,
+    completed_grace_seconds: float = 0.0,
 ) -> ReapPlan:  # pragma: no cover - GCP I/O, @gcp smoke
     """Which Ray clusters `reap_clusters` would delete — without deleting anything.
 
@@ -264,7 +281,7 @@ def plan_reap_clusters(
     from datetime import UTC, datetime
 
     from .ray_cluster import list_clusters
-    from .registry.ops import all_header_statuses
+    from .registry.header import all_header_statuses
 
     resolved = _settings(settings)
     where = tuple(regions or (resolved.region,))
@@ -281,6 +298,7 @@ def plan_reap_clusters(
             registry_dataset_id=resolved.registry_dataset_id,
             now=datetime.now(UTC),
             min_age_seconds=min_age_seconds,
+            completed_grace_seconds=completed_grace_seconds,
         ),
         min_age_seconds=min_age_seconds,
     )
@@ -382,7 +400,7 @@ def sweep_on_launch(settings: Settings, regions: Sequence[str]) -> tuple[str, ..
     if os.environ.get(SWEEP_ON_LAUNCH_ENV, "1").strip().lower() in _OFF:
         return ()
     try:
-        plan = plan_reap_clusters(settings=settings, regions=regions)
+        plan = plan_reap_clusters(settings=settings, regions=regions, completed_grace_seconds=600.0)
         if plan.is_empty:
             return ()
         _log.warning("%s", format_reap_plan(plan))

@@ -155,7 +155,12 @@ def _shared_families(cfg: RunConfig, run_dag: RunDag) -> tuple[list[str], list[s
     python_jobs = run_dag.python_jobs
     ray_families: list[str] = []
     if cfg.compute.ray_cluster_name is None and shared_ray_inputs(python_jobs) is not None:
-        ray_families = [j.family for j in python_jobs if j.runtime == "ray"]
+        ray_families = [
+            j.family
+            for j in python_jobs
+            if j.runtime == "ray"
+            and (j.compute is None or getattr(j.compute, "ray_mode", "vertex") != "gke")
+        ]
     spark_families: list[str] = []
     if shared_spark_inputs(python_jobs) is not None:
         spark_families = [

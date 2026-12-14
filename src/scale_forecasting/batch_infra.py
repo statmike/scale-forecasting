@@ -221,6 +221,11 @@ class BatchInfra:
         Artifact Registry to name, which is the point of the switch.
         """
         serverless_deps = os.environ.get(_ENV_SERVERLESS_DEPS) or _SERVERLESS_DEPS_CONTAINER
+        if serverless_deps not in {_SERVERLESS_DEPS_CONTAINER, _SERVERLESS_DEPS_PACKED_VENV}:
+            raise ConfigError(
+                f"invalid {_ENV_SERVERLESS_DEPS}={serverless_deps!r}; "
+                f"expected {_SERVERLESS_DEPS_CONTAINER!r} or {_SERVERLESS_DEPS_PACKED_VENV!r}"
+            )
         required = {
             "code_bucket": _ENV_CODE_BUCKET,
             "compute_sa": _ENV_COMPUTE_SA,

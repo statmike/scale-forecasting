@@ -30,6 +30,7 @@ covered for free by returning ``None``.
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from .errors import get_logger
@@ -101,11 +102,13 @@ def format_verdict(family: str, blob: dict[str, Any]) -> str:
     return f"family '{family}': {verdict}"
 
 
-_LABELS = {
-    MISSING_DEVICE: "no gpu",
-    ENGAGED_IDLE: "gpu idle",
-    ENGAGED_UTILISED: "gpu used",
-}
+_LABELS = MappingProxyType(
+    {
+        MISSING_DEVICE: "no gpu",
+        ENGAGED_IDLE: "gpu idle",
+        ENGAGED_UTILISED: "gpu used",
+    }
+)
 
 
 def verdict_label(verdict: str | None) -> str | None:

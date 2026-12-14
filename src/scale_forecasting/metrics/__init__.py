@@ -42,6 +42,7 @@ Definitions (n = horizon, e = yhat - y_true):
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 from ..errors import ConfigError
@@ -166,6 +167,12 @@ def list_metrics() -> list[str]:
     return sorted(_REGISTRY)
 
 
+def is_higher_better(metric: str) -> bool:
+    """Return True when higher values of ``metric`` are better (e.g. ``r2``, ``coverage``)."""
+    metric_cls = _REGISTRY.get(metric)
+    return bool(metric_cls is not None and metric_cls.direction == "higher")
+
+
 def loss_of(metric: str, value: float) -> float:
     """``value`` restated as a **loss**: non-negative, zero is perfect, smaller is better (pure).
 
@@ -191,7 +198,7 @@ def loss_of(metric: str, value: float) -> float:
     interval of zero width; it is a diagnostic to read beside `coverage`, not a `decision_metric`
     to optimise alone.
     """
-    if value != value:  # NaN — a metric that could not be computed ranks last, never first
+    if not isinstance(value, (int, float)) or not math.isfinite(float(value)):
         return float("inf")
     # Read through the registry rather than the frozen `METRIC_DIRECTION` snapshot, so a metric
     # registered after this module was imported still ranks correctly.

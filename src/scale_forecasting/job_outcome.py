@@ -123,32 +123,27 @@ def cells_written(
     *,
     since: datetime | None = None,
     settings: Settings | None = None,
+    models: list[str] | None = None,
 ) -> int | None:  # pragma: no cover - GCP I/O, exercised by the @gcp smokes
-    """How many ``forecast_metadata`` rows this run has written so far — the liveness signal.
-
-    Deliberately unlike `read_cell_counts`, which is a verdict on a finished family. This is asked
-    *while a job is still running* and only has to answer "is anything at all happening", so it
-    counts every row the run has: any family, any model, folds and ensemble rows included. Filtering
-    to full fits the way the audit does would report zero for a run that is hours into backtesting
-    and perfectly healthy, which is precisely the false alarm a watchdog must not raise.
-
-    ``None`` when the read fails — no evidence, therefore no verdict. A watchdog that treated an
-    unreachable BigQuery as "the run is dead" would cancel healthy runs during an outage.
-    """
+    """How many ``forecast_metadata`` rows this run (optionally scoped to ``models``) has "
+    "written."""
     from google.cloud import bigquery
 
     from .registry.tables import resolve_settings
 
     resolved = resolve_settings(settings)
+    model_clause = " AND model_type IN UNNEST(@models)" if models else ""
     sql = (
         "SELECT COUNT(*) AS cells "
         f"FROM `{resolved.registry_table_ref('forecast_metadata')}` "
-        "WHERE run_id=@run_id AND (@since IS NULL OR created_at >= @since)"
+        f"WHERE run_id=@run_id AND (@since IS NULL OR created_at >= @since){model_clause}"
     )
-    params = [
+    params: list[Any] = [
         bigquery.ScalarQueryParameter("run_id", "STRING", run_id),
         bigquery.ScalarQueryParameter("since", "TIMESTAMP", since),
     ]
+    if models:
+        params.append(bigquery.ArrayQueryParameter("models", "STRING", list(models)))
     try:
         client = bigquery_client(resolved.project_id)
         rows = list(
@@ -224,13 +219,12 @@ def combined_run_status(job_statuses: dict[str, str | None], *, ensemble_enabled
     """
     base = {family: status for family, status in job_statuses.items() if family != "ensemble"}
     n_jobs = len(base)
-    n_failed = sum(1 for status in base.values() if status != COMPLETED)
-    if n_jobs == 0 or n_failed == 0:
+    if n_jobs == 0 or all(status == COMPLETED for status in base.values()):
         engine_status = COMPLETED
-    elif n_failed == n_jobs:
-        engine_status = FAILED
-    else:
+    elif any(status in (COMPLETED, PARTIAL) for status in base.values()):
         engine_status = PARTIAL
+    else:
+        engine_status = FAILED
 
     if (
         ensemble_enabled

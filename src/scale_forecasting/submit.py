@@ -33,13 +33,13 @@ shared with the cluster submitter.
 from __future__ import annotations
 
 import argparse
+import sys
 from typing import TYPE_CHECKING, Any
 
 from .batch_infra import DEFAULT_TTL_SECONDS as _DEFAULT_TTL_SECONDS
 from .batch_infra import BatchInfra, serverless_dep_properties
 from .commands import build_driver_args
 from .errors import (
-    ConfigError,
     EngineError,
     JobIdTaken,
     configure_cli_logging,
@@ -49,6 +49,21 @@ from .errors import (
 from .hardware import spark_executor_env
 from .job_wait import wait_for_job
 from .registry.tables import bigquery_client
+from .spark_properties import (
+    SERVERLESS_DEFAULT_GPU_CORES as _SERVERLESS_DEFAULT_GPU_CORES,  # noqa: F401
+)
+from .spark_properties import (
+    SERVERLESS_GPU_TYPE as _SERVERLESS_GPU_TYPE,  # noqa: F401
+)
+from .spark_properties import (
+    apply_gpu_properties,
+)
+from .spark_properties import (
+    gpu_executor_failures as _gpu_executor_failures,  # noqa: F401
+)
+from .spark_properties import (
+    serverless_gpu_properties as _serverless_gpu_properties,  # noqa: F401
+)
 from .staging import stage_code, stage_config
 
 if TYPE_CHECKING:
@@ -59,35 +74,6 @@ if TYPE_CHECKING:
     from .settings import Settings
 
 _log = get_logger(__name__)
-
-# Dataproc Serverless offers L4 only (no T4 on serverless — the config resolver forces L4 there and
-# rejects a T4). A single accelerator per executor is attached; the deep-learning fit runs inside
-# the pandas UDF (torch/NeuralProphet), so the GPU just needs to be visible to the executor's Python
-# worker — we don't enable the RAPIDS SQL plugin (our SQL isn't the GPU workload).
-_SERVERLESS_GPU_TYPE = "L4"
-
-# Serverless' own executor shape for an L4 batch, used only when no sizing overlay named one —
-# `compute.profile.mode == "off"`, or a profile with no memory measurement for this family.
-_SERVERLESS_DEFAULT_GPU_CORES = 4
-
-# How many executors a GPU batch may lose before Spark gives up on the application, and the window
-# those losses have to fall inside.
-#
-# The failure this bounds is not a slow run, it is a run that cannot start and will not stop. An
-# executor whose card is missing dies inside the RAPIDS plugin at init, *before* it runs a task, so
-# no task-failure counter ever advances — Spark simply asks the service for a replacement, and the
-# replacement does the same thing. On 2026-09-10 that batch was still churning executors 49 minutes
-# in, against 28 minutes for the same run when the card was there, with no forecast and nothing to
-# stop it short of the TTL — and our TTL is deliberately hours long so that a healthy 100k run is
-# not cancelled mid-flight. Unattended, that is fleet burned for nothing.
-#
-# Scaled to the fleet rather than fixed, because on a large batch losing a node now and then is
-# ordinary attrition and must not kill the run; windowed for the same reason, so failures spread
-# thinly across a long run never accumulate into a verdict. A batch that cannot keep a single
-# executor alive blows through both in minutes.
-_GPU_EXECUTOR_FAILURE_FACTOR = 2
-_GPU_MIN_EXECUTOR_FAILURES = 8
-_GPU_EXECUTOR_FAILURE_WINDOW = "30m"
 
 
 # --- pure: batch spec assembly (no network) ------------------------------------
@@ -103,86 +89,8 @@ def _batch_id(run_id: str) -> str:
     return raw[:63].rstrip("-")
 
 
-def _serverless_gpu_properties(gpu_type: str) -> dict[str, str]:
-    """Dataproc Serverless runtime properties that attach an L4 to each executor (pure).
-
-    Serverless manages GPU attachment itself: naming the accelerator type and selecting the premium
-    compute *and* disk tiers is sufficient for the executor VM to carry an L4 that the
-    torch/NeuralProphet fit inside the pandas UDF can use. The premium disk tier is mandatory
-    whenever an L4 is requested.
-
-    The Spark-level GPU resource-scheduling properties (``spark.executor.resource.gpu.*``,
-    ``spark.task.resource.gpu.amount``) are omitted because Serverless owns them: it applies
-    ``executor.resource.gpu.amount=1`` and ``task.resource.gpu.amount=1/spark.executor.cores`` as
-    service defaults and rejects explicit values. GPU scheduling *is* therefore fractional here —
-    the per-task share is chosen indirectly by choosing ``spark.executor.cores``, which couples
-    per-executor CPU concurrency and the per-task GPU fraction (`1 / spark.executor.cores`).
-
-    **The RAPIDS pool is released, and it has to be.** Serverless GPU runtimes ship the RAPIDS
-    accelerator switched on, and its default allocator reserves nearly the whole card for Spark SQL
-    before a single fit starts — ``Initializing RMM ASYNC pool size = 21632.125 MB on gpuId 0``, out
-    of an L4's ~22.5 GB. The fits do not run in that JVM. They run in the PySpark Python workers,
-    which would otherwise find only a few hundred megabytes between them and fail with
-    ``CUDA error: out of memory`` while asking for a model that needs 64 KB. Setting ``pool=NONE``
-    drops the reservation and leaves RAPIDS allocating on demand, so SQL still runs on the GPU and
-    the Python worker fits can reach it too.
-
-    **Naming any ``spark.rapids.*`` property costs us the service's memory defaults**, which is why
-    `build_batch` states ``spark.executor.memory`` right after calling this. Left alone, Serverless
-    sizes a GPU executor at 9560m over 4 cores and derives the overhead from that. Supply one
-    RAPIDS property and it stops: the batch resolves to ``spark.executor.memory=3346m`` with
-    ``spark.executor.memoryOverhead=0m``, and the service then rejects its own default, because 0
-    is below the 256m-per-core floor it validates against. There is no way to keep the defaulting
-    and release the pool, so we restate the number the platform would have chosen.
-    """
-    if gpu_type != _SERVERLESS_GPU_TYPE:
-        raise ConfigError(
-            f"Dataproc Serverless supports {_SERVERLESS_GPU_TYPE} only, not {gpu_type!r}; "
-            "use spark_mode='cluster' or runtime='ray' for other accelerators"
-        )
-    return {
-        "spark.dataproc.executor.compute.tier": "premium",
-        "spark.dataproc.executor.disk.tier": "premium",
-        "spark.dataproc.executor.resource.accelerator.type": gpu_type.lower(),
-        "spark.rapids.memory.gpu.pool": "NONE",
-    }
-
-
-def _gpu_executor_failures(max_executors: int | None) -> int:
-    """How many executor losses this GPU batch tolerates before Spark fails it (pure).
-
-    Two per executor the batch may run, floored so a small batch still gets a few retries. ``None``
-    — no cap named, so the service decides the fleet size — takes the floor.
-    """
-    if max_executors is None:
-        return _GPU_MIN_EXECUTOR_FAILURES
-    return max(_GPU_MIN_EXECUTOR_FAILURES, _GPU_EXECUTOR_FAILURE_FACTOR * max_executors)
-
-
-def apply_gpu_properties(
-    props: dict[str, str], *, gpu_type: str | None = None, max_executors: int | None = None
-) -> None:
-    """Add the Serverless GPU block to ``props`` in place — the accelerator and what it costs.
-
-    Three separable things, all consequences of asking for a device: the accelerator attachment
-    itself (`_serverless_gpu_properties`), the executor memory the service stops defaulting once a
-    ``spark.rapids.*`` property is named, and a bound on executor churn. The last two are
-    ``setdefault`` — a measured sizing overlay or a config override has a better number and keeps
-    it; these are floors under a failure mode, not policy.
-
-    **This exists as one function because two callers must produce the same batch.**
-    `build_batch` builds the message the SDK submits and `commands.build_spark_commands` prints the
-    ``gcloud`` line a reader copies. If the GPU block lived only in the first, the printed command
-    would say ``--provisioned-hardware gpu`` — telling the code it has a device — while provisioning
-    none, and the fits would silently run on CPU.
-    """
-    from .resources.serverless import serverless_gpu_executor_memory_mb
-
-    props.update(_serverless_gpu_properties(gpu_type or _SERVERLESS_GPU_TYPE))
-    cores = int(props.get("spark.executor.cores", _SERVERLESS_DEFAULT_GPU_CORES))
-    props.setdefault("spark.executor.memory", f"{serverless_gpu_executor_memory_mb(cores)}m")
-    props.setdefault("spark.executor.maxNumFailures", str(_gpu_executor_failures(max_executors)))
-    props.setdefault("spark.executor.failuresValidityInterval", _GPU_EXECUTOR_FAILURE_WINDOW)
+# apply_gpu_properties, _serverless_gpu_properties, and _gpu_executor_failures are defined in
+# ``submitters.spark_properties`` and imported above for backward compatibility.
 
 
 def _estimated_series(
@@ -465,7 +373,11 @@ def _apply_serverless_quota_preflight(
     if not cfg.compute.capacity.preflight:
         return properties, sizing, max_executors
 
-    from . import quota
+    from .quota.demands import (
+        clamp_serverless_executors,
+        preflight_serverless,
+        serverless_batch_concurrency,
+    )
 
     planned_max = (
         max_executors
@@ -482,10 +394,12 @@ def _apply_serverless_quota_preflight(
     executor_cores = int(properties.get("spark.executor.cores", 4))
     min_executors = int(properties.get("spark.dynamicAllocation.minExecutors", 2))
     gpus_per_executor = 1 if hardware == "gpu" else 0
-    total_batches, gpu_batches = quota.serverless_batch_concurrency(cfg)
+    total_batches, gpu_batches = serverless_batch_concurrency(cfg)
 
+    quota_pkg = sys.modules.get("scale_forecasting.quota")
+    preflight_fn = getattr(quota_pkg, "preflight_serverless", preflight_serverless)
     try:
-        preflights = quota.preflight_serverless(
+        preflights = preflight_fn(
             [settings.region],
             settings.project_id,
             max_executors=planned_max,
@@ -511,7 +425,7 @@ def _apply_serverless_quota_preflight(
         sizing = dict(sizing)
         sizing["quota_preflight"] = pf.to_dict()
 
-    granted = quota.clamp_serverless_executors(planned_max, pf, min_executors=min_executors)
+    granted = clamp_serverless_executors(planned_max, pf, min_executors=min_executors)
     if granted >= planned_max:
         return properties, sizing, max_executors
 

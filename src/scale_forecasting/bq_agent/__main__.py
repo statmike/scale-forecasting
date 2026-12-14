@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sys
 from collections.abc import Callable
@@ -44,6 +45,8 @@ from .client import (
 from .console_urls import ConsoleLinkSet, build_registry_console_urls
 from .golden_queries import build_golden_queries
 from .probe import probe_bq_agent_access
+
+logger = logging.getLogger(__name__)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -177,7 +180,8 @@ def _resolve_cli_links(
             dataset_id=dataset_id,
             region=region,
         )
-    except Exception:  # noqa: BLE001 - allow offline link rendering without SF_* env
+    except (ConfigError, KeyError) as exc:
+        logger.debug("Using fallback environment coordinates for CLI links: %s", exc)
         eff_proj = (
             project_id
             or os.environ.get("SF_PROJECT_ID")
@@ -202,18 +206,20 @@ def _resolve_cli_links(
             )
             if resolved_run:
                 from ..registry.jobs import read_run_jobs
-                from ..settings import Settings as _Settings
+                from .identifiers import build_fallback_settings
 
-                eff_settings = _Settings(
+                eff_settings = build_fallback_settings(
                     project_id=eff_proj,
-                    dataset_id=eff_ds,
-                    registry_dataset_id_override=eff_ds,
+                    registry_dataset_id=eff_ds,
                     region=eff_region,
-                    connection=f"{eff_proj}.{eff_region}.sf-iceberg",
-                    warehouse_uri=warehouse_uri or f"gs://{eff_proj}-warehouse/warehouse",
+                    warehouse_uri=warehouse_uri,
                 )
                 job_rows = read_run_jobs(resolved_run, settings=eff_settings)
-        except Exception:  # noqa: BLE001 - degrade gracefully when offline
+        except (RegistryError, ConfigError, OSError) as exc:
+            logger.debug("Skipping run job links in offline mode: %s", exc)
+            resolved_run = None if run_id == "latest" else run_id
+        except Exception as exc:  # noqa: BLE001 - degrade gracefully when offline
+            logger.debug("Skipping run job links: %s", exc)
             resolved_run = None if run_id == "latest" else run_id
 
     from .rest import resolve_project_number
@@ -249,9 +255,10 @@ def _run_chat_repl(
         f"=== scale-forecasting Registry Chat ({proj_label}.{links.dataset_id}, "
         f"run_id={session.run_id}) ==="
     )
+    starter_range = f"1-{len(STARTER_QUESTIONS)}"
     print(
-        "Commands: /starters  /sql  /run <id|latest|all>  /links  /new  /quit  "
-        "(or enter 1-4 after /starters)"
+        f"Commands: /starters  /sql  /run <id|latest|all>  /links  /new  /quit  "
+        f"(or enter {starter_range} after /starters)"
     )
 
     while True:
@@ -269,7 +276,7 @@ def _run_chat_repl(
             print("Session closed.")
             return 0
         if lower == "/starters":
-            print("Starter questions (type 1-4 to ask directly):")
+            print(f"Starter questions (type {starter_range} to ask directly):")
             for idx, starter in enumerate(STARTER_QUESTIONS, start=1):
                 print(f"  [{idx}] {starter}")
             continue
@@ -303,8 +310,11 @@ def _run_chat_repl(
                 )
             else:
                 target = parts[1].strip()
-                session.switch_run(target)
-                print(f"Switched default run scope to {session.run_id!r}.")
+                try:
+                    session.switch_run(target)
+                    print(f"Switched default run scope to {session.run_id!r}.")
+                except (ConfigError, RegistryError, ValueError) as exc:
+                    print(f"\nError switching run scope: {exc}")
             continue
 
         if text.isdigit():
@@ -318,7 +328,8 @@ def _run_chat_repl(
         except (ConfigError, RegistryError) as exc:
             print(f"\nError: {exc}")
             continue
-        except Exception as exc:  # noqa: BLE001 - keep interactive REPL alive on single-turn error
+        except Exception as exc:
+            logger.exception("Unexpected REPL turn failure")
             print(f"\nUnexpected error: {exc}")
             continue
         print(
@@ -388,6 +399,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(info or {"registered": False}, indent=2))
         return 0
 
+    reg_dict: dict[str, Any] | None = None
     if args.ensure_agent or args.run_scans:
         reg = ensure_registry_agent(
             project_id=args.project,
@@ -400,8 +412,9 @@ def main(argv: list[str] | None = None) -> int:
             sync_glossary=not args.no_glossary,
             run_scans=args.run_scans,
         )
-        if args.json or not (args.ask or args.chat):
-            print(json.dumps(reg.to_dict(), indent=2))
+        reg_dict = reg.to_dict()
+        if not (args.ask or args.chat):
+            print(json.dumps(reg_dict, indent=2, allow_nan=False))
 
     if args.chat:
         with BQChatSession(
@@ -429,7 +442,12 @@ def main(argv: list[str] | None = None) -> int:
             region=args.region,
         )
         if args.json:
-            print(json.dumps(resp.to_dict(), indent=2, default=str))
+            payload_out: dict[str, Any] = (
+                {"registration": reg_dict, "response": resp.to_dict()}
+                if reg_dict is not None
+                else resp.to_dict()
+            )
+            print(json.dumps(payload_out, indent=2, default=str, allow_nan=False))
         else:
             print(
                 f"Agent: {resp.agent_name} "

@@ -25,13 +25,13 @@ Why a third Python runtime beside Spark and Ray:
 from __future__ import annotations
 
 import argparse
-import contextlib
 import os
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from . import capacity, quota, staging
+from . import capacity, staging
 from .batch_infra import BatchInfra
 from .code_delivery import VERTEX_BOOTSTRAP_CODE
 from .commands import build_driver_args
@@ -44,6 +44,8 @@ from .job_outcome import launch_window_start
 from .job_wait import is_stalled
 from .probes.vocabulary import ProbeHandle
 from .profiling.source import profile_for_run
+from .quota.demands import clamp_worker_count, preflight_vertex
+from .quota.reconcile import QuotaPreflight
 from .ray_cluster import resolve_regions as _resolve_regions
 from .registry.header import merge_header_telemetry, sizing_telemetry_path
 from .registry.ids import make_run_id, vertex_job_id
@@ -321,8 +323,10 @@ def _wait_for_provisioning(
                     elapsed,
                     provision_timeout_s,
                 )
-                with contextlib.suppress(Exception):
+                try:
                     client.cancel_custom_job(name=job_name)
+                except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+                    _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
                 raise EngineError(
                     f"Vertex CustomJob {job_name} in {region} timed out in {state} after "
                     f"{elapsed:.0f}s (resource exhausted / stockout)"
@@ -364,8 +368,10 @@ def _poll_custom_job(
 
         now = time.monotonic()
         if now >= deadline:
-            with contextlib.suppress(Exception):
+            try:
                 client.cancel_custom_job(name=job_name)
+            except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+                _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
             raise EngineError(
                 f"Vertex CustomJob {job_name} did not reach a terminal state within "
                 f"{wait_timeout:.0f}s (last state: {state})"
@@ -392,8 +398,10 @@ def _poll_custom_job(
                     job_name,
                     elapsed / 60,
                 )
-                with contextlib.suppress(Exception):
+                try:
                     client.cancel_custom_job(name=job_name)
+                except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+                    _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
                 raise EngineError(
                     f"Vertex CustomJob {job_name} wrote no forecast rows in {elapsed / 60:.0f} "
                     f"minutes and was cancelled (stall watchdog; raise SF_STALL_GRACE_S, or set "
@@ -465,12 +473,14 @@ def submit_vertex(
         profile=profile,
         family="+".join(pool_families(python_models)) or "cpu",
     )
-    with contextlib.suppress(Exception):
+    try:
         merge_header_telemetry(
             run_id,
             {sizing_telemetry_path(sizing): sizing},
             settings=settings,
         )
+    except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+        _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
 
     driver_args = build_driver_args(
         config_uri,
@@ -483,9 +493,9 @@ def submit_vertex(
     policy = cfg.compute.capacity.policy_for("vertex")
     ledger = capacity.CapacityLedger(service="vertex")
 
-    preflights: dict[str, quota.QuotaPreflight] = {}
+    preflights: dict[str, QuotaPreflight] = {}
     if cfg.compute.capacity.preflight:
-        preflights = quota.preflight_vertex(base_plan, regions, settings.project_id)
+        preflights = preflight_vertex(base_plan, regions, settings.project_id)
         for region in regions:
             pf = preflights.get(region)
             if pf is not None:
@@ -500,7 +510,7 @@ def submit_vertex(
     def _attempt(region: str) -> tuple[Any, str, ProbeHandle, Any, str]:
         pf = preflights.get(region)
         granted_workers = (
-            quota.clamp_worker_count(base_plan.worker_count, pf)
+            clamp_worker_count(base_plan.worker_count, pf)
             if pf is not None
             else base_plan.worker_count
         )
@@ -513,10 +523,10 @@ def submit_vertex(
         client = _job_client(region)
         parent = f"projects/{settings.project_id}/locations/{region}"
         candidate_plans = [regional_plan]
+        families_map: Mapping[Any, Any] = cfg.compute.families
         family_auto_machine = all(
-            getattr(cfg.compute.families, fam).machine_type in (None, "auto")
+            (ov := families_map.get(fam)) is None or ov.machine_type in (None, "auto")
             for fam in pool_families(python_models)
-            if hasattr(cfg.compute.families, fam)
         )
         if (
             wait
@@ -559,7 +569,7 @@ def submit_vertex(
             )
 
             if job_id is not None:
-                with contextlib.suppress(Exception):
+                try:
                     update_job(
                         job_id,
                         settings=settings,
@@ -572,15 +582,20 @@ def submit_vertex(
                             },
                         },
                     )
+                except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+                    _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
 
             if not wait:
                 return client, job_name, handle, since, region
             try:
                 _wait_for_provisioning(client, job_name, region=region)
                 return client, job_name, handle, since, region
-            except EngineError as exc:
+            except Exception as exc:
                 last_exc = exc
-                if idx + 1 < len(candidate_plans) and "resource exhausted" in str(exc).lower():
+                if idx + 1 < len(candidate_plans) and (
+                    "resource exhausted" in str(exc).lower()
+                    or type(exc).__name__ == "ResourceExhausted"
+                ):
                     _log.warning(
                         "Vertex CPU pool %s stockout in %s; falling back to %s in %s",
                         plan_try.machine_type,
@@ -590,7 +605,9 @@ def submit_vertex(
                     )
                     continue
                 raise
-        assert last_exc is not None
+        if last_exc is not None:
+            raise last_exc
+        raise EngineError(f"Vertex CustomJob submission produced no candidate plans in {region}")
         raise last_exc
 
     try:
@@ -603,12 +620,14 @@ def submit_vertex(
         )
     finally:
         if job_id is not None and (ledger.attempts or ledger.preflight):
-            with contextlib.suppress(Exception):
+            try:
                 update_job(
                     job_id,
                     settings=settings,
                     merge_telemetry={"capacity": ledger.to_json()},
                 )
+            except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+                _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
 
     if wait:
         finished = _poll_custom_job(

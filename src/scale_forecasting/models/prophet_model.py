@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 
 from ..errors import ModelError
-from ..features import invert_transform
+from ..transforms import invert_transform
 from .base_model import DEFAULT_QUANTILES, BaseModel, register
 
 if TYPE_CHECKING:
@@ -64,7 +64,22 @@ class ProphetModel(BaseModel):
         self._exog_cols = list(X.columns) if X is not None else []
 
         holidays = self.ctx.holidays if self.ctx.holidays is not None else None
-        model = Prophet(interval_width=_INTERVAL_WIDTH, holidays=holidays)
+        supported_prophet_params = {
+            "changepoint_prior_scale",
+            "seasonality_prior_scale",
+            "holidays_prior_scale",
+            "seasonality_mode",
+            "growth",
+            "n_changepoints",
+            "changepoint_range",
+            "yearly_seasonality",
+            "weekly_seasonality",
+            "daily_seasonality",
+        }
+        prophet_kwargs = {
+            k: v for k, v in self.params.items() if k in supported_prophet_params and v is not None
+        }
+        model = Prophet(interval_width=_INTERVAL_WIDTH, holidays=holidays, **prophet_kwargs)
         for col in self._exog_cols:
             model.add_regressor(col)
 
@@ -100,7 +115,8 @@ class ProphetModel(BaseModel):
         mean = fc["yhat"].to_numpy(dtype=float)
         # Back out sigma from Prophet's symmetric interval, then place any quantile.
         z = norm.ppf(0.5 + _INTERVAL_WIDTH / 2.0)
-        sigma = (fc["yhat_upper"].to_numpy() - fc["yhat_lower"].to_numpy()) / (2.0 * z)
+        sigma_raw = (fc["yhat_upper"].to_numpy() - fc["yhat_lower"].to_numpy()) / (2.0 * z)
+        sigma = np.where(np.isfinite(sigma_raw) & (sigma_raw >= 0.0), sigma_raw, 0.0)
 
         t, lam = self.ctx.transform, self.ctx.transform_lambda
         qmap = {q: invert_transform(mean + norm.ppf(q) * sigma, t, lam) for q in quantiles}

@@ -60,16 +60,25 @@ from __future__ import annotations
 import json
 import logging
 import math
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
 
+from .calibration_primitives import (
+    MIN_RESIDUALS_PER_STEP,
+    MIN_RESIDUALS_TOTAL,
+    Calibration,
+    StepCalibration,
+    empirical_quantile,
+    rearrange_monotone_quantiles,
+    window_residuals,
+)
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from .config import OutputConfig
+    from .config_blocks import OutputConfig
 
 _log = logging.getLogger(__name__)
 
@@ -166,72 +175,10 @@ CALIBRATED_COLUMNS: tuple[str, ...] = (
 # The alternative — pooling the *shape* across series while keeping the *scale* per series — is
 # strictly better and genuinely available at our scale, but it needs a cross-series reduce stage
 # that does not exist in the worker. Left as follow-on work rather than faked here.
-_MIN_RESIDUALS_PER_STEP = 12
-MIN_RESIDUALS_PER_STEP = _MIN_RESIDUALS_PER_STEP
-
-# Minimum residuals overall before any OOF calibration is attempted. Below this the in-sample
-# fallback is not obviously worse and the OOF estimate is certainly unstable.
-_MIN_RESIDUALS_TOTAL = 8
-MIN_RESIDUALS_TOTAL = _MIN_RESIDUALS_TOTAL
-
-
-@dataclass(frozen=True)
-class StepCalibration:
-    """Residual statistics for one horizon step (or pooled across all of them)."""
-
-    quantiles: dict[float, float]
-    mean: float
-    n: int
-
-
-@dataclass(frozen=True)
-class Calibration:
-    """What the out-of-fold residuals say about this cell's error, by horizon step.
-
-    `by_step` is empty when no step cleared `_MIN_RESIDUALS_PER_STEP` on its own; `pooled` is
-    always populated and is the fallback for any step missing from `by_step`. `source` records
-    which of the two actually did the work, so the registry carries the distinction rather than
-    leaving a reader to infer it from the fold count.
-    """
-
-    by_step: dict[int, StepCalibration]
-    pooled: StepCalibration
-    source: str
-
-    def for_step(self, step: int) -> StepCalibration:
-        """Per-step statistics if they were estimable, else the pooled fallback."""
-        return self.by_step.get(step, self.pooled)
-
-
-def empirical_quantile(sorted_residuals: np.ndarray, q: float) -> float:
-    """A residual quantile that does not systematically under-cover on a small sample.
-
-    `np.quantile` interpolates *between* order statistics, which makes it a fine point estimate and
-    a poor tail bound: at n=14 its 10th/90th pair sits at index 1.3 and 11.7, leaving two of the
-    fourteen points outside on each side. Achieved coverage is then 0.71 against a nominal 0.8, and
-    the gap does not close until n is in the hundreds — measured at 0.645 (n=8), 0.700 (n=14), 0.748
-    (n=30), 0.787 (n=120). That is exactly the sample size a three-fold backtest produces, so left
-    alone it would hand back a band that is too narrow at the fold counts people actually run.
-
-    The fix is to take an order statistic outward of the interpolated point rather than through it:
-    the ``ceil((n+1)q)``-th for an upper quantile, the ``floor((n+1)q)``-th for a lower one. The
-    median is left on the plain interpolated value — this widens tails, it does not move the centre,
-    and the centre is what the point-forecast arm reads. Simulated coverage becomes 0.78–0.87 across
-    n=8…120 instead of 0.65–0.79: slightly conservative on the smallest samples, which is the right
-    direction for an interval. A band a little too wide is honest; one too narrow is a false claim.
-
-    This is the finite-sample rank correction, not conformal prediction — see the module docstring.
-    Borrowing the arithmetic does not import the guarantee, which needs exchangeability we do not
-    have.
-    """
-    n = sorted_residuals.size
-    if q == 0.5:
-        return float(np.quantile(sorted_residuals, q))
-    rank = math.ceil((n + 1) * q) if q > 0.5 else math.floor((n + 1) * q)
-    return float(sorted_residuals[min(max(rank - 1, 0), n - 1)])
-
-
+_MIN_RESIDUALS_PER_STEP = MIN_RESIDUALS_PER_STEP
+_MIN_RESIDUALS_TOTAL = MIN_RESIDUALS_TOTAL
 _empirical_quantile = empirical_quantile
+_window_residuals = window_residuals
 
 
 def _summarize(residuals: np.ndarray, quantiles: Sequence[float]) -> StepCalibration:
@@ -242,25 +189,6 @@ def _summarize(residuals: np.ndarray, quantiles: Sequence[float]) -> StepCalibra
         mean=float(np.mean(residuals)),
         n=int(residuals.size),
     )
-
-
-def window_residuals(by_step: dict[int, np.ndarray], step: int, steps: Sequence[int]) -> np.ndarray:
-    """Residuals for `step`, widening symmetrically into neighbours until there are enough.
-
-    Returns an empty array if even the full horizon cannot reach the threshold — the caller then
-    falls back to pooled, which is the same sample but honestly labelled.
-    """
-    radius, span = 0, max(steps) - min(steps)
-    while radius <= span:
-        picked = [by_step[s] for s in steps if abs(s - step) <= radius and s in by_step]
-        stacked = np.concatenate(picked) if picked else np.empty(0)
-        if stacked.size >= _MIN_RESIDUALS_PER_STEP:
-            return stacked
-        radius += 1
-    return np.empty(0)
-
-
-_window_residuals = window_residuals
 
 
 def calibrate_from_arrays(
@@ -400,21 +328,6 @@ def apply_calibration(
     out["yhat"] = raw if arm == "raw" else out["yhat_adjusted"].to_numpy(dtype=float)
     out["quantiles"] = pd.array(qjson, dtype="string")
     return out[list(CALIBRATED_COLUMNS)], cal.source
-
-
-def rearrange_monotone_quantiles(q_map: dict[float, float]) -> dict[float, float]:
-    """Chernozhukov, Fernández-Val & Galichon (2010) monotone quantile rearrangement.
-
-    Sorts the finite quantile levels ``q_1 < q_2 < ... < q_k`` and arranges their values into
-    non-decreasing order ``v_(1) <= v_(2) <= ... <= v_(k)``, eliminating quantile crossing by
-    construction while weakly improving $L_p$ estimation accuracy.
-    """
-    finite_pairs = sorted((float(q), float(v)) for q, v in q_map.items() if math.isfinite(float(v)))
-    if not finite_pairs:
-        return {}
-    qs = [p[0] for p in finite_pairs]
-    sorted_vals = np.sort(np.array([p[1] for p in finite_pairs], dtype=float))
-    return {q: float(v) for q, v in zip(qs, sorted_vals, strict=True)}
 
 
 def format_target_quantile_arm(q_star: float) -> str:
@@ -567,6 +480,7 @@ def _resolve_bound_array(
     *,
     default: float,
     combine_fn: Any,
+    date_col: str | None = None,
 ) -> np.ndarray:
     """Resolve a per-step lower or upper bound array of length ``n``."""
     bound = np.full(n, float(scalar_bound) if scalar_bound is not None else default, dtype=float)
@@ -577,16 +491,13 @@ def _resolve_bound_array(
     if col_name in df.columns:
         col_vals = pd.to_numeric(df[col_name], errors="coerce").to_numpy(dtype=float)
     elif bounds_df is not None and not bounds_df.empty and col_name in bounds_df.columns:
-        # Align by date column when both frames carry dates, else positional / carry-last.
-        df_date_col = (
-            "ds"
-            if "ds" in df.columns
-            else ("forecast_date" if "forecast_date" in df.columns else None)
+        df_date_col = next(
+            (c for c in (date_col, "ds", "forecast_date") if c and c in df.columns),
+            None,
         )
-        b_date_col = (
-            "ds"
-            if "ds" in bounds_df.columns
-            else ("forecast_date" if "forecast_date" in bounds_df.columns else None)
+        b_date_col = next(
+            (c for c in (date_col, "ds", "forecast_date") if c and c in bounds_df.columns),
+            None,
         )
         if df_date_col is not None and b_date_col is not None:
             b_map = (
@@ -599,7 +510,15 @@ def _resolve_bound_array(
                 pd.to_datetime(df[df_date_col]).map(b_map), errors="coerce"
             ).to_numpy(dtype=float)
             if np.isfinite(aligned).any():
-                # Fill any unmatched future dates with the last finite observation in bounds_df.
+                raw_b = pd.to_numeric(bounds_df[col_name], errors="coerce").dropna()
+                fallback_val = float(raw_b.iloc[-1]) if not raw_b.empty else np.nan
+                col_vals = np.where(np.isfinite(aligned), aligned, fallback_val)
+        elif df_date_col is not None and isinstance(bounds_df.index, pd.DatetimeIndex):
+            b_map = bounds_df[col_name]
+            aligned = pd.to_numeric(
+                pd.to_datetime(df[df_date_col]).map(b_map), errors="coerce"
+            ).to_numpy(dtype=float)
+            if np.isfinite(aligned).any():
                 raw_b = pd.to_numeric(bounds_df[col_name], errors="coerce").dropna()
                 fallback_val = float(raw_b.iloc[-1]) if not raw_b.empty else np.nan
                 col_vals = np.where(np.isfinite(aligned), aligned, fallback_val)
@@ -634,6 +553,9 @@ def apply_output_constraints(
     df: pd.DataFrame,
     output_cfg: OutputConfig | None,
     bounds_df: pd.DataFrame | None = None,
+    *,
+    date_col: str | None = None,
+    bounds_source: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Apply physical bounds (``floor``, ``cap``, ``floor_col``, ``cap_col``) and discrete
     ``integer_rounding`` post-calibration (pure).
@@ -646,7 +568,9 @@ def apply_output_constraints(
     """
     if df is None or df.empty or not has_output_constraints(output_cfg):
         return df
-    assert output_cfg is not None
+    if output_cfg is None:
+        return df
+    eff_bounds = bounds_source if bounds_source is not None else bounds_df
 
     out = df.copy()
     n = len(out)
@@ -655,18 +579,20 @@ def apply_output_constraints(
         output_cfg.floor,
         output_cfg.floor_col,
         out,
-        bounds_df,
+        eff_bounds,
         default=-np.inf,
         combine_fn=np.maximum,
+        date_col=date_col,
     )
     hi = _resolve_bound_array(
         n,
         output_cfg.cap,
         output_cfg.cap_col,
         out,
-        bounds_df,
+        eff_bounds,
         default=np.inf,
         combine_fn=np.minimum,
+        date_col=date_col,
     )
     # Ensure hi >= lo if dynamic columns cross.
     hi = np.maximum(lo, hi)

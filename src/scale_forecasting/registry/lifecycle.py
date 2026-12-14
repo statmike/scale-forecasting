@@ -13,7 +13,11 @@ import time
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
+from ..errors import get_logger
 from .rows import assemble_job_row
+
+_log = get_logger(__name__)
+_MAX_FAILURE_MESSAGE_CHARS = 2000
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -62,7 +66,9 @@ def _failure_record(exc: BaseException) -> tuple[str, dict[str, Any]]:
 
     reason = JOB_ID_TAKEN if isinstance(exc, JobIdTaken) else LAUNCHER_EXCEPTION
     message = str(exc).strip() or "(no message)"
-    return reason, {"failure": {"type": type(exc).__name__, "message": message[:2000]}}
+    return reason, {
+        "failure": {"type": type(exc).__name__, "message": message[:_MAX_FAILURE_MESSAGE_CHARS]}
+    }
 
 
 def _sticky_guard(status: str) -> tuple[str, ...]:
@@ -125,20 +131,30 @@ def run_header(
     fin = HeaderFinalizer()
     if manage:
         ensure_tables(cfg, settings=settings)
-        write_header(cfg, run_id, settings=settings)
-        fin.snapshot_millis = cfg.data.snapshot_millis
+        resolved_snap = write_header(cfg, run_id, settings=settings)
+        fin.snapshot_millis = (
+            resolved_snap if resolved_snap is not None else cfg.data.snapshot_millis
+        )
     started = time.perf_counter()
     try:
         yield fin
     except BaseException:
         if manage:
-            update_header(
-                run_id,
-                settings=settings,
-                status="FAILED",
-                runtime_seconds=time.perf_counter() - started,
-                unless_status_in=_STICKY_STATUSES,
-            )
+            try:
+                update_header(
+                    run_id,
+                    settings=settings,
+                    status="FAILED",
+                    runtime_seconds=time.perf_counter() - started,
+                    unless_status_in=_STICKY_STATUSES,
+                )
+            except Exception as cleanup_exc:  # noqa: BLE001 - never mask the original failure
+                _log.warning(
+                    "failed to finalize run_registry header %s as FAILED: %s",
+                    run_id,
+                    cleanup_exc,
+                    exc_info=True,
+                )
         raise
     if manage:
         update_header(
@@ -260,16 +276,34 @@ def run_job(
             if not extra.get("failure_reason"):
                 extra["failure_reason"], patch = _failure_record(exc)
                 telemetry.update(patch)
-            update_job(
-                job_id,
-                settings=settings,
-                status="FAILED",
-                runtime_seconds=time.perf_counter() - started,
-                ended_at=datetime.now(UTC),
-                unless_status_in=_STICKY_STATUSES,
-                merge_telemetry=telemetry or None,
-                **extra,
-            )
+            update_kwargs: dict[str, Any] = {
+                "settings": settings,
+                "status": "FAILED",
+                "runtime_seconds": time.perf_counter() - started,
+                "ended_at": datetime.now(UTC),
+                "unless_status_in": _STICKY_STATUSES,
+            }
+            if "job_telemetry" in extra:
+                # Never pass both job_telemetry= and merge_telemetry= (update_job rejects both).
+                jt = extra.pop("job_telemetry")
+                if isinstance(jt, dict) and telemetry:
+                    merged_jt = dict(jt)
+                    merged_jt.update(telemetry)
+                    extra["job_telemetry"] = merged_jt
+                else:
+                    extra["job_telemetry"] = jt
+            elif telemetry:
+                update_kwargs["merge_telemetry"] = telemetry
+            update_kwargs.update(extra)
+            try:
+                update_job(job_id, **update_kwargs)
+            except Exception as cleanup_exc:  # noqa: BLE001 - never mask the original failure
+                _log.warning(
+                    "failed to finalize run_jobs row %s as FAILED: %s",
+                    job_id,
+                    cleanup_exc,
+                    exc_info=True,
+                )
         raise
     if manage:
         update_job(

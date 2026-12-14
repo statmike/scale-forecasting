@@ -1,6 +1,6 @@
 # Resource Sizing & Hardware Translation (`src/scale_forecasting/resources/`)
 
-This subpackage translates **what a model family needs per cell** (from [`profiling/`](../profiling/README.md)) and **what the cloud region allows** (from [`quota.py`](../quota.py) and [`RunConfig.compute`](../config.py)) into concrete executor, worker, and task resource requests across all six Python and AutoML compute surfaces:
+This subpackage translates **what a model family needs per cell** (from [`profiling/`](../profiling/README.md)) and **what the cloud region allows** (from [`quota.py`](../quota/__init__.py) and [`RunConfig.compute`](../config.py)) into concrete executor, worker, and task resource requests across all six Python and AutoML compute surfaces:
 1. **Dataproc Serverless** (`serverless.py`)
 2. **Dataproc GCE Clusters** (`cluster.py`)
 3. **Ray on Vertex AI & GKE** (`fleet.py` + `slot.py`)

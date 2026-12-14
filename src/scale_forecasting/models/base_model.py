@@ -439,10 +439,16 @@ class BaseModel(ABC):
             from ..errors import ConfigError
 
             allowed = list(cls.supported_training_modes())
-            if mode not in allowed:
+            # P0-2: accept "similarity_global" on every model that supports "global" panel mode
+            effective_allowed = (
+                [*allowed, "similarity_global"]
+                if "global" in allowed and "similarity_global" not in allowed
+                else allowed
+            )
+            if mode not in effective_allowed:
                 raise ConfigError(
                     f"model_params.{cls.name}.training_mode={mode!r} is not supported by "
-                    f"'{cls.name}'; supported modes: {allowed}."
+                    f"'{cls.name}'; supported modes: {effective_allowed}."
                 )
 
     @classmethod

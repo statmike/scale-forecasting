@@ -24,7 +24,7 @@ flowchart LR
 
 ## The 21 Built-In Metrics
 
-Every metric is computed per fold during [`backtest.run_backtest`](../backtest.py) and averaged across folds to produce the cell's summary scores in `forecast_metadata`:
+Every metric is computed per fold during [`backtest.run_backtest`](../backtest/__init__.py) and averaged across folds to produce the cell's summary scores in `forecast_metadata`:
 
 | Metric | File | Category | `direction` | `mean_optimal` | Formula / Interpretation |
 | :--- | :--- | :--- | :---: | :---: | :--- |
@@ -66,7 +66,7 @@ Each metric class in this folder subclasses [`BaseMetric`](./base_metric.py) and
 The ordered tuple `METRIC_NAMES` in [`__init__.py`](./__init__.py) is the single source of truth for the metric schema across the entire codebase:
 - [`registry/ddl.py`](../registry/ddl.py) generates the `FLOAT64` metric columns and `ADD COLUMN IF NOT EXISTS` migrations on `forecast_metadata` from `METRIC_NAMES`.
 - [`registry/write_api.py`](../registry/write_api.py) and [`registry/rows.py`](../registry/rows.py) serialize those exact fields to BigQuery.
-- [`registry/reads.py`](../registry/reads.py) and [`review.py`](../review.py) aggregate `mean_<metric>`, `p10_`, `p50_`, and `p90_` across all series.
+- [`registry/reads.py`](../registry/reads.py) and [`review.py`](../review/__init__.py) aggregate `mean_<metric>`, `p10_`, `p50_`, and `p90_` across all series.
 - [`tests/unit/test_metrics_contract.py`](../../../tests/unit/test_metrics_contract.py) verifies that every metric in `_REGISTRY` satisfies the numerical and edge-case contract.
 
 - **Complete mathematical reference:** [`docs/metrics_reference.md`](../../../docs/metrics_reference.md)

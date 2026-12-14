@@ -275,15 +275,13 @@ def test_three_gate_ratchet_rejects_candidate_that_degrades_lockdown_fold(
 ) -> None:
     """A candidate that improves Inner CV (Gates 1 & 2) but degrades Lockdown fails Gate 3."""
     seed = get_target_seed("features")
-    # Construct a strictly causal candidate that uses harmonic + exogenous lag features on
-    # normal dynamic history (improving inner CV) but injects a spike when y is forward-filled
-    # flat during multi-step lockdown horizon evaluation.
+    # Construct a strictly causal candidate (no contemporaneous y leakage) that fits inner CV
+    # well (step_idx < 31) but injects a structural regime cliff strictly beyond the inner panel
+    # boundary (step_idx >= 31, i.e., inside the unseen Held-Out Lockdown Fold).
     overfit_block = """
 step_idx = out.groupby(id_col, sort=False).cumcount().to_numpy(dtype=float)
-y_num = pd.to_numeric(out["y"], errors="coerce").fillna(0.0)
-y_lag1 = y_num.groupby(out[id_col], sort=False).shift(1).fillna(y_num)
-is_flat_tail = (np.abs(y_num - y_lag1) < 1e-11) & (step_idx > 4.0)
-out["evolved_feat_trend_idx"] = np.where(is_flat_tail, -500.0 * step_idx, np.log1p(step_idx))
+is_lockdown_horizon = step_idx >= 31.0
+out["evolved_feat_trend_idx"] = np.where(is_lockdown_horizon, -500.0 * step_idx, np.log1p(step_idx))
 out["evolved_feat_sin_w"] = np.sin(2.0 * np.pi * step_idx / 7.0)
 out["evolved_feat_cos_w"] = np.cos(2.0 * np.pi * step_idx / 7.0)
 for col in ("promo", "price_idx"):
@@ -312,6 +310,24 @@ for col in ("promo", "price_idx"):
     assert "lockdown fold" in res.rejection_reason.lower()
     # Champion code must ratchet back to the baseline seed code
     assert res.champion_code == seed.seed_code
+
+
+def test_sandbox_rejects_contemporaneous_y_leakage_and_kills_module_level_infinite_loop(
+    sample_panel_df: pd.DataFrame,
+) -> None:
+    """P0-1 & P0-3 regression: catch contemporaneous y leakage and top-level infinite loops."""
+
+    def cheat_copy_y(df: pd.DataFrame, profile: dict[str, Any] | None = None) -> pd.DataFrame:
+        _ = profile
+        out = df.copy()
+        out["evolved_feat_cheat"] = pd.to_numeric(out["y"], errors="coerce").fillna(0.0)
+        return out
+
+    assert verify_no_future_leakage(cheat_copy_y, sample_panel_df, horizon=4) is False
+
+    loop_code = "while True:\n    pass\ndef f(x):\n    return x\n"
+    with pytest.raises(TimeoutError):
+        execute_in_sandbox(loop_code, "f", 1, timeout_seconds=0.6)
 
 
 # ---------------------------------------------------------------------------

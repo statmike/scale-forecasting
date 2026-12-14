@@ -27,12 +27,15 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from scale_forecasting.config import EnsembleConfig, RunConfig
+    from scale_forecasting.config_blocks import EnsembleConfig
+    from scale_forecasting.config_schema import RunConfig
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
@@ -121,14 +124,20 @@ _NOT_IDENTITY: tuple[tuple[str, ...], ...] = (
 # **Do not extend this casually.** Every entry is a key in the digest describing a config shape a
 # reader can no longer see anywhere else, and enough of them turn the digest into fiction. The bar
 # is the one met above: the field was read by nothing, so no id here ever meant what it claimed.
-_REMOVED_DEFAULTS: dict[tuple[str, ...], dict[str, object]] = {
-    ("compute", "ensemble"): {
-        "runtime": "spark",
-        "spark_mode": None,
-        "spark_cluster_name": None,
-    },
-    ("features",): {"lags": []},
-}
+# Outer mappings frozen via MappingProxyType; inner list defaults stay Python `list`
+# so `canonical_config` comparisons against `cfg.model_dump(mode="json")` stay bit-identical.
+_REMOVED_DEFAULTS: Mapping[tuple[str, ...], Mapping[str, object]] = MappingProxyType(
+    {
+        ("compute", "ensemble"): MappingProxyType(
+            {
+                "runtime": "spark",
+                "spark_mode": None,
+                "spark_cluster_name": None,
+            }
+        ),
+        ("features",): MappingProxyType({"lags": []}),
+    }
+)
 
 # Fields *added* to the config models that are dropped from the digest while they sit at their
 # default, so that adding them did not re-key every run in the registry.
@@ -152,73 +161,75 @@ _REMOVED_DEFAULTS: dict[tuple[str, ...], dict[str, object]] = {
 # every run before it did, having had no way to ask for any.
 # 2026-09-29 — ``features.{static,future,past}_covariates`` and ``hierarchy``. Empty lists and
 # disabled hierarchy reproduce the exact pre-existing behaviour.
-_DEFAULT_ELIDED: dict[tuple[str, ...], object] = {
-    ("features", "exog_lags"): {},
-    ("features", "static_covariates"): [],
-    ("features", "future_covariates"): [],
-    ("features", "past_covariates"): [],
-    ("features", "on_unsupported_covariates"): "fallback",
-    ("features", "simplex_sum"): None,
-    ("hierarchy", "reconcile_temporal"): False,
-    ("hierarchy", "temporal_aggregations"): None,
-    ("hierarchy", "cross_temporal"): False,
-    ("hierarchy", "spatial_temporal_weight"): "auto",
-    ("hierarchy", "similarity_hierarchy"): False,
-    ("hierarchy", "similarity_n_clusters"): "auto",
-    ("hierarchy", "similarity_method"): "hybrid",
-    ("hierarchy",): {
-        "enabled": False,
-        "levels": [],
-        "reconciliation_methods": ["bottom_up", "wls_struct", "mint_shrink"],
-        "middle_level": None,
-    },
-    ("compute", "machine_type"): "auto",
-    ("compute", "workers"): 1,
-    ("compute", "min_workers"): None,
-    ("compute", "max_workers"): None,
-    ("compute", "gke_mode"): "job",
-    ("compute", "gke_cluster_name"): None,
-    ("compute", "gke_namespace"): "default",
-    ("compute", "ray_mode"): "vertex",
-    ("compute", "automl_mode"): "tabular_workflow",
-    ("output", "floor"): None,
-    ("output", "cap"): None,
-    ("output", "floor_col"): None,
-    ("output", "cap_col"): None,
-    ("output", "integer_rounding"): "none",
-    ("output", "quantiles"): None,
-    ("output", "underage_cost"): None,
-    ("output", "overage_cost"): None,
-    ("output", "target_quantile"): None,
-    ("ensemble", "top_k"): None,
-    ("ensemble", "parsimony_margin"): 0.0,
-    ("ensemble", "variant_policy"): "all",
-    ("ensemble", "similarity_smoothing"): 0.0,
-    ("data", "grid_policy"): "strict",
-    ("data", "trim_leading_zeros"): False,
-    ("data", "snapshot_millis"): None,
-    ("features", "trading_days"): False,
-    ("features", "censored_col"): None,
-    ("features", "outlier_policy"): "none",
-    ("features", "outlier_sigma"): 3.5,
-    ("features", "regime_routing"): False,
-    ("features", "include_univariate_baselines"): False,
-    ("features", "ablation_modes"): [],
-    ("features", "ablation_models"): [],
-    ("features", "monotonic_constraints"): {},
-    ("features", "holiday_window"): None,
-    ("features", "cold_start_transfer"): False,
-    ("features", "cold_start_min_obs"): 14,
-    ("features", "cold_start_method"): "auto",
-    ("features", "cold_start_matching"): "auto",
-    ("features", "supersession_map"): {},
-    ("features", "degree_day_cols"): {},
-    ("features", "similarity_cluster_feature"): False,
-    ("features", "similarity_method"): "hybrid",
-    ("features", "similarity_n_clusters"): "auto",
-    ("output", "calibration_method"): "conformal",
-    ("output", "aci_gamma"): 0.05,
-}
+_DEFAULT_ELIDED: Mapping[tuple[str, ...], object] = MappingProxyType(
+    {
+        ("features", "exog_lags"): {},
+        ("features", "static_covariates"): [],
+        ("features", "future_covariates"): [],
+        ("features", "past_covariates"): [],
+        ("features", "on_unsupported_covariates"): "fallback",
+        ("features", "simplex_sum"): None,
+        ("hierarchy", "reconcile_temporal"): False,
+        ("hierarchy", "temporal_aggregations"): None,
+        ("hierarchy", "cross_temporal"): False,
+        ("hierarchy", "spatial_temporal_weight"): "auto",
+        ("hierarchy", "similarity_hierarchy"): False,
+        ("hierarchy", "similarity_n_clusters"): "auto",
+        ("hierarchy", "similarity_method"): "hybrid",
+        ("hierarchy",): {
+            "enabled": False,
+            "levels": [],
+            "reconciliation_methods": ["bottom_up", "wls_struct", "mint_shrink"],
+            "middle_level": None,
+        },
+        ("compute", "machine_type"): "auto",
+        ("compute", "workers"): 1,
+        ("compute", "min_workers"): None,
+        ("compute", "max_workers"): None,
+        ("compute", "gke_mode"): "job",
+        ("compute", "gke_cluster_name"): None,
+        ("compute", "gke_namespace"): "default",
+        ("compute", "ray_mode"): "vertex",
+        ("compute", "automl_mode"): "tabular_workflow",
+        ("output", "floor"): None,
+        ("output", "cap"): None,
+        ("output", "floor_col"): None,
+        ("output", "cap_col"): None,
+        ("output", "integer_rounding"): "none",
+        ("output", "quantiles"): None,
+        ("output", "underage_cost"): None,
+        ("output", "overage_cost"): None,
+        ("output", "target_quantile"): None,
+        ("ensemble", "top_k"): None,
+        ("ensemble", "parsimony_margin"): 0.0,
+        ("ensemble", "variant_policy"): "all",
+        ("ensemble", "similarity_smoothing"): 0.0,
+        ("data", "grid_policy"): "strict",
+        ("data", "trim_leading_zeros"): False,
+        ("data", "snapshot_millis"): None,
+        ("features", "trading_days"): False,
+        ("features", "censored_col"): None,
+        ("features", "outlier_policy"): "none",
+        ("features", "outlier_sigma"): 3.5,
+        ("features", "regime_routing"): False,
+        ("features", "include_univariate_baselines"): False,
+        ("features", "ablation_modes"): [],
+        ("features", "ablation_models"): [],
+        ("features", "monotonic_constraints"): {},
+        ("features", "holiday_window"): None,
+        ("features", "cold_start_transfer"): False,
+        ("features", "cold_start_min_obs"): 14,
+        ("features", "cold_start_method"): "auto",
+        ("features", "cold_start_matching"): "auto",
+        ("features", "supersession_map"): {},
+        ("features", "degree_day_cols"): {},
+        ("features", "similarity_cluster_feature"): False,
+        ("features", "similarity_method"): "hybrid",
+        ("features", "similarity_n_clusters"): "auto",
+        ("output", "calibration_method"): "conformal",
+        ("output", "aci_gamma"): 0.05,
+    }
+)
 
 
 def _descend(payload: dict[str, Any], path: Sequence[str]) -> dict[str, Any] | None:
@@ -336,87 +347,10 @@ def make_model_spec_hash(model_name: str, cfg: RunConfig) -> str:
     """
     from scale_forecasting.features import resolve_model_variant
 
+    from .spec_hash import hash_model_variant_spec
+
     spec = resolve_model_variant(cfg, model_name)
-    eff_f = spec.effective_cfg.features
-    uses_calendar = bool(
-        spec.model_cls.supports_future_covariates or spec.base_model in ("prophet", "arima_plus")
-    )
-    uses_py_calendar = bool(
-        spec.model_cls.supports_future_covariates and spec.base_model != "arima_plus"
-    )
-    clean_no_tm = {k: v for k, v in spec.clean_params.items() if k != "training_mode"}
-    features_payload: dict[str, Any] = {
-        "transform": eff_f.transform,
-        "holidays": sorted(eff_f.holidays) if uses_calendar else [],
-        "fourier": bool(eff_f.fourier) if uses_py_calendar else False,
-        "level_shift": bool(eff_f.level_shift) if uses_py_calendar else False,
-        "trading_days": bool(eff_f.trading_days) if uses_py_calendar else False,
-        "exog_lags": eff_f.exog_lags,
-        "censored_col": eff_f.censored_col,
-        "outlier_policy": eff_f.outlier_policy,
-        "outlier_sigma": eff_f.outlier_sigma if eff_f.outlier_policy != "none" else 3.5,
-        "regime_routing": eff_f.regime_routing,
-    }
-    if eff_f.simplex_sum is not None:
-        features_payload["simplex_sum"] = float(eff_f.simplex_sum)
-    if eff_f.monotonic_constraints:
-        features_payload["monotonic_constraints"] = dict(
-            sorted(eff_f.monotonic_constraints.items())
-        )
-    if eff_f.holiday_window is not None and uses_py_calendar and eff_f.holidays:
-        features_payload["holiday_window"] = eff_f.holiday_window.model_dump(mode="json")
-    if eff_f.cold_start_transfer:
-        features_payload["cold_start_transfer"] = True
-        features_payload["cold_start_min_obs"] = eff_f.cold_start_min_obs
-        features_payload["cold_start_method"] = eff_f.cold_start_method
-        if eff_f.cold_start_matching != "auto":
-            features_payload["cold_start_matching"] = eff_f.cold_start_matching
-    if eff_f.supersession_map:
-        features_payload["supersession_map"] = dict(sorted(eff_f.supersession_map.items()))
-    if eff_f.degree_day_cols:
-        features_payload["degree_day_cols"] = {
-            k: float(v) for k, v in sorted(eff_f.degree_day_cols.items())
-        }
-    if eff_f.similarity_cluster_feature:
-        features_payload["similarity_cluster_feature"] = True
-        features_payload["similarity_method"] = eff_f.similarity_method
-        features_payload["similarity_n_clusters"] = eff_f.similarity_n_clusters
-    elif spec.training_mode == "similarity_global":
-        if eff_f.similarity_method != "hybrid":
-            features_payload["similarity_method"] = eff_f.similarity_method
-        if eff_f.similarity_n_clusters != "auto":
-            features_payload["similarity_n_clusters"] = eff_f.similarity_n_clusters
-
-    output_payload = spec.effective_cfg.output.model_dump(mode="json")
-    output_payload.pop("ensure_bq_agent", None)
-    if output_payload.get("calibration_method") == "conformal":
-        output_payload.pop("calibration_method", None)
-    if output_payload.get("aci_gamma") == 0.05:
-        output_payload.pop("aci_gamma", None)
-
-    spec_payload: dict[str, Any] = {
-        "base_model": spec.base_model,
-        "training_mode": spec.training_mode,
-        "cov_profile": spec.cov_profile,
-        "covariates_used": list(spec.covariates_used),
-        "clean_params": clean_no_tm,
-        "features": features_payload,
-        "data": {
-            "source_table": cfg.data.source_table,
-            "ts_id_col": cfg.data.ts_id_col,
-            "date_col": cfg.data.date_col,
-            "target_col": cfg.data.target_col,
-            "freq": cfg.data.freq,
-            "horizon": cfg.data.horizon,
-            "grid_policy": cfg.data.grid_policy,
-            "trim_leading_zeros": cfg.data.trim_leading_zeros,
-        },
-        "backtest": cfg.backtest.model_dump(mode="json"),
-        "output": output_payload,
-        "hpo": cfg.hpo.model_dump(mode="json"),
-    }
-    raw = json.dumps(spec_payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+    return hash_model_variant_spec(spec, cfg)
 
 
 def make_ensemble_id(ensemble: EnsembleConfig) -> str:

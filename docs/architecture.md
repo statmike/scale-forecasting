@@ -6,7 +6,7 @@ out. Every module link points at the file you'd open next; the spine is small en
 afternoon.
 
 The design bet is **one capability per file** and **one unit of work everywhere**. A single function —
-[`worker.run_cell`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/worker.py) — fits, backtests, and predicts one
+[`worker.run_cell`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/worker/__init__.py) — fits, backtests, and predicts one
 `(series, model)` cell, and it runs *identically* on your laptop, inside a Spark task, and inside a
 Ray task. Everything else is plumbing that decides *which* cells run where and *where the results go*.
 
@@ -81,7 +81,7 @@ There are three ways a run begins, all converging on the same engines.
 | `gce_submit` | [`gce_submit.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/gce_submit.py) | Submit-side launcher for a **Compute Engine Single-VM** family (`runtime="gce"`): stages `scale_forecasting.zip` + `vertex_entry.py` + `config.json` to GCS, provisions a single Container-Optimized OS (`cos-stable`) VM with triple-redundant zero-orphan lifecycle guarantees (`maxRunDuration` + `instanceTerminationAction="DELETE"`, guest `trap cleanup EXIT` REST self-delete + `shutdown -h now`, and client `try ... finally` `delete_instance`), polls GCS status markers and instance state, and merges sizing telemetry onto the run header. |
 | `gke_submit` | [`gke_submit.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/gke_submit.py) | Submit-side launcher for a **Google Kubernetes Engine (`GKE`)** family (`runtime="gke"` or `ray_mode="gke"`): stages `scale_forecasting.zip` + `config.json` to GCS, targets a standing GKE cluster (`compute.gke_cluster_name` / `SF_GKE_CLUSTER`) or provisions an ephemeral regional/zonal GKE cluster with quota preflight and `try ... finally` teardown, submits a Kubernetes `batch/v1` Indexed Job (`gke_mode="job"` running `vertex_engine.py` with `JOB_COMPLETION_INDEX`) or a Ray-on-GKE workload (`gke_mode="ray"` running `ray_engine.py` with a Headless `Service` + Worker `Deployment` + Head `Job`, plus `build_kuberay_cluster_manifest`), polls the Kubernetes API to terminal state, and merges `$.sizing` / `$.sizing_executed` telemetry onto the run header. |
 | `automl_submit` | [`automl_submit.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/automl_submit.py) | Submit-side launcher for a **Vertex AI AutoML / Tabular Workflow** family (`runtime="vertex_automl"`): executes `automl_engine.run` to submit glass-box Kubeflow Pipelines (`automl_mode="tabular_workflow"`, default) or managed `AutoMLForecastingTrainingJob`s (`automl_mode="training_job"`), extracts `stage_1_tuning_result_artifact_uri` and `vertex_model_resource_name`, runs `BatchPredictionJob` with `generate_explanation=True`, and writes `CellResult`s and sizing telemetry to BigQuery. |
-| `playground` | [`playground.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/playground.py) | Local single-cell path — one `run_cell` on the driver, no cluster, no registry. The fastest way to see a model run. |
+| `playground` | [`playground.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/playground/__init__.py) | Local single-cell path — one `run_cell` on the driver, no cluster, no registry. The fastest way to see a model run. |
 
 `main.run` orchestrates the DAG ([`main.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/main.py)):
 
@@ -266,10 +266,10 @@ offline-testable without a cluster:
 
 ## Layer 4 — the unit of work (the heart)
 
-[`worker.run_cell(series, model_name, cfg, params=None)`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/worker.py) is the
+[`worker.run_cell(series, model_name, cfg, params=None)`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/worker/__init__.py) is the
 one function every engine calls, and the one to read first. It **never raises** — a failure becomes an
 error `CellResult`, so one bad series can't sink a 100k run. Its steps
-([`worker.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/worker.py)):
+([`worker.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/worker/__init__.py)):
 
 1. **Identity** — `make_run_id(cfg)` + `make_model_hash(...)` from
    [`registry/ids.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/registry/ids.py).
@@ -280,17 +280,17 @@ error `CellResult`, so one bad series can't sink a 100k run. Its steps
 4. **Resolve hyperparameters** — `_resolve_params`, which may call
    [`hpo.tune_model`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/hpo.py) for per-series HPO.
 5. **Backtest** (if `cfg.backtest.enabled`) — `backtest.backtest_cell(...)` lays out the folds and
-   fits a *fresh* model per fold ([`backtest.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/backtest.py)), scoring each
+   fits a *fresh* model per fold ([`backtest.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/backtest/__init__.py)), scoring each
    with [`metrics.compute_metrics`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/metrics/__init__.py).
 6. **Fit + predict + explain** — `features.build_features` → `model.fit(y, X)` → `model.predict(horizon, …)` → `model.diagnostics()` (including Tier 1 `feature_attributions()`) and `model.explain(horizon, X)` (attaching Tier 2 per-step `explanations` JSON to `preds`).
 7. **Persist** (if `cfg.compute.persist_models`) — `model.serialize()` to a GCS artifact.
 
-It returns a `CellResult` ([`worker.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/worker.py)) carrying the
+It returns a `CellResult` ([`worker.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/worker/__init__.py)) carrying the
 predictions (with optional `explanations`), OOF rows, metrics, best params, fit diagnostics, and fit time — the raw material the registry writes.
 
 Its pure downstream helpers, each a single-capability file:
-[`backtest.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/backtest.py) (fold layout),
-[`features.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/features.py) (transform + feature matrix),
+[`backtest.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/backtest/__init__.py) (fold layout),
+[`features.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/features/__init__.py) (transform + feature matrix),
 [`metrics/`](https://github.com/statmike/scale-forecasting/tree/main/src/scale_forecasting/metrics) (the metric panel, one file per
 metric, shared by worker, backtest, the ensemble scorer *and* the BigQuery engine).
 
@@ -450,7 +450,7 @@ everywhere, one job per family, one run" real.
 ## Where to start reading
 
 1. [`config.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/config.py) — the run contract (what a run *is*).
-2. [`worker.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/worker.py) — the unit of work (what actually runs per cell).
+2. [`worker.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/worker/__init__.py) — the unit of work (what actually runs per cell).
 3. [`models/base_model.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/models/base_model.py) — the model interface + registry.
 4. [`dag.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/dag.py) — how a config becomes a set of parallel family jobs.
 5. [`main.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/main.py) — how it's all orchestrated.

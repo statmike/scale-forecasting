@@ -1,24 +1,26 @@
-"""Pure-offline natural-language router for in-memory `Forecaster` / `PlaygroundRun` / `BakeOff`.
+"""Pure-offline natural-language router for in-memory forecast targets.
 
-Allows ``f.ask("Which model won and what was the FVA lift?")`` to work cleanly in pure offline
-environments (Path 1 Playground, unit tests, air-gapped CI) with **zero GCP credentials**,
-returning the exact same `BQAgentResponse` dataclass (`.answer`, `.sql`, `.df`, `.mode="offline"`)
-paired with the canonical BigQuery Golden SQL template from `golden_queries`.
+Allows ``.ask(...)`` to execute offline with zero GCP credentials, returning
+the identical ``BQAgentResponse`` contract paired with canonical Golden SQL.
+Imports ``BQAgentResponse`` from ``bq_agent.contracts`` (never ``client.py``),
+permanently severing SCC #7.
 """
 
 from __future__ import annotations
 
-import contextlib
 import logging
+import math
 from typing import TYPE_CHECKING, Any
 
-from .client import BQAgentResponse
-from .golden_queries import GoldenQuery, build_golden_queries
+from .contracts import BQAgentResponse, GoldenQuery
+from .golden_queries import build_golden_queries
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     import pandas as pd
+
+_PUNCTUATION_CHARS = "?.,!():;'\""
 
 _CATEGORY_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("fva", ("fva", "value added", "waterfall", "complexity", "naive", "lift")),
@@ -35,7 +37,6 @@ _CATEGORY_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "attention",
             "sbc",
             "regime",
-            "error",
         ),
     ),
     (
@@ -48,9 +49,22 @@ _CATEGORY_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ),
     ("forecasts", ("forecast", "yhat", "quantile", "p10", "p50", "p90", "uncertainty", "volume")),
     ("finops_and_realized", ("gpu", "provision", "runtime", "finops", "realized", "actuals")),
-    ("leaderboard", ("win", "won", "best", "leaderboard", "rank", "compare", "champion", "wape")),
+    (
+        "leaderboard",
+        ("win", "won", "best", "lowest", "leaderboard", "rank", "compare", "champion", "wape"),
+    ),
     ("executive_summary", ("summary", "scorecard", "s&op", "sop", "overview", "recent")),
 )
+
+
+def _tokenize_question(text: str) -> set[str]:
+    """Strip punctuation before filtering out short stop-word tokens."""
+    tokens: set[str] = set()
+    for raw in text.lower().split():
+        cleaned = raw.strip(_PUNCTUATION_CHARS)
+        if len(cleaned) > 2:
+            tokens.add(cleaned)
+    return tokens
 
 
 def match_golden_query(
@@ -59,27 +73,24 @@ def match_golden_query(
     project_id: str = "your-gcp-project-id",
     dataset_id: str = "scale_forecasting",
 ) -> GoldenQuery:
-    """Match a natural-language ``question`` to the closest `GoldenQuery` template."""
+    """Match a natural-language ``question`` to the closest ``GoldenQuery`` template."""
     q_lower = question.lower()
     queries = build_golden_queries(project_id, dataset_id)
 
     best_score = -1
     best_query = queries[0]
-    q_tokens = {tok.strip("?.,!():;'\"") for tok in q_lower.split() if len(tok) > 2}
+    q_tokens = _tokenize_question(q_lower)
 
-    target_category: str | None = None
-    for cat, kws in _CATEGORY_KEYWORDS:
-        if any(kw in q_lower for kw in kws):
-            target_category = cat
-            break
+    category_hits: dict[str, int] = {}
+    for category, keywords in _CATEGORY_KEYWORDS:
+        hits = sum(1 for kw in keywords if kw in q_lower)
+        if hits > 0:
+            category_hits[category] = hits
 
     for candidate in queries:
-        cand_tokens = {
-            tok.strip("?.,!():;'\"") for tok in candidate.question.lower().split() if len(tok) > 2
-        }
+        cand_tokens = _tokenize_question(candidate.question)
         overlap = len(q_tokens & cand_tokens) * 3
-        if target_category and candidate.category == target_category:
-            overlap += 5
+        overlap += category_hits.get(candidate.category, 0) * 5
         if overlap > best_score:
             best_score = overlap
             best_query = candidate
@@ -99,9 +110,9 @@ def _safe_extract_df(target: Any, *names: str) -> pd.DataFrame:
                 res = attr()
                 if isinstance(res, pd.DataFrame) and not res.empty:
                     return res.copy()
-            except Exception:  # noqa: BLE001 - graceful offline fallback across target types
+            except Exception as exc:  # noqa: BLE001 - graceful offline fallback across target types
+                logger.debug("Offline extraction %s() skipped: %s", name, exc)
                 continue
-    # Single-model PlaygroundRun fallback (`target.result` -> CellResult).
     cell_res = getattr(target, "result", None)
     if cell_res is not None:
         if "leaderboard_df" in names or "leaderboard" in names:
@@ -138,14 +149,13 @@ def build_offline_sop_summary_df(
     run_id: str | None = None,
     default_n_series: int = 0,
 ) -> pd.DataFrame:
-    """Compute a 1-row offline Executive S&OP Scorecard DataFrame mirroring
-    `v_executive_sop_summary`.
-    """
+    """Compute a 1-row offline Executive S&OP Scorecard aligned with ``v_executive_sop_summary``."""
     import pandas as pd
 
     rid = run_id or _infer_run_id(target)
     cfg = getattr(target, "_config", None) or getattr(target, "config", None)
     run_name = getattr(cfg, "run_name", rid) if cfg is not None else rid
+    source_table = getattr(getattr(cfg, "data", None), "source_table", None)
     lb = _safe_extract_df(target, "leaderboard_df", "leaderboard")
     preds = _safe_extract_df(target, "predictions_df", "predictions")
     model_col = (
@@ -153,11 +163,20 @@ def build_offline_sop_summary_df(
     )
     champ_model = str(lb.iloc[0][model_col]) if not lb.empty and model_col is not None else None
     champ_wape: float | None = None
+    champ_mae: float | None = None
     if not lb.empty:
-        for wcol in ("wape", "pooled_wape", "mean_wape"):
+        for wcol in ("pooled_wape", "wape", "mean_wape"):
             if wcol in lb.columns and pd.notna(lb.iloc[0][wcol]):
-                champ_wape = float(lb.iloc[0][wcol])
-                break
+                val = float(lb.iloc[0][wcol])
+                if math.isfinite(val):
+                    champ_wape = val
+                    break
+        for mcol in ("pooled_mae", "mae", "mean_mae"):
+            if mcol in lb.columns and pd.notna(lb.iloc[0][mcol]):
+                val = float(lb.iloc[0][mcol])
+                if math.isfinite(val):
+                    champ_mae = val
+                    break
     champ_mase = (
         float(lb.iloc[0]["mase"])
         if not lb.empty and "mase" in lb.columns and pd.notna(lb.iloc[0]["mase"])
@@ -174,8 +193,10 @@ def build_offline_sop_summary_df(
         else preds
     )
     date_col = "forecast_date" if "forecast_date" in champ_preds.columns else "ds"
+
     fva_lift: float | None = None
-    with contextlib.suppress(Exception):
+    baseline_wape: float | None = None
+    try:
         fva = _safe_extract_df(target, "fva_df", "fva_cascade_df")
         fcol = (
             "model_type"
@@ -188,8 +209,15 @@ def build_offline_sop_summary_df(
                 if not frow.empty and lcol in frow.columns and pd.notna(frow.iloc[0][lcol]):
                     fva_lift = float(frow.iloc[0][lcol])
                     break
+            for bcol in ("baseline_wape", "baseline_loss"):
+                if bcol in fva.columns and fva[bcol].notna().any():
+                    baseline_wape = float(fva[bcol].dropna().iloc[0])
+                    break
+    except Exception as exc:  # noqa: BLE001 - optional FVA frame on minimal offline targets
+        logger.debug("Skipping FVA extraction in offline S&OP summary: %s", exc)
+
     n_bias = 0
-    with contextlib.suppress(Exception):
+    try:
         bias_df = _safe_extract_df(target, "bias_report_df", "bias_df")
         if not bias_df.empty:
             bsub = (
@@ -202,19 +230,83 @@ def build_offline_sop_summary_df(
                 n_bias = int(statuses.isin({"over_forecasting", "under_forecasting"}).sum())
             elif "bias_alert" in bsub.columns:
                 n_bias = int(bsub["bias_alert"].fillna(False).astype(bool).sum())
+    except Exception as exc:  # noqa: BLE001 - optional bias frame on minimal offline targets
+        logger.debug("Skipping bias extraction in offline S&OP summary: %s", exc)
+
+    n_series = (
+        int(champ_preds["ts_id"].nunique())
+        if not champ_preds.empty and "ts_id" in champ_preds.columns
+        else default_n_series
+    )
+    n_models = (
+        int(lb[model_col].nunique())
+        if not lb.empty and model_col is not None
+        else (1 if champ_model else 0)
+    )
+    horizon_start = (
+        champ_preds[date_col].min()
+        if not champ_preds.empty and date_col in champ_preds.columns
+        else None
+    )
+    horizon_end = (
+        champ_preds[date_col].max()
+        if not champ_preds.empty and date_col in champ_preds.columns
+        else None
+    )
+    mean_width: float | None = None
+    if (
+        not champ_preds.empty
+        and "yhat_upper" in champ_preds.columns
+        and "yhat_lower" in champ_preds.columns
+    ):
+        widths = pd.to_numeric(champ_preds["yhat_upper"], errors="coerce") - pd.to_numeric(
+            champ_preds["yhat_lower"], errors="coerce"
+        )
+        if widths.notna().any():
+            mean_width = float(widths.mean())
+
+    exception_rate = float(n_bias / n_series) if n_series > 0 else 0.0
+    total_units = (
+        float(pd.to_numeric(champ_preds["yhat"], errors="coerce").sum())
+        if not champ_preds.empty and "yhat" in champ_preds.columns
+        else 0.0
+    )
+    total_lower = (
+        float(pd.to_numeric(champ_preds["yhat_lower"], errors="coerce").sum())
+        if not champ_preds.empty and "yhat_lower" in champ_preds.columns
+        else 0.0
+    )
+    total_upper = (
+        float(pd.to_numeric(champ_preds["yhat_upper"], errors="coerce").sum())
+        if not champ_preds.empty and "yhat_upper" in champ_preds.columns
+        else 0.0
+    )
+
     return pd.DataFrame.from_records(
         [
             {
+                # Canonical v_executive_sop_summary columns:
                 "run_id": rid,
-                "run_name": run_name,
-                "status": "COMPLETED",
                 "created_at": None,
-                "n_series": (
-                    int(champ_preds["ts_id"].nunique())
-                    if not champ_preds.empty and "ts_id" in champ_preds.columns
-                    else default_n_series
-                ),
+                "status": "COMPLETED",
+                "source_table": source_table,
+                "n_series": n_series,
+                "n_models": n_models,
+                "runtime_seconds": None,
                 "champion_model": champ_model,
+                "champion_pooled_wape": champ_wape,
+                "champion_pooled_mae": champ_mae,
+                "baseline_wape": baseline_wape,
+                "fva_relative_lift_pct": fva_lift,
+                "horizon_start_date": horizon_start,
+                "horizon_end_date": horizon_end,
+                "total_forecast_units": total_units,
+                "mean_interval_width": mean_width,
+                "n_exception_series": n_bias,
+                "exception_rate": exception_rate,
+                "n_gpu_waste_jobs": 0,
+                # Backward-compatible offline scorecard aliases:
+                "run_name": run_name,
                 "champion_wape": champ_wape,
                 "champion_mase": champ_mase,
                 "champion_coverage": champ_cov,
@@ -224,21 +316,8 @@ def build_offline_sop_summary_df(
                     if not champ_preds.empty and date_col in champ_preds.columns
                     else 0
                 ),
-                "total_forecast_units": (
-                    float(champ_preds["yhat"].sum())
-                    if not champ_preds.empty and "yhat" in champ_preds.columns
-                    else 0.0
-                ),
-                "total_lower_bound_units": (
-                    float(champ_preds["yhat_lower"].sum())
-                    if not champ_preds.empty and "yhat_lower" in champ_preds.columns
-                    else 0.0
-                ),
-                "total_upper_bound_units": (
-                    float(champ_preds["yhat_upper"].sum())
-                    if not champ_preds.empty and "yhat_upper" in champ_preds.columns
-                    else 0.0
-                ),
+                "total_lower_bound_units": total_lower,
+                "total_upper_bound_units": total_upper,
                 "n_bias_alert_skus": n_bias,
             }
         ]
@@ -253,10 +332,10 @@ def ask_offline(
     dataset_id: str = "scale_forecasting",
     conversation_id: str | None = None,
 ) -> BQAgentResponse:
-    """Answer ``question`` from in-memory ``target`` DataFrames and return a `BQAgentResponse`."""
+    """Answer ``question`` from in-memory ``target`` DataFrames."""
     import pandas as pd
 
-    if not question or not question.strip():
+    if not isinstance(question, str) or not question.strip():
         from ..errors import ConfigError
 
         raise ConfigError("question must be a non-empty string")
@@ -272,10 +351,13 @@ def ask_offline(
         df = _safe_extract_df(target, "sop_summary_df")
         if not df.empty:
             champ = df.iloc[0].get("champion_model", "champion")
-            units = df.iloc[0].get("total_forecast_units", 0.0)
+            raw_units = df.iloc[0].get("total_forecast_units", 0.0)
+            units = (
+                float(raw_units) if pd.notna(raw_units) and math.isfinite(float(raw_units)) else 0.0
+            )
             summary_lines.append(
                 f"Executive S&OP rollup for `{run_id}`: champion `{champ}` forecasts "
-                f"{float(units or 0.0):,.2f} total units."
+                f"{units:,.2f} total units."
             )
     elif golden.category == "fva":
         df = _safe_extract_df(target, "fva_df", "fva_cascade_df")
@@ -304,9 +386,24 @@ def ask_offline(
     elif golden.category == "forecasts":
         df = _safe_extract_df(target, "predictions_df", "predictions")
         if not df.empty and "yhat" in df.columns:
-            total_vol = float(df["yhat"].sum())
+            # Filter to the champion model when multiple models are present to avoid
+            # inflating cumulative forecast volume by the number of bakeoff models.
+            vol_df = df
+            if "model_type" in df.columns and df["model_type"].nunique() > 1:
+                lb = _safe_extract_df(target, "leaderboard_df", "leaderboard")
+                mcol = (
+                    "model_type"
+                    if "model_type" in lb.columns
+                    else ("model" if "model" in lb.columns else None)
+                )
+                if not lb.empty and mcol is not None:
+                    champ = str(lb.iloc[0][mcol])
+                    matched = df[df["model_type"].astype(str) == champ]
+                    if not matched.empty:
+                        vol_df = matched
+            total_vol = float(pd.to_numeric(vol_df["yhat"], errors="coerce").sum())
             summary_lines.append(
-                f"Forward forecast table for `{run_id}` contains {len(df)} row(s) "
+                f"Forward forecast table for `{run_id}` contains {len(vol_df)} row(s) "
                 f"(cumulative `yhat` = {total_vol:,.2f})."
             )
     elif golden.category == "explainability":
