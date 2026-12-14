@@ -220,8 +220,10 @@ def _cross_fitted_residuals(
     eff_folds = max(2, min(int(n_folds), max(2, n // 6)))
     preds = np.zeros_like(targets, dtype=np.float64)
 
-    # Interleaved modulo folds ensure every training fold spans the full seasonal & trend support
-    fold_ids = np.arange(n) % eff_folds
+    # Contiguous multi-block time-series folds (block_len=2..7) eliminate single-step interleaved
+    # autocorrelation leakage while keeping full-span trend & seasonal support on short panels.
+    block_len = max(2, min(7, n // max(1, eff_folds * 2)))
+    fold_ids = (np.arange(n) // block_len) % eff_folds
     reg = np.eye(p, dtype=np.float64) * float(l2_alpha)
     reg[0, 0] = 0.0  # Unpenalized intercept
 

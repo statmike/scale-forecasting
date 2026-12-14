@@ -386,9 +386,22 @@ class RunConfig(BaseModel):
         #    combination the per-block validator can't see (e.g. a T4 GPU inherited onto Dataproc
         #    Serverless) fails at load rather than at submit. Resolution is pure; the DAG
         #    orchestrator reuses the same resolver, so a validated config needs no re-check.
-        fams_to_check = tuple(self.compute.families) if self.compute.families else ("statistical",)
-        for fam in fams_to_check:
-            self.resolve_family_compute(fam)
+        from .errors import ModelError
+        from .models import get_model
+
+        active_fams: list[str] = []
+        for m in self.models:
+            try:
+                model_fam = get_model(m).family
+            except (ConfigError, ModelError):
+                continue
+            if model_fam != "native":
+                active_fams.append(model_fam)
+        fams_to_check = tuple(dict.fromkeys([*self.compute.families, *active_fams])) or (
+            "statistical",
+        )
+        for check_fam in fams_to_check:
+            self.resolve_family_compute(check_fam)
 
         return self
 
@@ -683,9 +696,8 @@ class RunConfig(BaseModel):
                 accelerator_count=accelerator_count if hardware == "gpu" else 1,
             )
             if runtime == "gce":
-                if (ov.workers is not None and ov.workers > 1) or (
-                    ov.runtime is None and self.compute.workers > 1
-                ):
+                eff_gce_workers = ov.workers if ov.workers is not None else self.compute.workers
+                if eff_gce_workers > 1:
                     raise ValueError(
                         f"family '{family}': runtime='gce' supports single-VM execution only "
                         "(workers=1); use runtime='vertex' or runtime='gke' for multi-worker pools"

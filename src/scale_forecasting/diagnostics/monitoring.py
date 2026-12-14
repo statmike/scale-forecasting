@@ -232,7 +232,8 @@ def compute_revision_stability(
         piv = grp.pivot_table(index="_dt", columns="_run_order", values="_yh", aggfunc="mean")
         if piv.shape[1] < 2:
             continue
-        diffs: list[float] = []
+        abs_diffs: list[float] = []
+        signed_diffs: list[float] = []
         pct_jumps: list[float] = []
         overlap_dates: set[Any] = set()
         run_cols = sorted(piv.columns)
@@ -244,15 +245,16 @@ def compute_revision_stability(
             prev_v = pair[c_prev].to_numpy(dtype=float)
             curr_v = pair[c_curr].to_numpy(dtype=float)
             delta = curr_v - prev_v
-            diffs.extend(np.abs(delta).tolist())
+            signed_diffs.extend(delta.tolist())
+            abs_diffs.extend(np.abs(delta).tolist())
             denom = np.maximum(np.abs(prev_v), 1e-6)
             pct_jumps.extend((np.abs(delta) / denom).tolist())
 
-        if not diffs:
+        if not abs_diffs:
             continue
         mean_fc = float(np.nanmean(piv.to_numpy(dtype=float)))
-        mar = float(np.mean(diffs))
-        rev_std = float(np.std(diffs))
+        mar = float(np.mean(abs_diffs))
+        rev_std = float(np.std(signed_diffs))
         rev_cov = rev_std / max(abs(mean_fc), 1e-6)
         max_jump = float(np.max(pct_jumps))
         flagged = bool(max_jump >= float(jump_threshold_pct))
@@ -297,7 +299,7 @@ def compute_exceptions_queue(
 
     1. ``worse_than_naive``: Model's held-out backtest loss exceeds the naive benchmark on this
        series.
-    2. ``chronic_bias``: Trigg Tracking Signal $|\\text{TS}| \\ge 4.0$ or $\\ge 2$ consecutive
+    2. ``chronic_bias``: Brown's Tracking Signal $|\\text{TS}| \\ge 4.0$ or $\\ge 2$ consecutive
        biased folds (chronic over- or under-forecasting).
     3. ``realized_drift``: Realized live error exceeds $1.5\\times$ expected backtest error.
     4. ``whipsaw_jump``: Cross-run forecast revision jump $\\ge 30\\%$ on an overlapping date.
@@ -383,7 +385,7 @@ def compute_exceptions_queue(
                 )
                 cell_flags[key].append("chronic_bias")
                 cell_reasons[key].append(
-                    f"Chronic {direction}: bias={b_pct * 100:+.1f}%, Trigg TS={t_sig:+.1f}."
+                    f"Chronic {direction}: bias={b_pct * 100:+.1f}%, Brown TS={t_sig:+.1f}."
                 )
                 cell_sev[key] += min(35.0, 5.0 * abs(t_sig))
 

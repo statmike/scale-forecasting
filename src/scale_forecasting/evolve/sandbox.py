@@ -45,6 +45,7 @@ from .sandbox_ast import (
     SAFE_BUILTINS,
     SandboxValidationResult,
     validate_candidate_ast,
+    wrap_safe_module,
 )
 
 _log = get_logger(__name__)
@@ -87,21 +88,20 @@ _FORKSERVER_PRELOAD: tuple[str, ...] = (
     "scale_forecasting.evolve.sandbox",
 )
 _BLOCKED_AUDIT_PREFIXES: tuple[str, ...] = (
+    "pickle.find_class",
+    "builtins.eval",
     "ctypes.",
     "subprocess.",
-    "socket.connect",
-    "socket.bind",
-    "socket.getaddrinfo",
-    "socket.sendmsg",
-    "socket.sendto",
+    "socket.",
     "urllib.",
-    "http.client.",
+    "http.",
     "os.system",
     "os.popen",
     "os.exec",
     "os.spawn",
     "os.fork",
     "os.posix_spawn",
+    "os.open",
     "os.remove",
     "os.unlink",
     "os.rename",
@@ -126,6 +126,25 @@ _BLOCKED_AUDIT_PREFIXES: tuple[str, ...] = (
     "sys.setprofile",
     "sys.addaudithook",
 )
+_BLOCKED_AUDIT_IMPORT_MODULES: frozenset[str] = frozenset(
+    {
+        "pyarrow.fs",
+        "pyarrow._fs",
+        "pyarrow.filesystem",
+        "pickle",
+        "_pickle",
+        "marshal",
+        "shelve",
+        "ctypes",
+        "_ctypes",
+        "socket",
+        "_socket",
+        "urllib",
+        "http",
+        "subprocess",
+        "_posixsubprocess",
+    }
+)
 _PATH_RESTRICTED_AUDIT_EVENTS: frozenset[str] = frozenset(
     {"os.listdir", "os.scandir", "os.stat", "os.lstat"}
 )
@@ -135,30 +154,37 @@ _SAFE_GETFRAME_STDLIB_NAMES: frozenset[str] = frozenset(
 
 _forkserver_lock = threading.Lock()
 _forkserver_ctx: Any = None
+_child_audit_armed: bool = False
+_child_compile_locked: bool = False
 
 
 def compile_candidate_symbol(code: str, entrypoint: str) -> Any:
     """Validate ``code`` with :func:`validate_candidate_ast` and return ``entrypoint``."""
+    global _child_compile_locked
     validation = validate_candidate_ast(code)
     if not validation.valid:
         raise ConfigError(f"Candidate failed AST security sandbox: {validation.reason}")
 
+    safe_np = wrap_safe_module(np)
+    safe_pd = wrap_safe_module(pd)
     env: dict[str, Any] = {
         "__builtins__": dict(SAFE_BUILTINS),
-        "np": np,
-        "numpy": np,
-        "pd": pd,
-        "pandas": pd,
-        "math": math,
-        "statistics": statistics,
-        "scipy": scipy,
-        "stats": scipy_stats,
+        "np": safe_np,
+        "numpy": safe_np,
+        "pd": safe_pd,
+        "pandas": safe_pd,
+        "math": wrap_safe_module(math),
+        "statistics": wrap_safe_module(statistics),
+        "scipy": wrap_safe_module(scipy),
+        "stats": wrap_safe_module(scipy_stats),
         "BaseModel": BaseModel,
         "ModelContext": ModelContext,
         "DEFAULT_QUANTILES": DEFAULT_QUANTILES,
         "AutoPolicyWeights": AutoPolicyWeights,
     }
     compiled = compile(code, filename="<evolve_candidate>", mode="exec")
+    if _child_audit_armed:
+        _child_compile_locked = True
     exec(compiled, env)
     if entrypoint not in env:
         raise ConfigError(f"Candidate code did not define required entrypoint '{entrypoint}'.")
@@ -220,6 +246,7 @@ def _preimport_validated_modules(code: str) -> None:
 
 def _install_child_audit_hook() -> None:
     """Install a permanent child-only ``sys.addaudithook`` blocking escapes irrevocably."""
+    global _child_audit_armed
     allowed_prefixes = tuple(
         os.path.realpath(p)
         for p in (sys.prefix, sys.base_prefix, sys.exec_prefix, os.path.dirname(__file__))
@@ -238,6 +265,14 @@ def _install_child_audit_hook() -> None:
             resolved == root or resolved.startswith(root + os.sep) for root in allowed_prefixes
         )
 
+    def _is_blocked_import(mod_arg: Any) -> bool:
+        if not isinstance(mod_arg, str) or not mod_arg:
+            return False
+        for blocked in _BLOCKED_AUDIT_IMPORT_MODULES:
+            if mod_arg == blocked or mod_arg.startswith(blocked + "."):
+                return True
+        return False
+
     def _is_safe_stdlib_getframe(args: tuple[Any, ...]) -> bool:
         if not args:
             return False
@@ -255,6 +290,10 @@ def _install_child_audit_hook() -> None:
     def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         if event.startswith(_BLOCKED_AUDIT_PREFIXES):
             raise PermissionError(f"Sandbox audit hook blocked '{event}'.")
+        if event == "compile" and _child_compile_locked:
+            raise PermissionError("Sandbox audit hook blocked 'compile' after candidate setup.")
+        if event == "import" and args and _is_blocked_import(args[0]):
+            raise PermissionError(f"Sandbox audit hook blocked import of '{args[0]}'.")
         if event == "sys._getframe" and not _is_safe_stdlib_getframe(args):
             raise PermissionError("Sandbox audit hook blocked 'sys._getframe'.")
         if event in _PATH_RESTRICTED_AUDIT_EVENTS:
@@ -266,9 +305,10 @@ def _install_child_audit_hook() -> None:
             mode_arg = str(args[1]) if len(args) > 1 and args[1] is not None else "r"
             if any(flag in mode_arg for flag in ("w", "a", "x", "+")):
                 raise PermissionError(f"Sandbox audit hook blocked write open ({mode_arg!r}).")
-            if isinstance(path_arg, (str, bytes, os.PathLike)) and not _is_allowed_path(path_arg):
+            if isinstance(path_arg, int) or not _is_allowed_path(path_arg):
                 raise PermissionError("Sandbox audit hook blocked host file read.")
 
+    _child_audit_armed = True
     sys.addaudithook(_audit_hook)
 
 

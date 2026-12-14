@@ -34,8 +34,10 @@ class Pinball(BaseMetric):
         if bounds is None:
             return float("nan")
         lower, upper = bounds
-        lo = _pinball_q(ctx.y_true, lower, LOWER_Q)
-        up = _pinball_q(ctx.y_true, upper, UPPER_Q)
+        lo_q = ctx.lower_q if 0.0 < ctx.lower_q < 1.0 else LOWER_Q
+        hi_q = ctx.upper_q if 0.0 < ctx.upper_q < 1.0 else UPPER_Q
+        lo = _pinball_q(ctx.y_true, lower, lo_q)
+        up = _pinball_q(ctx.y_true, upper, hi_q)
         return float(np.mean([lo, up]))
 
 

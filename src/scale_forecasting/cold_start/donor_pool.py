@@ -642,6 +642,27 @@ def _project_archetype_from_donors(
     )
 
 
+DEFAULT_MAX_LODO_DONORS: int = 100
+
+
+def _select_stratified_lodo_donors(
+    donors: Sequence[DonorProfile],
+    *,
+    max_lodo_donors: int,
+    min_traj_len: int,
+) -> list[DonorProfile]:
+    """Deterministically cap LODO-CV donors via quantile stratification on scale & volatility."""
+    eligible = [d for d in donors if d.raw_launch_trajectory.size >= min_traj_len]
+    cap = max(2, int(max_lodo_donors))
+    if len(eligible) <= cap:
+        return eligible
+    # Sort deterministically by (mean_level, cv, ts_id) and take evenly spaced quantile indices
+    # so all scale/volatility strata remain represented while bounding O(N^2) LODO-CV cost.
+    ordered = sorted(eligible, key=lambda d: (float(d.mean_level), float(d.cv), str(d.ts_id)))
+    idxs = np.unique(np.linspace(0, len(ordered) - 1, cap, dtype=int))
+    return [ordered[int(i)] for i in idxs]
+
+
 def _evaluate_lodo_cv(
     donors: Sequence[DonorProfile],
     *,
@@ -649,6 +670,7 @@ def _evaluate_lodo_cv(
     horizon: int = 14,
     prefix_len: int = 5,
     kappa: float = _DEFAULT_KAPPA,
+    max_lodo_donors: int = DEFAULT_MAX_LODO_DONORS,
 ) -> tuple[ColdStartArchetype, float]:
     """Run Leave-One-Donor-Out CV across ``donors`` to pick the best cold-start archetype.
 
@@ -658,6 +680,14 @@ def _evaluate_lodo_cv(
         return "analog_transfer", 0.0
 
     h_eval = max(3, min(int(horizon), 14))
+    eval_donors = _select_stratified_lodo_donors(
+        donors,
+        max_lodo_donors=max_lodo_donors,
+        min_traj_len=prefix_len + h_eval,
+    )
+    if len(eval_donors) < 2:
+        return "analog_transfer", 0.0
+
     candidates: tuple[
         Literal["analog_transfer", "bass_diffusion", "weibull_lifecycle", "arps_decline"], ...
     ] = (
@@ -670,11 +700,9 @@ def _evaluate_lodo_cv(
     naive_abs_err = 0.0
     total_actual = 0.0
 
-    for idx, held_out in enumerate(donors):
+    for idx, held_out in enumerate(eval_donors):
         traj = held_out.raw_launch_trajectory
-        if traj.size < prefix_len + h_eval:
-            continue
-        others = [d for j, d in enumerate(donors) if j != idx]
+        others = [d for j, d in enumerate(eval_donors) if j != idx]
         y_pref = traj[:prefix_len]
         y_true = traj[prefix_len : prefix_len + h_eval]
         denom_sum = float(np.sum(np.abs(y_true)))
@@ -727,6 +755,7 @@ def build_cold_start_donor_pool(
     oof_df: pd.DataFrame | None = None,
     quantiles: Sequence[float] = DEFAULT_QUANTILES,
     apply_supersession: bool = True,
+    max_lodo_donors: int = DEFAULT_MAX_LODO_DONORS,
 ) -> ColdStartDonorPool:
     """Build a `ColdStartDonorPool` from all mature series (`n_obs >= min_obs`) in ``panel_df``."""
     _ = (text_cols, attribute_cols, embedding_col)
@@ -934,6 +963,7 @@ def build_cold_start_donor_pool(
                 horizon=eff_horizon,
                 prefix_len=max(2, min(eff_min_obs // 2, 6)),
                 kappa=kappa_g,
+                max_lodo_donors=max_lodo_donors,
             )
             group_archetypes[g_key] = arch_win
             group_oof_lift[g_key] = lift_val

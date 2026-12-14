@@ -17,6 +17,26 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
+from .sandbox_policy import (
+    ALLOWED_BASEMODEL_PROTECTED_ATTRS,
+    ALLOWED_DUNDER_ATTRS,
+    ALLOWED_EXACT_MODULES,
+    ALLOWED_MODULES,
+    ALLOWED_SF_SYMBOLS,
+    ALLOWED_STDLIB_SYMBOLS,
+    BLOCKED_MODULE_ATTRS,
+    MAX_AST_NODES,
+    PROHIBITED_CALLS,
+    PROHIBITED_DUNDER_ATTRS,
+    PROHIBITED_IDENTIFIERS,
+    PROHIBITED_IO_METHODS,
+    PROHIBITED_MODULES,
+    PROHIBITED_PRIVATE_ATTRS,
+    PROHIBITED_SUBMODULE_ATTRS,
+    PROTECTED_CONTRACT_NAMES,
+    SAFE_SCIENTIFIC_ROOTS,
+)
+
 __all__ = [
     "ALLOWED_MODULES",
     "PROHIBITED_CALLS",
@@ -24,462 +44,8 @@ __all__ = [
     "SAFE_BUILTINS",
     "SandboxValidationResult",
     "validate_candidate_ast",
+    "wrap_safe_module",
 ]
-
-PROHIBITED_MODULES: frozenset[str] = frozenset(
-    {
-        "os",
-        "sys",
-        "subprocess",
-        "socket",
-        "urllib",
-        "http",
-        "pathlib",
-        "shutil",
-        "ctypes",
-        "pickle",
-        "builtins",
-        "importlib",
-        "multiprocessing",
-        "threading",
-        "signal",
-        "tempfile",
-        "glob",
-        "io",
-        "pty",
-        "fcntl",
-        "resource",
-        "inspect",
-        "code",
-        "marshal",
-        "shelve",
-        "requests",
-        "httpx",
-        "aiohttp",
-        "operator",
-        "types",
-        "gc",
-        "traceback",
-        "linecache",
-        "weakref",
-        "contextlib",
-        "warnings",
-        "runpy",
-        "site",
-        "sysconfig",
-        "platform",
-        "pkgutil",
-        "zipimport",
-        "posix",
-        "nt",
-        "codecs",
-        "atexit",
-        "faulthandler",
-        "mmap",
-        "bdb",
-        "pdb",
-        "dis",
-        "ast",
-        "pydoc",
-        "shlex",
-        "logging",
-        "ssl",
-        "sqlite3",
-        "zipfile",
-        "tarfile",
-        "gzip",
-        "bz2",
-        "lzma",
-        "csv",
-        "concurrent",
-        "asyncio",
-        "select",
-        "selectors",
-    }
-)
-
-ALLOWED_MODULES: frozenset[str] = frozenset(
-    {
-        "__future__",
-        "numpy",
-        "pandas",
-        "scipy",
-        "statsmodels",
-        "sklearn",
-        "math",
-        "statistics",
-        "scale_forecasting",
-        "typing",
-        "collections",
-        "dataclasses",
-        "functools",
-        "itertools",
-    }
-)
-
-_ALLOWED_EXACT_MODULES: frozenset[str] = frozenset(
-    {
-        "__future__",
-        "math",
-        "statistics",
-        "typing",
-        "collections",
-        "collections.abc",
-        "dataclasses",
-        "functools",
-        "itertools",
-        "numpy",
-        "numpy.linalg",
-        "numpy.fft",
-        "numpy.random",
-        "numpy.polynomial",
-        "pandas",
-        "pandas.api",
-        "pandas.api.types",
-        "pandas.tseries",
-        "pandas.tseries.offsets",
-        "scipy",
-        "scipy.stats",
-        "scipy.optimize",
-        "scipy.linalg",
-        "scipy.signal",
-        "scipy.interpolate",
-        "scipy.special",
-        "scipy.spatial",
-        "scipy.spatial.distance",
-        "scipy.fft",
-        "scipy.ndimage",
-        "scipy.sparse",
-        "statsmodels",
-        "statsmodels.api",
-        "statsmodels.tsa",
-        "statsmodels.tsa.holtwinters",
-        "statsmodels.tsa.seasonal",
-        "statsmodels.tsa.stattools",
-        "statsmodels.tsa.statespace",
-        "statsmodels.tsa.statespace.sarimax",
-        "statsmodels.tsa.ar_model",
-        "statsmodels.tsa.arima.model",
-        "statsmodels.regression.linear_model",
-        "sklearn",
-        "sklearn.base",
-        "sklearn.cluster",
-        "sklearn.decomposition",
-        "sklearn.ensemble",
-        "sklearn.gaussian_process",
-        "sklearn.isotonic",
-        "sklearn.linear_model",
-        "sklearn.metrics",
-        "sklearn.neighbors",
-        "sklearn.pipeline",
-        "sklearn.preprocessing",
-        "sklearn.svm",
-        "sklearn.tree",
-        "scale_forecasting.models.base_model",
-        "scale_forecasting.evolve.policy_weights",
-        "scale_forecasting.evolve.targets",
-    }
-)
-
-_ALLOWED_SF_SYMBOLS: Mapping[str, frozenset[str]] = MappingProxyType(
-    {
-        "scale_forecasting.models.base_model": frozenset(
-            {"BaseModel", "ModelContext", "DEFAULT_QUANTILES"}
-        ),
-        "scale_forecasting.evolve.policy_weights": frozenset({"AutoPolicyWeights"}),
-        "scale_forecasting.evolve.targets": frozenset({"AutoPolicyWeights"}),
-    }
-)
-
-_ALLOWED_STDLIB_SYMBOLS: Mapping[str, frozenset[str]] = MappingProxyType(
-    {
-        "__future__": frozenset({"annotations"}),
-        "typing": frozenset(
-            {
-                "Annotated",
-                "Any",
-                "Callable",
-                "ClassVar",
-                "Dict",
-                "Final",
-                "Generic",
-                "Iterable",
-                "Iterator",
-                "List",
-                "Literal",
-                "Mapping",
-                "MutableMapping",
-                "MutableSequence",
-                "Optional",
-                "Protocol",
-                "Sequence",
-                "Set",
-                "Tuple",
-                "Type",
-                "TypedDict",
-                "TypeVar",
-                "Union",
-                "cast",
-                "overload",
-            }
-        ),
-        "collections": frozenset({"Counter", "OrderedDict", "defaultdict", "deque"}),
-        "collections.abc": frozenset(
-            {
-                "Callable",
-                "Collection",
-                "Iterable",
-                "Iterator",
-                "Mapping",
-                "MutableMapping",
-                "MutableSequence",
-                "MutableSet",
-                "Sequence",
-                "Set",
-            }
-        ),
-        "dataclasses": frozenset(
-            {"asdict", "astuple", "dataclass", "field", "fields", "is_dataclass", "replace"}
-        ),
-        "functools": frozenset({"lru_cache", "partial", "reduce", "wraps"}),
-        "itertools": frozenset(
-            {
-                "accumulate",
-                "chain",
-                "combinations",
-                "combinations_with_replacement",
-                "compress",
-                "count",
-                "cycle",
-                "dropwhile",
-                "filterfalse",
-                "groupby",
-                "islice",
-                "pairwise",
-                "permutations",
-                "product",
-                "repeat",
-                "starmap",
-                "takewhile",
-                "tee",
-                "zip_longest",
-            }
-        ),
-    }
-)
-
-_PROHIBITED_PRIVATE_ATTRS: frozenset[str] = frozenset(
-    {
-        "_abc_impl",
-        "_builtins",
-        "_ctypes",
-        "_current_frames",
-        "_frozen_importlib",
-        "_frozen_importlib_external",
-        "_getframe",
-        "_imp",
-        "_io",
-        "_libs",
-        "_modules",
-        "_os",
-        "_posixsubprocess",
-        "_sys",
-        "_thread",
-    }
-)
-
-_ALLOWED_BASEMODEL_PROTECTED_ATTRS: frozenset[str] = frozenset(
-    {
-        "_assemble_frame",
-        "_forecast_exog",
-        "_forecast_index",
-        "_forecast_steps",
-        "_future_index",
-        "_set_residuals",
-    }
-)
-
-PROHIBITED_CALLS: frozenset[str] = frozenset(
-    {
-        "eval",
-        "exec",
-        "open",
-        "compile",
-        "__import__",
-        "getattr",
-        "setattr",
-        "delattr",
-        "globals",
-        "locals",
-        "vars",
-        "input",
-        "breakpoint",
-        "help",
-        "memoryview",
-        "system",
-        "popen",
-        "format",
-        "format_map",
-        "attrgetter",
-        "methodcaller",
-        "itemgetter",
-        "addaudithook",
-        "audit",
-        "settrace",
-        "setprofile",
-    }
-)
-
-_PROHIBITED_IO_METHODS: frozenset[str] = frozenset(
-    {
-        "to_csv",
-        "to_parquet",
-        "to_pickle",
-        "to_json",
-        "to_excel",
-        "to_sql",
-        "to_feather",
-        "to_hdf",
-        "to_html",
-        "to_clipboard",
-        "to_gbq",
-        "to_orc",
-        "to_stata",
-        "to_xml",
-        "read_csv",
-        "read_pickle",
-        "read_parquet",
-        "read_json",
-        "read_table",
-        "read_excel",
-        "read_html",
-        "read_sql",
-        "read_sql_query",
-        "read_sql_table",
-        "read_feather",
-        "read_hdf",
-        "read_fwf",
-        "read_xml",
-        "read_clipboard",
-        "read_orc",
-        "read_stata",
-        "read_sas",
-        "read_spss",
-        "read_gbq",
-        "load",
-        "loads",
-        "save",
-        "saves",
-        "savez",
-        "savez_compressed",
-        "loadtxt",
-        "savetxt",
-        "genfromtxt",
-        "fromfile",
-        "tofile",
-        "memmap",
-        "fromregex",
-        "urlopen",
-        "urlretrieve",
-        "load_library",
-        "as_ctypes",
-        "ndpointer",
-        "get_handle",
-        "TextFileReader",
-        "query",
-    }
-)
-
-_PROHIBITED_SUBMODULE_ATTRS: frozenset[str] = frozenset(
-    {
-        "ctypeslib",
-        "f2py",
-        "distutils",
-        "testing",
-        "io",
-        "iolib",
-        "datasets",
-        "externals",
-        "compat",
-        "lib",
-        "core",
-        "util",
-        "utils",
-        "_abc_impl",
-        "operator",
-        "gc",
-        "inspect",
-        "builtins",
-        "importlib",
-        "ctypes",
-        "shutil",
-        "tempfile",
-        "glob",
-        "pickle",
-        "marshal",
-        "codecs",
-        "runpy",
-        "traceback",
-        "linecache",
-        "code",
-        "modules",
-        "exc_info",
-    }
-)
-
-_PROHIBITED_DUNDER_ATTRS: frozenset[str] = frozenset(
-    {
-        "__subclasses__",
-        "__bases__",
-        "__mro__",
-        "__globals__",
-        "__code__",
-        "__builtins__",
-        "__dict__",
-        "__class__",
-        "__closure__",
-        "__loader__",
-        "__spec__",
-        "__traceback__",
-        "tb_frame",
-        "f_builtins",
-        "f_globals",
-        "f_locals",
-        "f_back",
-        "gi_frame",
-        "cr_frame",
-        "ag_frame",
-        "os",
-        "sys",
-        "subprocess",
-        "urllib",
-        "socket",
-        "pathlib",
-    }
-)
-
-_PROHIBITED_IDENTIFIERS: frozenset[str] = frozenset(
-    {
-        "__builtins__",
-        "__import__",
-        "__loader__",
-        "__spec__",
-        "__file__",
-        "eval",
-        "exec",
-        "open",
-        "compile",
-        "getattr",
-        "setattr",
-        "delattr",
-        "globals",
-        "locals",
-        "vars",
-    }
-)
-
-_ALLOWED_DUNDER_ATTRS: frozenset[str] = frozenset({"__init__"})
-_MAX_AST_NODES: int = 2500
 
 
 @dataclass(frozen=True)
@@ -516,12 +82,12 @@ def _validate_module_path(
     if root_mod in PROHIBITED_MODULES:
         violations.append(f"Prohibited import '{mod_name}'.")
     elif root_mod == "scale_forecasting" and (
-        not allow_sf_module or mod_name not in _ALLOWED_SF_SYMBOLS
+        not allow_sf_module or mod_name not in ALLOWED_SF_SYMBOLS
     ):
         violations.append(
             f"Import '{mod_name}' is not an allowed scale_forecasting sandbox contract."
         )
-    elif mod_name and mod_name not in _ALLOWED_EXACT_MODULES:
+    elif mod_name and mod_name not in ALLOWED_EXACT_MODULES:
         violations.append(f"Import '{mod_name}' is not in the allowed scientific module whitelist.")
 
 
@@ -540,50 +106,30 @@ def _is_basemodel_subclass(class_node: ast.ClassDef) -> bool:
     return any(isinstance(base, ast.Name) and base.id == "BaseModel" for base in class_node.bases)
 
 
-def _iter_live_nodes(stmts: Sequence[ast.stmt]) -> Sequence[ast.AST]:
-    """Walk statements while skipping trivially dead constant-false branches."""
-    collected: list[ast.AST] = []
-
-    def _walk(node: ast.AST) -> None:
-        if isinstance(node, ast.If):
-            if isinstance(node.test, ast.Constant) and not node.test.value:
-                for sub in node.orelse:
-                    _walk(sub)
-                return
-            if isinstance(node.test, ast.Constant) and node.test.value:
-                for sub in node.body:
-                    _walk(sub)
-                return
-        if (
-            isinstance(node, ast.While)
-            and isinstance(node.test, ast.Constant)
-            and not node.test.value
-        ):
-            for sub in node.orelse:
-                _walk(sub)
-            return
-        collected.append(node)
-        for child in ast.iter_child_nodes(node):
-            _walk(child)
-
-    for stmt in stmts:
-        _walk(stmt)
-    return collected
+def _is_bare_property_decorator(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Return True only when ``fn_node`` has a single bare ``@property`` decorator."""
+    return (
+        len(fn_node.decorator_list) == 1
+        and isinstance(fn_node.decorator_list[0], ast.Name)
+        and fn_node.decorator_list[0].id == "property"
+    )
 
 
 def _collect_class_self_attrs(class_node: ast.ClassDef) -> frozenset[str]:
-    """Return safe single-underscore attributes written on ``self`` inside a ``BaseModel`` class."""
+    """Return safe ``self._*`` attrs written inside plain ``BaseModel`` methods."""
     if not _is_basemodel_subclass(class_node):
         return frozenset()
     assigned: set[str] = set()
     for item in class_node.body:
         if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
+        if item.decorator_list:
+            continue
         if not item.args.args or item.args.args[0].arg != "self":
             continue
         if _method_rebinds_self(item):
             continue
-        for sub in _iter_live_nodes(item.body):
+        for sub in ast.walk(item):
             if (
                 isinstance(sub, ast.Attribute)
                 and isinstance(sub.ctx, ast.Store)
@@ -591,7 +137,7 @@ def _collect_class_self_attrs(class_node: ast.ClassDef) -> frozenset[str]:
                 and sub.value.id == "self"
                 and sub.attr.startswith("_")
                 and not sub.attr.startswith("__")
-                and sub.attr not in _PROHIBITED_PRIVATE_ATTRS
+                and sub.attr not in PROHIBITED_PRIVATE_ATTRS
             ):
                 assigned.add(sub.attr)
     return frozenset(assigned)
@@ -609,12 +155,16 @@ class _SandboxAstVisitor(ast.NodeVisitor):
 
     def generic_visit(self, node: ast.AST) -> None:
         self.node_count += 1
-        if self.node_count > _MAX_AST_NODES:
-            self.violations.append(f"AST node count exceeds maximum limit ({_MAX_AST_NODES}).")
+        if self.node_count > MAX_AST_NODES:
+            self.violations.append(f"AST node count exceeds maximum limit ({MAX_AST_NODES}).")
             return
         super().generic_visit(node)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        if node.name in PROTECTED_CONTRACT_NAMES:
+            self.violations.append(
+                f"Prohibited shadowing of sandbox contract '{node.name}' via class definition."
+            )
         if node.keywords:
             self.violations.append("Prohibited class keyword arguments or metaclass in sandbox.")
         is_bm = _is_basemodel_subclass(node)
@@ -629,13 +179,30 @@ class _SandboxAstVisitor(ast.NodeVisitor):
             self._class_is_basemodel.pop()
 
     def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        if node.name in PROTECTED_CONTRACT_NAMES:
+            self.violations.append(
+                f"Prohibited shadowing of sandbox contract '{node.name}' via function definition."
+            )
+        all_params = [
+            *node.args.posonlyargs,
+            *node.args.args,
+            *node.args.kwonlyargs,
+            *(a for a in (node.args.vararg, node.args.kwarg) if a is not None),
+        ]
+        for param in all_params:
+            if param.arg in PROTECTED_CONTRACT_NAMES:
+                self.violations.append(
+                    f"Prohibited shadowing of sandbox contract '{param.arg}' via parameter."
+                )
         in_class = bool(self._class_self_attrs) and (
             not self._in_self_method or not self._in_self_method[-1]
         )
         is_bm = bool(self._class_is_basemodel) and self._class_is_basemodel[-1]
+        has_safe_decorator = (not node.decorator_list) or _is_bare_property_decorator(node)
         is_self_method = (
             in_class
             and is_bm
+            and has_safe_decorator
             and bool(node.args.args)
             and node.args.args[0].arg == "self"
             and not _method_rebinds_self(node)
@@ -652,9 +219,20 @@ class _SandboxAstVisitor(ast.NodeVisitor):
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         self._visit_fn(node)
 
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+        if node.name in PROTECTED_CONTRACT_NAMES:
+            self.violations.append(
+                f"Prohibited shadowing of sandbox contract '{node.name}' in except clause."
+            )
+        self.generic_visit(node)
+
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
             _validate_module_path(alias.name, self.violations, allow_sf_module=False)
+            if alias.asname in PROTECTED_CONTRACT_NAMES:
+                self.violations.append(
+                    f"Prohibited shadowing of sandbox contract '{alias.asname}' via import alias."
+                )
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
@@ -663,10 +241,18 @@ class _SandboxAstVisitor(ast.NodeVisitor):
         mod_name = node.module or ""
         if mod_name:
             _validate_module_path(mod_name, self.violations, allow_sf_module=True)
-        allowed_sf = _ALLOWED_SF_SYMBOLS.get(mod_name)
-        allowed_stdlib = _ALLOWED_STDLIB_SYMBOLS.get(mod_name)
+        allowed_sf = ALLOWED_SF_SYMBOLS.get(mod_name)
+        allowed_stdlib = ALLOWED_STDLIB_SYMBOLS.get(mod_name)
         for alias in node.names:
             sym = alias.name
+            if alias.asname in PROTECTED_CONTRACT_NAMES:
+                self.violations.append(
+                    f"Prohibited shadowing of sandbox contract '{alias.asname}' via import alias."
+                )
+            elif sym in PROTECTED_CONTRACT_NAMES and (allowed_sf is None or sym not in allowed_sf):
+                self.violations.append(
+                    f"Prohibited shadowing of sandbox contract '{sym}' from '{mod_name}'."
+                )
             if sym == "*":
                 self.violations.append("Prohibited wildcard import inside candidate sandbox.")
             elif sym.startswith("_"):
@@ -674,8 +260,8 @@ class _SandboxAstVisitor(ast.NodeVisitor):
             elif (
                 sym in PROHIBITED_MODULES
                 or sym in PROHIBITED_CALLS
-                or sym in _PROHIBITED_IO_METHODS
-                or sym in _PROHIBITED_SUBMODULE_ATTRS
+                or sym in PROHIBITED_IO_METHODS
+                or sym in PROHIBITED_SUBMODULE_ATTRS
             ):
                 self.violations.append(f"Prohibited symbol import '{sym}'.")
             elif allowed_sf is not None and sym not in allowed_sf:
@@ -695,16 +281,16 @@ class _SandboxAstVisitor(ast.NodeVisitor):
             attr_name = node.func.attr
             if attr_name in PROHIBITED_CALLS:
                 self.violations.append(f"Prohibited method call '.{attr_name}()'.")
-            if attr_name in _PROHIBITED_IO_METHODS:
+            if attr_name in PROHIBITED_IO_METHODS:
                 self.violations.append(f"Prohibited file/network I/O method call '.{attr_name}()'.")
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         attr = node.attr
         if (
-            attr in _PROHIBITED_DUNDER_ATTRS
-            or attr in _PROHIBITED_IO_METHODS
-            or attr in _PROHIBITED_SUBMODULE_ATTRS
+            attr in PROHIBITED_DUNDER_ATTRS
+            or attr in PROHIBITED_IO_METHODS
+            or attr in PROHIBITED_SUBMODULE_ATTRS
             or attr in PROHIBITED_CALLS
         ):
             self.violations.append(f"Prohibited attribute access '.{attr}'.")
@@ -712,7 +298,7 @@ class _SandboxAstVisitor(ast.NodeVisitor):
             in_self = bool(self._in_self_method) and self._in_self_method[-1]
             is_super_init = (
                 in_self
-                and attr in _ALLOWED_DUNDER_ATTRS
+                and attr in ALLOWED_DUNDER_ATTRS
                 and isinstance(node.value, ast.Call)
                 and isinstance(node.value.func, ast.Name)
                 and node.value.func.id == "super"
@@ -721,18 +307,20 @@ class _SandboxAstVisitor(ast.NodeVisitor):
             is_safe_self_attr = (
                 in_self
                 and not attr.startswith("__")
-                and attr not in _PROHIBITED_PRIVATE_ATTRS
+                and attr not in PROHIBITED_PRIVATE_ATTRS
                 and isinstance(node.value, ast.Name)
                 and node.value.id == "self"
-                and (attr in _ALLOWED_BASEMODEL_PROTECTED_ATTRS or attr in class_attrs)
+                and (attr in ALLOWED_BASEMODEL_PROTECTED_ATTRS or attr in class_attrs)
             )
             if not (is_super_init or is_safe_self_attr):
                 self.violations.append(f"Prohibited attribute access '.{attr}'.")
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:
-        if node.id in _PROHIBITED_IDENTIFIERS:
+        if node.id in PROHIBITED_IDENTIFIERS:
             self.violations.append(f"Prohibited identifier '{node.id}'.")
+        elif node.id in PROTECTED_CONTRACT_NAMES and isinstance(node.ctx, (ast.Store, ast.Del)):
+            self.violations.append(f"Prohibited rebinding of sandbox contract '{node.id}'.")
         self.generic_visit(node)
 
 
@@ -763,6 +351,80 @@ def validate_candidate_ast(code: str) -> SandboxValidationResult:
     )
 
 
+class _SafeModuleProxyBase:
+    """Marker base for read-only curated module proxies inside the sandbox."""
+
+    __slots__ = ()
+
+
+def _wrap_child_module(child_mod: types.ModuleType, *, parent_name: str, attr: str) -> Any:
+    """Validate and wrap a submodule accessed transitively through a scientific module."""
+    child_name = getattr(child_mod, "__name__", "")
+    parts = child_name.split(".") if child_name else []
+    child_root = parts[0] if parts else ""
+    if child_name in ALLOWED_EXACT_MODULES and child_root in SAFE_SCIENTIFIC_ROOTS:
+        return wrap_safe_module(child_mod)
+    if (
+        not child_root
+        or child_root in PROHIBITED_MODULES
+        or child_root not in SAFE_SCIENTIFIC_ROOTS
+        or any(
+            part.startswith("_") or part in PROHIBITED_SUBMODULE_ATTRS or part in PROHIBITED_MODULES
+            for part in parts
+        )
+    ):
+        raise PermissionError(
+            f"Sandbox blocked transitive module '{child_name or attr}' via '{parent_name}.{attr}'."
+        )
+    return wrap_safe_module(child_mod)
+
+
+def wrap_safe_module(
+    mod: types.ModuleType,
+    *,
+    allowed_symbols: frozenset[str] | None = None,
+) -> Any:
+    """Return a closure-isolated, read-only curated namespace proxy around ``mod``."""
+    mod_name = getattr(mod, "__name__", "")
+
+    class _SafeModuleProxy(_SafeModuleProxyBase):
+        __slots__ = ()
+
+        def __getattr__(self, attr: str) -> Any:
+            full_attr_path = f"{mod_name}.{attr}" if mod_name else attr
+            if attr.startswith("_") or attr in BLOCKED_MODULE_ATTRS:
+                raise PermissionError(f"Sandbox blocked attribute '{attr}' on module '{mod_name}'.")
+            if attr in PROHIBITED_MODULES and full_attr_path not in ALLOWED_EXACT_MODULES:
+                raise PermissionError(f"Sandbox blocked attribute '{attr}' on module '{mod_name}'.")
+            if allowed_symbols is not None and attr not in allowed_symbols:
+                raise PermissionError(f"Sandbox blocked symbol '{attr}' from module '{mod_name}'.")
+            val = getattr(mod, attr)
+            if isinstance(val, types.ModuleType):
+                return _wrap_child_module(val, parent_name=mod_name, attr=attr)
+            return val
+
+        def __setattr__(self, attr: str, value: Any) -> None:
+            raise PermissionError(f"Sandbox module '{mod_name}' is read-only.")
+
+        def __delattr__(self, attr: str) -> None:
+            raise PermissionError(f"Sandbox module '{mod_name}' is read-only.")
+
+        def __dir__(self) -> list[str]:
+            names = allowed_symbols if allowed_symbols is not None else dir(mod)
+            return sorted(
+                n
+                for n in names
+                if not n.startswith("_")
+                and n not in BLOCKED_MODULE_ATTRS
+                and (n not in PROHIBITED_MODULES or f"{mod_name}.{n}" in ALLOWED_EXACT_MODULES)
+            )
+
+        def __repr__(self) -> str:
+            return f"<safe-module '{mod_name}'>"
+
+    return _SafeModuleProxy()
+
+
 def _safe_import(
     name: str,
     globals_dict: Mapping[str, Any] | None = None,
@@ -770,14 +432,14 @@ def _safe_import(
     fromlist: Sequence[str] = (),
     level: int = 0,
 ) -> Any:
-    """Restricted ``__import__`` hook permitting only ``_ALLOWED_EXACT_MODULES``."""
+    """Restricted ``__import__`` hook permitting only ``ALLOWED_EXACT_MODULES``."""
     if level > 0:
         raise ImportError("Sandbox blocked relative import.")
     root = name.split(".", 1)[0]
-    if root in PROHIBITED_MODULES or name not in _ALLOWED_EXACT_MODULES:
+    if root in PROHIBITED_MODULES or name not in ALLOWED_EXACT_MODULES:
         raise ImportError(f"Sandbox blocked import of disallowed module '{name}'.")
-    allowed_sf = _ALLOWED_SF_SYMBOLS.get(name)
-    allowed_stdlib = _ALLOWED_STDLIB_SYMBOLS.get(name)
+    allowed_sf = ALLOWED_SF_SYMBOLS.get(name)
+    allowed_stdlib = ALLOWED_STDLIB_SYMBOLS.get(name)
     if root == "scale_forecasting" and (allowed_sf is None or not fromlist):
         raise ImportError(f"Sandbox blocked import of disallowed submodule '{name}'.")
     for sym in fromlist or ():
@@ -786,40 +448,93 @@ def _safe_import(
             or sym.startswith("_")
             or sym in PROHIBITED_MODULES
             or sym in PROHIBITED_CALLS
-            or sym in _PROHIBITED_IO_METHODS
-            or sym in _PROHIBITED_SUBMODULE_ATTRS
+            or sym in PROHIBITED_IO_METHODS
+            or sym in PROHIBITED_SUBMODULE_ATTRS
             or (allowed_sf is not None and sym not in allowed_sf)
             or (allowed_stdlib is not None and sym not in allowed_stdlib)
         ):
             raise ImportError(f"Sandbox blocked import of disallowed symbol '{sym}' from '{name}'.")
     mod = builtins.__import__(name, globals_dict, locals_dict, fromlist, level)
+    if allowed_sf is not None:
+        return wrap_safe_module(mod, allowed_symbols=allowed_sf)
     if allowed_stdlib is not None:
-        safe_ns = {sym: getattr(mod, sym) for sym in allowed_stdlib if hasattr(mod, sym)}
-        return types.SimpleNamespace(**safe_ns)
-    return mod
+        return wrap_safe_module(mod, allowed_symbols=allowed_stdlib)
+    return wrap_safe_module(mod)
+
+
+def _make_instance_guard(target_fn: Any, owner_cls: type[Any]) -> Any:
+    """Wrap an instance callable so its receiver must be an instance of ``owner_cls``."""
+
+    @functools.wraps(target_fn)
+    def _guarded(*args: Any, **kwargs: Any) -> Any:
+        if not args or not isinstance(args[0], owner_cls):
+            raise PermissionError(
+                f"Sandbox blocked unbound method call on non-{owner_cls.__name__} receiver."
+            )
+        return target_fn(*args, **kwargs)
+
+    return _guarded
+
+
+def _make_classmethod_guard(target_fn: Any, owner_cls: type[Any]) -> Any:
+    """Wrap a classmethod callable so its receiver must be ``owner_cls`` or a subclass."""
+
+    @functools.wraps(target_fn)
+    def _guarded(*args: Any, **kwargs: Any) -> Any:
+        if not args or not isinstance(args[0], type) or not issubclass(args[0], owner_cls):
+            raise PermissionError(
+                f"Sandbox blocked classmethod call on non-{owner_cls.__name__} receiver."
+            )
+        return target_fn(*args, **kwargs)
+
+    return _guarded
+
+
+def _make_staticmethod_guard(target_fn: Any, owner_cls: type[Any]) -> Any:
+    """Wrap a staticmethod callable to block module receivers and foreign ``self`` arguments."""
+    code_obj = getattr(target_fn, "__code__", None)
+    varnames: tuple[str, ...] = tuple(getattr(code_obj, "co_varnames", ()))
+    first_is_self = bool(varnames) and varnames[0] == "self"
+
+    @functools.wraps(target_fn)
+    def _guarded(*args: Any, **kwargs: Any) -> Any:
+        if first_is_self and (not args or not isinstance(args[0], owner_cls)):
+            raise PermissionError(
+                f"Sandbox blocked staticmethod call on non-{owner_cls.__name__} receiver."
+            )
+        for arg in (*args, *kwargs.values()):
+            if isinstance(arg, (types.ModuleType, _SafeModuleProxyBase)):
+                raise PermissionError("Sandbox blocked module argument in staticmethod.")
+        return target_fn(*args, **kwargs)
+
+    return _guarded
 
 
 def _safe_build_class(func: Any, name: str, *bases: Any, **kwds: Any) -> Any:
-    """Create a candidate class and guard instance methods against foreign receivers."""
+    """Create a candidate class and guard methods/descriptors against foreign receivers."""
     if kwds:
         raise PermissionError("Sandbox blocked custom class keyword arguments or metaclasses.")
     cls = builtins.__build_class__(func, name, *bases)
     for attr_name, raw_attr in list(cls.__dict__.items()):
+        if attr_name in ("__dict__", "__weakref__") and isinstance(
+            raw_attr, types.GetSetDescriptorType
+        ):
+            continue
         if isinstance(raw_attr, types.FunctionType):
-
-            def _make_guarded(target_fn: types.FunctionType, owner_cls: type[Any]) -> Any:
-                @functools.wraps(target_fn)
-                def _guarded(*args: Any, **kwargs: Any) -> Any:
-                    if not args or not isinstance(args[0], owner_cls):
-                        raise PermissionError(
-                            "Sandbox blocked unbound method call on "
-                            f"non-{owner_cls.__name__} receiver."
-                        )
-                    return target_fn(*args, **kwargs)
-
-                return _guarded
-
-            setattr(cls, attr_name, _make_guarded(raw_attr, cls))
+            setattr(cls, attr_name, _make_instance_guard(raw_attr, cls))
+        elif isinstance(raw_attr, property):
+            fget = _make_instance_guard(raw_attr.fget, cls) if raw_attr.fget is not None else None
+            fset = _make_instance_guard(raw_attr.fset, cls) if raw_attr.fset is not None else None
+            fdel = _make_instance_guard(raw_attr.fdel, cls) if raw_attr.fdel is not None else None
+            setattr(cls, attr_name, property(fget, fset, fdel, raw_attr.__doc__))
+        elif isinstance(raw_attr, classmethod):
+            setattr(cls, attr_name, classmethod(_make_classmethod_guard(raw_attr.__func__, cls)))
+        elif isinstance(raw_attr, staticmethod):
+            setattr(cls, attr_name, staticmethod(_make_staticmethod_guard(raw_attr.__func__, cls)))
+        elif any(hasattr(type(raw_attr), d) for d in ("__get__", "__set__", "__delete__")):
+            raise PermissionError(
+                f"Sandbox blocked custom descriptor '{attr_name}' on candidate class."
+            )
     return cls
 
 

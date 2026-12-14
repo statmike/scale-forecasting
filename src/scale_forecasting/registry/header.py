@@ -255,8 +255,10 @@ def update_header(
     if unless_status_in:
         params.append(_status_guard_param(unless_status_in))
     client = bigquery_client(resolved.project_id)
+    from .params import run_dml_with_retry
+
     try:
-        client.query(sql, job_config=bigquery.QueryJobConfig(query_parameters=params)).result()
+        run_dml_with_retry(client, sql, job_config=bigquery.QueryJobConfig(query_parameters=params))
     except Exception as exc:  # re-raised with context
         raise RegistryError(f"update_header failed for run {run_id}: {exc}") from exc
 
@@ -336,8 +338,10 @@ def merge_header_telemetry(
     sql = render_header_telemetry_merge(resolved.registry_table_ref("run_registry"), list(patch))
     params.append(header_param("run_id", run_id))
     client = bigquery_client(resolved.project_id)
+    from .params import run_dml_with_retry
+
     try:
-        client.query(sql, job_config=bigquery.QueryJobConfig(query_parameters=params)).result()
+        run_dml_with_retry(client, sql, job_config=bigquery.QueryJobConfig(query_parameters=params))
     except Exception as exc:  # re-raised with context
         raise RegistryError(f"merge_header_telemetry failed for run {run_id}: {exc}") from exc
 

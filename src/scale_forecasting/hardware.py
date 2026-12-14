@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import contextvars
 import os
+import threading
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
@@ -50,6 +51,13 @@ _log = get_logger(__name__)
 _in_driver_fit_scope: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_in_driver_fit_scope", default=False
 )
+_aiplatform_init_lock = threading.Lock()
+
+
+def get_aiplatform_init_lock() -> threading.Lock:
+    """Return the shared process-wide lock guarding global ``aiplatform.init()`` calls."""
+    return _aiplatform_init_lock
+
 
 if TYPE_CHECKING:
     import argparse

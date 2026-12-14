@@ -54,6 +54,24 @@ from .plan import (
 )
 
 _log = get_logger(__name__)
+_ORIG_STAGING = staging
+_ORIG_PROFILE_FOR_RUN = profile_for_run
+_ORIG_MERGE_HEADER_TELEMETRY = merge_header_telemetry
+_ORIG_UPDATE_JOB = update_job
+_ORIG_AUTH_SESSION = _authorized_session
+_ORIG_PREFLIGHT_GKE = preflight_gke
+_ORIG_GET_GKE_CLUSTER = get_gke_cluster
+_ORIG_CREATE_GKE_CLUSTER = create_gke_cluster
+_ORIG_DELETE_GKE_CLUSTER = delete_gke_cluster
+_ORIG_K8S_CLIENT_CLS = GkeK8sClient
+_ORIG_PLAN_GKE_JOB = plan_gke_job
+
+
+def _pick_hook(facade: Any, name: str, current: Any, original: Any) -> Any:
+    """Honor monkeypatches applied to either ``gke.submit`` or the ``gke_submit`` facade."""
+    if current is not original:
+        return current
+    return getattr(facade, name, current)
 
 
 def submit_gke(
@@ -100,23 +118,36 @@ def submit_gke(
         raise ConfigError("submit_gke called with no Python-runtime models to execute")
 
     facade = sys.modules.get("scale_forecasting.gke_submit")
-    _staging = getattr(facade, "staging", staging)
-    _profile_for_run = getattr(facade, "profile_for_run", profile_for_run)
-    _merge_header_telemetry = getattr(facade, "merge_header_telemetry", merge_header_telemetry)
-    _update_job = getattr(facade, "update_job", update_job)
-    _auth_session_fn = getattr(facade, "_authorized_session", _authorized_session)
+    _staging = _pick_hook(facade, "staging", staging, _ORIG_STAGING)
+    _profile_for_run = _pick_hook(facade, "profile_for_run", profile_for_run, _ORIG_PROFILE_FOR_RUN)
+    _merge_header_telemetry = _pick_hook(
+        facade, "merge_header_telemetry", merge_header_telemetry, _ORIG_MERGE_HEADER_TELEMETRY
+    )
+    _update_job = _pick_hook(facade, "update_job", update_job, _ORIG_UPDATE_JOB)
+    _auth_session_fn = _pick_hook(
+        facade, "_authorized_session", _authorized_session, _ORIG_AUTH_SESSION
+    )
     _quota_ns = getattr(facade, "quota", None)
-    _preflight_gke_fn = getattr(_quota_ns, "preflight_gke", preflight_gke)
-    _get_gke_cluster = getattr(facade, "get_gke_cluster", get_gke_cluster)
-    _create_gke_cluster = getattr(facade, "create_gke_cluster", create_gke_cluster)
-    _delete_gke_cluster = getattr(facade, "delete_gke_cluster", delete_gke_cluster)
-    _k8s_client_cls = getattr(facade, "GkeK8sClient", GkeK8sClient)
+    _preflight_gke_fn = (
+        preflight_gke
+        if preflight_gke is not _ORIG_PREFLIGHT_GKE
+        else getattr(_quota_ns, "preflight_gke", preflight_gke)
+    )
+    _get_gke_cluster = _pick_hook(facade, "get_gke_cluster", get_gke_cluster, _ORIG_GET_GKE_CLUSTER)
+    _create_gke_cluster = _pick_hook(
+        facade, "create_gke_cluster", create_gke_cluster, _ORIG_CREATE_GKE_CLUSTER
+    )
+    _delete_gke_cluster = _pick_hook(
+        facade, "delete_gke_cluster", delete_gke_cluster, _ORIG_DELETE_GKE_CLUSTER
+    )
+    _k8s_client_cls = _pick_hook(facade, "GkeK8sClient", GkeK8sClient, _ORIG_K8S_CLIENT_CLS)
+    _plan_gke_job = _pick_hook(facade, "plan_gke_job", plan_gke_job, _ORIG_PLAN_GKE_JOB)
 
     package_uri, _ = _staging.stage_code(infra.code_bucket)
     config_uri = _staging.stage_config(cfg, run_id, infra.code_bucket)
     profile = _profile_for_run(cfg, settings=settings)
 
-    plan = plan_gke_job(
+    plan = _plan_gke_job(
         cfg,
         selected_models,
         run_id=run_id,
@@ -477,7 +508,11 @@ def _build_parser() -> argparse.ArgumentParser:
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--config", help="Path to local RunConfig JSON file.")
     src.add_argument("--config-uri", help="gs:// URI of a staged RunConfig JSON.")
-    p.add_argument("--models", nargs="+", help="Optional subset of models to execute.")
+    p.add_argument(
+        "--models",
+        nargs="+",
+        help="Optional subset of models to execute (space- or comma-separated).",
+    )
     p.add_argument("--job-id", help="Explicit Kubernetes Job name.")
     p.add_argument(
         "--gke-mode",
@@ -516,11 +551,16 @@ def main(argv: Sequence[str] | None = None) -> None:  # pragma: no cover - CLI e
     configure_cli_logging()
     require_extra("gcp", purpose="Submitting to GKE")
     args = _build_parser().parse_args(argv)
+    parsed_models = (
+        [tok.strip() for item in args.models for tok in item.split(",") if tok.strip()]
+        if args.models is not None
+        else None
+    )
     cfg = load_config_uri(args.config_uri) if args.config_uri else load_config(args.config)
     submit_gke(
         cfg,
         wait=not args.no_wait,
-        models=args.models,
+        models=parsed_models,
         job_id=args.job_id,
         gke_mode=args.gke_mode,
         cluster_name=args.cluster_name,

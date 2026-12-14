@@ -24,6 +24,12 @@ from ..temporal_reconciliation import (
 )
 from .contracts import VALID_COPULA_TYPES, CopulaType
 from .correlation import (
+    DEFAULT_LOW_RANK_FACTORS,
+    DEFAULT_MAX_DENSE_SERIES,
+    estimate_low_rank_cross_series_factors,
+    shrink_correlation_toward_similarity,
+)
+from .correlation import (
     estimate_cross_series_correlation as _estimate_cross_series_correlation,
 )
 from .correlation import (
@@ -41,14 +47,14 @@ from .correlation import (
 from .correlation import (
     select_copula_type as _select_copula_type,
 )
-from .correlation import (
-    shrink_correlation_toward_similarity,
-)
 from .sampling import (
     invert_marginal_quantiles_for_series as _invert_marginal_quantiles_for_series,
 )
 from .sampling import (
     sample_copula_uniforms as _sample_copula_uniforms,
+)
+from .sampling import (
+    sample_copula_uniforms_low_rank as _sample_copula_uniforms_low_rank,
 )
 
 _log = get_logger(__name__)
@@ -78,6 +84,8 @@ def sample_trajectories(
     similarity_weight: float | Literal["auto"] = "auto",
     similarity_matrix: pd.DataFrame | np.ndarray | None = None,
     similarity_method: str = "hybrid",
+    max_dense_series: int = DEFAULT_MAX_DENSE_SERIES,
+    max_low_rank_factors: int = DEFAULT_LOW_RANK_FACTORS,
     seed: int = 42,
     random_seed: int | None = None,
     ts_id_col: str = "ts_id",
@@ -241,6 +249,7 @@ def sample_trajectories(
     resolved_tspec: TemporalHierarchySpec | None = eff_temp_spec
     last_sim_shrinkage_weight: float = 0.0
     last_corr_n: np.ndarray | None = None
+    last_cross_series_mode: str = "independent"
 
     for m_name in models:
         m_df = work_df[work_df["model_type"].astype(str) == m_name].copy()
@@ -261,21 +270,51 @@ def sample_trajectories(
             series_ids = m_df[ts_id_col].astype(str).drop_duplicates().tolist()
 
         n_series = len(series_ids)
+        # Pre-group OOF and history once to avoid O(N^2) DataFrame scans on large panels.
+        oof_for_model = oof_df
+        if (
+            oof_for_model is not None
+            and not oof_for_model.empty
+            and "model_type" in oof_for_model.columns
+        ):
+            m_oof = oof_for_model[oof_for_model["model_type"].astype(str) == m_name]
+            if not m_oof.empty:
+                oof_for_model = m_oof
+        oof_groups: dict[str, pd.DataFrame] = (
+            {str(k): g for k, g in oof_for_model.groupby(ts_id_col, sort=False)}
+            if (
+                oof_for_model is not None
+                and not oof_for_model.empty
+                and ts_id_col in oof_for_model.columns
+            )
+            else {}
+        )
+        hist_groups: dict[str, pd.DataFrame] = (
+            {str(k): g for k, g in history_df.groupby(ts_id_col, sort=False)}
+            if (history_df is not None and not history_df.empty and ts_id_col in history_df.columns)
+            else {}
+        )
+        pred_groups: dict[str, pd.DataFrame] = {
+            str(k): g for k, g in m_df.groupby(ts_id_col, sort=False)
+        }
+
         # Estimate horizon correlation matrices per series and average for cross-series sampling.
         corr_h_by_series: dict[str, np.ndarray] = {}
         res_by_series: dict[str, np.ndarray] = {}
         for tid in series_ids:
+            o_sub_tid = oof_groups.get(tid)
+            h_sub_tid = hist_groups.get(tid)
             res_by_series[tid] = _extract_residual_series(
-                oof_df,
-                history_df,
+                o_sub_tid,
+                h_sub_tid,
                 ts_id=tid,
                 model_type=m_name,
                 ts_id_col=ts_id_col,
             )
             corr_h_by_series[tid] = _estimate_horizon_correlation(
                 h,
-                oof_df=oof_df,
-                history_df=history_df,
+                oof_df=o_sub_tid,
+                history_df=h_sub_tid,
                 ts_id=tid,
                 model_type=m_name,
                 ts_id_col=ts_id_col,
@@ -286,108 +325,151 @@ def sample_trajectories(
             mean_corr_h = _nearest_correlation_matrix(
                 np.mean([corr_h_by_series[tid] for tid in series_ids], axis=0)
             )
-            corr_n = _estimate_cross_series_correlation(
-                series_ids,
-                oof_df=oof_df,
-                history_df=history_df,
-                model_type=m_name,
-                ts_id_col=ts_id_col,
-            )
-            if similarity_shrinkage:
-                n_oof_dates = 0
-                if oof_df is not None and not oof_df.empty and ts_id_col in oof_df.columns:
-                    oof_sub = oof_df[oof_df[ts_id_col].astype(str).isin(series_ids)]
-                    if "model_type" in oof_sub.columns:
-                        m_sub = oof_sub[oof_sub["model_type"].astype(str) == m_name]
-                        if not m_sub.empty:
-                            oof_sub = m_sub
-                    oof_dcol = (
-                        "forecast_date"
-                        if "forecast_date" in oof_sub.columns
-                        else ("ds" if "ds" in oof_sub.columns else None)
-                    )
-                    if oof_dcol is not None and not oof_sub.empty:
-                        n_oof_dates = int(oof_sub[oof_dcol].nunique())
-
-                sim_prior: pd.DataFrame | np.ndarray | None = similarity_matrix
-                if sim_prior is None:
-                    sim_prior = predictions_df.attrs.get("similarity_matrix")
-                if sim_prior is None:
-                    from ..similarity import compute_similarity_matrix
-
+            if n_series > max_dense_series:
+                _log.warning(
+                    "sample_trajectories: n_series=%d exceeds max_dense_series=%d; "
+                    "falling back to O(T*N*K) low-rank factor copula (K<=%d).",
+                    n_series,
+                    max_dense_series,
+                    max_low_rank_factors,
+                )
+                loadings, idio_std = estimate_low_rank_cross_series_factors(
+                    series_ids,
+                    oof_df=oof_for_model,
+                    history_df=history_df,
+                    model_type=m_name,
+                    ts_id_col=ts_id_col,
+                    max_factors=max_low_rank_factors,
+                )
+                last_cross_series_mode = "low_rank_factor"
+                u_all = _sample_copula_uniforms_low_rank(
+                    mean_corr_h,
+                    n_paths,
+                    selected_copula,
+                    loadings=loadings,
+                    idio_std=idio_std,
+                    df_t=eff_df_t,
+                    rng=rng,
+                )
+            else:
+                corr_n = _estimate_cross_series_correlation(
+                    series_ids,
+                    oof_df=oof_for_model,
+                    history_df=history_df,
+                    model_type=m_name,
+                    ts_id_col=ts_id_col,
+                    max_dense_series=max_dense_series,
+                )
+                if similarity_shrinkage:
+                    n_oof_dates = 0
                     if (
-                        history_df is not None
-                        and not history_df.empty
-                        and ts_id_col in history_df.columns
+                        oof_for_model is not None
+                        and not oof_for_model.empty
+                        and ts_id_col in oof_for_model.columns
                     ):
-                        h_dcol = (
-                            "ds"
-                            if "ds" in history_df.columns
-                            else (
-                                "forecast_date" if "forecast_date" in history_df.columns else dcol
-                            )
+                        oof_sub = oof_for_model[
+                            oof_for_model[ts_id_col].astype(str).isin(series_ids)
+                        ]
+                        oof_dcol = (
+                            "forecast_date"
+                            if "forecast_date" in oof_sub.columns
+                            else ("ds" if "ds" in oof_sub.columns else None)
                         )
-                        h_ycol = (
-                            target_col
-                            if target_col in history_df.columns
-                            else ("y" if "y" in history_df.columns else "y_true")
-                        )
-                        h_sub = history_df[history_df[ts_id_col].astype(str).isin(series_ids)]
-                        if not h_sub.empty and h_dcol in h_sub.columns and h_ycol in h_sub.columns:
-                            sim_prior = compute_similarity_matrix(
-                                h_sub,
-                                method=similarity_method,
-                                ts_id_col=ts_id_col,
-                                date_col=h_dcol,
-                                target_col=h_ycol,
-                            ).matrix_df
-                    elif (
-                        oof_df is not None
-                        and not oof_df.empty
-                        and ts_id_col in oof_df.columns
-                        and "y_true" in oof_df.columns
-                    ):
-                        o_dcol = "forecast_date" if "forecast_date" in oof_df.columns else "ds"
-                        o_sub = oof_df[oof_df[ts_id_col].astype(str).isin(series_ids)]
-                        if not o_sub.empty and o_dcol in o_sub.columns:
-                            sim_prior = compute_similarity_matrix(
-                                o_sub,
-                                method=similarity_method,
-                                ts_id_col=ts_id_col,
-                                date_col=o_dcol,
-                                target_col="y_true",
-                            ).matrix_df
-                    elif h >= 3 and "yhat" in m_df.columns:
-                        sim_prior = compute_similarity_matrix(
-                            m_df,
-                            method=similarity_method,
-                            ts_id_col=ts_id_col,
-                            date_col=dcol,
-                            target_col="yhat",
-                        ).matrix_df
+                        if oof_dcol is not None and not oof_sub.empty:
+                            n_oof_dates = int(oof_sub[oof_dcol].nunique())
 
-                if sim_prior is not None:
-                    last_sim_shrinkage_weight = _resolve_similarity_shrinkage_weight(
-                        n_series,
-                        n_oof_dates,
-                        similarity_weight,
-                    )
-                    corr_n = shrink_correlation_toward_similarity(
-                        corr_n,
-                        sim_prior,
-                        n_samples=n_oof_dates,
-                        weight=similarity_weight,
-                        series_ids=series_ids,
-                    )
-            last_corr_n = corr_n
-            u_all = _sample_copula_uniforms(
-                mean_corr_h,
-                n_paths,
-                selected_copula,
-                df_t=eff_df_t,
-                corr_n=corr_n,
-                rng=rng,
-            )
+                    sim_prior: pd.DataFrame | np.ndarray | None = similarity_matrix
+                    if sim_prior is None:
+                        sim_prior = predictions_df.attrs.get("similarity_matrix")
+                    if sim_prior is None:
+                        from ..similarity import compute_similarity_matrix
+
+                        if (
+                            history_df is not None
+                            and not history_df.empty
+                            and ts_id_col in history_df.columns
+                        ):
+                            h_dcol = (
+                                "ds"
+                                if "ds" in history_df.columns
+                                else (
+                                    "forecast_date"
+                                    if "forecast_date" in history_df.columns
+                                    else dcol
+                                )
+                            )
+                            h_ycol = (
+                                target_col
+                                if target_col in history_df.columns
+                                else ("y" if "y" in history_df.columns else "y_true")
+                            )
+                            h_sub = history_df[history_df[ts_id_col].astype(str).isin(series_ids)]
+                            if (
+                                not h_sub.empty
+                                and h_dcol in h_sub.columns
+                                and h_ycol in h_sub.columns
+                            ):
+                                sim_prior = compute_similarity_matrix(
+                                    h_sub,
+                                    method=similarity_method,
+                                    ts_id_col=ts_id_col,
+                                    date_col=h_dcol,
+                                    target_col=h_ycol,
+                                ).matrix_df
+                        elif (
+                            oof_for_model is not None
+                            and not oof_for_model.empty
+                            and ts_id_col in oof_for_model.columns
+                            and "y_true" in oof_for_model.columns
+                        ):
+                            o_dcol = (
+                                "forecast_date"
+                                if "forecast_date" in oof_for_model.columns
+                                else "ds"
+                            )
+                            o_sub = oof_for_model[
+                                oof_for_model[ts_id_col].astype(str).isin(series_ids)
+                            ]
+                            if not o_sub.empty and o_dcol in o_sub.columns:
+                                sim_prior = compute_similarity_matrix(
+                                    o_sub,
+                                    method=similarity_method,
+                                    ts_id_col=ts_id_col,
+                                    date_col=o_dcol,
+                                    target_col="y_true",
+                                ).matrix_df
+                        elif h >= 3 and "yhat" in m_df.columns:
+                            sim_prior = compute_similarity_matrix(
+                                m_df,
+                                method=similarity_method,
+                                ts_id_col=ts_id_col,
+                                date_col=dcol,
+                                target_col="yhat",
+                            ).matrix_df
+
+                    if sim_prior is not None:
+                        last_sim_shrinkage_weight = _resolve_similarity_shrinkage_weight(
+                            n_series,
+                            n_oof_dates,
+                            similarity_weight,
+                        )
+                        corr_n = shrink_correlation_toward_similarity(
+                            corr_n,
+                            sim_prior,
+                            n_samples=n_oof_dates,
+                            weight=similarity_weight,
+                            series_ids=series_ids,
+                        )
+                last_corr_n = corr_n
+                last_cross_series_mode = "dense"
+                u_all = _sample_copula_uniforms(
+                    mean_corr_h,
+                    n_paths,
+                    selected_copula,
+                    df_t=eff_df_t,
+                    corr_n=corr_n,
+                    rng=rng,
+                )
         else:
             u_all = np.empty((n_paths, n_series, h), dtype=float)
             for idx_s, tid in enumerate(series_ids):
@@ -405,10 +487,11 @@ def sample_trajectories(
         y_draws = np.empty((n_paths, n_series, h), dtype=float)
         point_mat = np.empty((n_series, h), dtype=float)
         for idx_s, tid in enumerate(series_ids):
+            sub_raw = pred_groups.get(tid)
             sub_s = (
-                m_df[m_df[ts_id_col].astype(str) == tid]
-                .sort_values(dcol, kind="mergesort")
-                .reset_index(drop=True)
+                sub_raw.sort_values(dcol, kind="mergesort").reset_index(drop=True)
+                if sub_raw is not None
+                else pd.DataFrame({dcol: dates, "yhat": np.zeros(h, dtype=float)})
             )
             if len(sub_s) < h:
                 sub_s = (
@@ -501,8 +584,25 @@ def sample_trajectories(
                 )
                 if cs_method in ("cross_temporal_mint", "mint_nonneg"):
                     cs_method = "wls_struct"
+                hist_dcol = (
+                    "ds"
+                    if (history_df is not None and "ds" in history_df.columns)
+                    else (
+                        "forecast_date"
+                        if (history_df is not None and "forecast_date" in history_df.columns)
+                        else dcol
+                    )
+                )
                 try:
-                    g_cs = reconcile_matrix(eff_hier_spec, cs_method)
+                    g_cs = reconcile_matrix(
+                        eff_hier_spec,
+                        cs_method,
+                        history_df=history_df,
+                        residuals_df=oof_for_model,
+                        date_col=hist_dcol,
+                        ts_id_col=ts_id_col,
+                        target_col=target_col,
+                    )
                 except Exception as _exc:  # noqa: BLE001 - fallback to structural WLS if residual matrix is unavailable
                     _log.debug("Handled fallback exception in %s: %s", __name__, _exc)
                     g_cs = reconcile_matrix(eff_hier_spec, "wls_struct")
@@ -606,6 +706,7 @@ def sample_trajectories(
     out_df.attrs["copula_type_selected"] = selected_copula
     out_df.attrs["df_t"] = eff_df_t
     out_df.attrs["cross_series"] = bool(cross_series)
+    out_df.attrs["cross_series_mode"] = last_cross_series_mode
     out_df.attrs["similarity_shrinkage_weight"] = float(last_sim_shrinkage_weight)
     if last_corr_n is not None:
         out_df.attrs["cross_series_correlation"] = last_corr_n

@@ -525,10 +525,8 @@ def build_gke_cluster_spec(
     if plan.subnetwork_uri:
         cluster["subnetwork"] = plan.subnetwork_uri
         cluster["privateClusterConfig"] = {"enablePrivateNodes": True}
-        if "/networks/" in plan.subnetwork_uri:
-            cluster["network"] = plan.subnetwork_uri.split("/subnetworks/")[0]
-        elif "/subnetworks/" in plan.subnetwork_uri:
-            subnet_name = plan.subnetwork_uri.rsplit("/subnetworks/", 1)[-1]
+        if "/subnetworks/" in plan.subnetwork_uri:
+            subnet_name = plan.subnetwork_uri.rsplit("/subnetworks/", 1)[-1].split("?", 1)[0]
             if subnet_name.endswith("-compute"):
                 cluster["network"] = subnet_name.removesuffix("-compute")
     return {"cluster": cluster}

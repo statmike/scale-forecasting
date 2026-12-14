@@ -109,11 +109,20 @@ class Candidate:
 
 
 def _catalog_path() -> str | None:
-    """The fallback-file path: the env override, else the default file if it exists (pure)."""
+    """The fallback-file path: env override, else repo/package root default, else CWD default."""
+    from pathlib import Path
+
     override = os.environ.get(_ENV_FALLBACK_FILE)
     if override:
         return override
-    return _DEFAULT_FALLBACK_FILE if os.path.exists(_DEFAULT_FALLBACK_FILE) else None
+    if os.path.exists(_DEFAULT_FALLBACK_FILE):
+        return _DEFAULT_FALLBACK_FILE
+    # Resolve relative to package/repo root so non-repo CWD invocations still find shipped config.
+    for parent in Path(__file__).resolve().parents[:4]:
+        candidate = parent / _DEFAULT_FALLBACK_FILE
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
 
 def load_zone_catalog(path: str | None = None) -> dict[str, dict]:
@@ -132,15 +141,22 @@ def load_zone_catalog(path: str | None = None) -> dict[str, dict]:
         try:
             with open(resolved, encoding="utf-8") as fh:
                 doc = json.load(fh)
-            regions = doc.get("regions", {})
+            regions = doc.get("regions", {}) if isinstance(doc, dict) else {}
             if isinstance(regions, dict) and regions:
-                return {
-                    r: {
-                        "zones": list(entry.get("zones") or US_ZONES.get(r, [])),
+                parsed: dict[str, dict[str, object]] = {}
+                for r, raw_entry in regions.items():
+                    entry = raw_entry if isinstance(raw_entry, dict) else {}
+                    raw_zones = entry.get("zones")
+                    zones_list = (
+                        list(raw_zones)
+                        if isinstance(raw_zones, (list, tuple)) and raw_zones
+                        else list(US_ZONES.get(r, ()))
+                    )
+                    parsed[str(r)] = {
+                        "zones": zones_list,
                         "subnetwork_uri": entry.get("subnetwork_uri") or None,
                     }
-                    for r, entry in regions.items()
-                }
+                return parsed
             _log.warning("compute fallback %s has no 'regions'; using built-in zones", resolved)
         except (OSError, ValueError) as exc:
             _log.warning(

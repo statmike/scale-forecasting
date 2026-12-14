@@ -34,7 +34,8 @@ class IntervalScore(BaseMetric):
         if bounds is None:
             return float("nan")
         (lo, up), yt = bounds, ctx.y_true
-        penalty = 2.0 / INTERVAL_ALPHA
+        alpha = ctx.interval_alpha if 0.0 < ctx.interval_alpha < 1.0 else INTERVAL_ALPHA
+        penalty = 2.0 / alpha
         score = (up - lo) + penalty * np.maximum(lo - yt, 0.0) + penalty * np.maximum(yt - up, 0.0)
         return float(np.mean(score))
 

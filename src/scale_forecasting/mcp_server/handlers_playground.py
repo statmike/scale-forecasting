@@ -61,6 +61,8 @@ def handle_playground_tool(
             or isinstance(opt_cv_pg, dict)
         )
         panel = playground.sample_data(n_series=n_series, with_exog=with_exog)
+        if bool(args.get("include_aci", False)) and not backtest:
+            backtest = True
         n_folds_arg = args.get("n_folds")
         eff_n_folds = int(n_folds_arg) if n_folds_arg is not None else 3
         if isinstance(models_list, list) and len(models_list) > 1 and "model" not in args:

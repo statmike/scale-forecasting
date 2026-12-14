@@ -218,5 +218,59 @@ def _invert_marginal_quantiles_for_series(
     return out
 
 
+def sample_copula_uniforms_low_rank(
+    corr_h: np.ndarray,
+    n_paths: int,
+    copula_type: str,
+    *,
+    loadings: np.ndarray,
+    idio_std: np.ndarray,
+    df_t: float = 4.0,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Draw uniform copula samples using a low-rank cross-series factor correlation model.
+
+    Generates $Z_{\\text{corr}}[s] = (L F[s] + \\operatorname{diag}(d) E[s]) L_H^\\top$ in
+    $O(S \\cdot N \\cdot K \\cdot H)$ time and memory, preserving exact Kronecker correlation
+    $(L L^\\top + \\operatorname{diag}(d^2)) \\otimes R_H$ without dense $(N, N)$ allocation.
+    """
+    h = int(corr_h.shape[0])
+    n_series, n_factors = loadings.shape
+    chol_h = np.linalg.cholesky(_nearest_correlation_matrix(corr_h))
+
+    e_raw = rng.standard_normal(size=(n_paths, n_series, h))
+    if n_paths >= 8:
+        e_raw = e_raw - np.mean(e_raw, axis=0, keepdims=True)
+        e_std = np.std(e_raw, axis=0, keepdims=True)
+        e_raw = np.where(e_std > 1e-8, e_raw / e_std, e_raw)
+
+    if n_factors > 0:
+        f_raw = rng.standard_normal(size=(n_paths, n_factors, h))
+        if n_paths >= 8:
+            f_raw = f_raw - np.mean(f_raw, axis=0, keepdims=True)
+            f_std = np.std(f_raw, axis=0, keepdims=True)
+            f_raw = np.where(f_std > 1e-8, f_raw / f_std, f_raw)
+        z_spatial = np.einsum("ik,skh->sih", loadings, f_raw) + (
+            idio_std[np.newaxis, :, np.newaxis] * e_raw
+        )
+    else:
+        z_spatial = idio_std[np.newaxis, :, np.newaxis] * e_raw
+
+    z_corr = np.einsum("sjk,lk->sjl", z_spatial, chol_h)
+
+    if copula_type == "student_t":
+        nu = max(2.1, float(df_t))
+        chi2_draws = rng.chisquare(df=nu, size=(n_paths, 1, 1))
+        scale = np.sqrt(nu / np.maximum(chi2_draws, 1e-9))
+        return np.clip(stats.t.cdf(z_corr * scale, df=nu), _PROB_EPS, 1.0 - _PROB_EPS)
+
+    if copula_type == "iman_conover":
+        base_grid = (np.arange(1, n_paths + 1, dtype=float) - 0.5) / float(n_paths)
+        order = np.argsort(np.argsort(z_corr, axis=0), axis=0)
+        return np.clip(base_grid[order], _PROB_EPS, 1.0 - _PROB_EPS)
+
+    return np.clip(stats.norm.cdf(z_corr), _PROB_EPS, 1.0 - _PROB_EPS)
+
+
 sample_copula_uniforms = _sample_copula_uniforms
 invert_marginal_quantiles_for_series = _invert_marginal_quantiles_for_series

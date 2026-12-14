@@ -45,7 +45,7 @@ from .dataproc_cluster import (
 from .dataproc_cluster import (
     delete_cluster as _delete_cluster,
 )
-from .errors import EngineError, JobIdTaken, get_logger
+from .errors import ConfigError, EngineError, JobIdTaken, get_logger
 from .hardware import spark_executor_env
 from .job_wait import wait_for_job
 from .staging import stage_code, stage_config
@@ -224,6 +224,7 @@ def submit_cluster_job(
     manage_header: bool = True,
     hardware: str = "cpu",
     gpu_type: str | None = None,
+    accelerator_count: int | None = None,
     spark_cluster_name: str | None = None,
     spark_cluster_region: str | None = None,
     job_id: str | None = None,
@@ -274,6 +275,12 @@ def submit_cluster_job(
     run_id = make_run_id(cfg)
     name = cluster_name(run_id, spark_cluster_name)
     reuse = spark_cluster_name is not None
+    if not wait and not reuse and infra.cluster_idle_ttl_seconds <= 0:
+        raise ConfigError(
+            "wait=False on an ephemeral Dataproc cluster requires a positive server-side "
+            "idle TTL (SF_CLUSTER_IDLE_TTL > 0); set spark_cluster_name to reuse a standing "
+            "cluster or configure cluster_idle_ttl_seconds > 0."
+        )
     venv_archive_uri = _resolve_cluster_deps(cfg, infra)
     derived_workers, job_properties, sizing = cluster_sizing(
         cfg,
@@ -313,6 +320,11 @@ def submit_cluster_job(
         # Ephemeral: create with zone/region capacity failover; the create lands in some candidate's
         # region and the rest of the lifecycle (submit, teardown) follows it there.
         candidates = resolve_candidates(settings=settings, infra=infra)
+        eff_accel = (
+            max(1, int(accelerator_count))
+            if accelerator_count is not None
+            else max(1, int(getattr(cfg.compute, "accelerator_count", 1) or 1))
+        )
         landed = _create_cluster_across_candidates(
             candidates,
             project_id=project_id,
@@ -323,6 +335,7 @@ def submit_cluster_job(
                 "project_id": project_id,
                 "hardware": hardware,
                 "gpu_type": gpu_type,
+                "accelerator_count": eff_accel,
                 "worker_count": workers,
                 "venv_archive_uri": venv_archive_uri,
                 "venv_init_uri": venv_init_uri,
@@ -392,6 +405,16 @@ def submit_cluster_job(
         if wait and state_name != "DONE":
             raise EngineError(
                 f"cluster job {final_id} terminal state {state_name}: {detail or '(no detail)'}"
+            )
+        if not wait and not reuse:
+            leave_cluster_up = True
+            _log.info(
+                "cluster submit (wait=False): leaving ephemeral cluster %s (%s) up for job %s; "
+                "server-side idle TTL=%ds will reclaim it once the job finishes",
+                name,
+                region,
+                final_id,
+                infra.cluster_idle_ttl_seconds,
             )
         return final_id, region
     except WaitExpired as expired:

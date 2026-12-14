@@ -171,3 +171,53 @@ def job_param(*args: Any, **kwargs: Any) -> Any:
 def status_guard_param(*args: Any, **kwargs: Any) -> Any:
     """Shared internal helper delegating to `_status_guard_param`."""
     return _status_guard_param(*args, **kwargs)
+
+
+_CONCURRENT_DML_MARKERS: tuple[str, ...] = (
+    "could not serialize access",
+    "concurrent update",
+    "concurrent dml",
+)
+
+
+def is_retryable_dml_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` is a BigQuery concurrent-DML serialization or transient 409/503."""
+    msg = str(exc).lower()
+    if any(marker in msg for marker in _CONCURRENT_DML_MARKERS):
+        return True
+    code = getattr(exc, "code", None)
+    return code in (409, 503)
+
+
+def run_dml_with_retry(
+    client: Any,
+    sql: str,
+    job_config: Any,
+    *,
+    max_attempts: int = 5,
+    base_delay_s: float = 0.25,
+) -> Any:
+    """Execute a BigQuery DML statement with bounded exponential backoff on concurrent-DML races."""
+    import random
+    import time
+
+    from ..errors import get_logger
+
+    log = get_logger(__name__)
+    attempts = max(1, int(max_attempts))
+    for attempt in range(1, attempts + 1):
+        try:
+            return client.query(sql, job_config=job_config).result()
+        except Exception as exc:
+            if attempt >= attempts or not is_retryable_dml_error(exc):
+                raise
+            delay = min(8.0, base_delay_s * (2 ** (attempt - 1))) + random.uniform(0.0, 0.1)
+            log.warning(
+                "BigQuery concurrent DML retry (%d/%d) after %.2fs: %s",
+                attempt,
+                attempts,
+                delay,
+                exc,
+            )
+            time.sleep(delay)
+    return None

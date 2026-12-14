@@ -52,8 +52,8 @@ def get_gke_cluster(
     """
     sess = session or _authorized_session()
     url = (
-        f"{_GKE_API}/projects/{quote(project_id)}/locations/{quote(location)}"
-        f"/clusters/{quote(cluster_name)}"
+        f"{_GKE_API}/projects/{quote(project_id, safe='')}/locations/{quote(location, safe='')}"
+        f"/clusters/{quote(cluster_name, safe='')}"
     )
     resp = sess.get(url, timeout=_HTTP_TIMEOUT_S)
     if resp.status_code == 200:
@@ -63,12 +63,17 @@ def get_gke_cluster(
             f"GKE clusters.get({cluster_name!r}, location={location!r}) failed "
             f"(HTTP {resp.status_code}): {resp.text[:500]}"
         )
-    # Fallback search across project locations when location was a region name.
-    all_url = f"{_GKE_API}/projects/{quote(project_id)}/locations/-/clusters"
+    # Fallback search across project locations when location was a region name — strictly filtered
+    # to the requested region or its zones so we never attach to a cluster in another region.
+    all_url = f"{_GKE_API}/projects/{quote(project_id, safe='')}/locations/-/clusters"
     all_resp = sess.get(all_url, timeout=_HTTP_TIMEOUT_S)
     if all_resp.status_code == 200:
+        region_prefix = f"{location}-"
         for c in all_resp.json().get("clusters", []):
-            if c.get("name") == cluster_name:
+            c_loc = str(c.get("location") or "")
+            if c.get("name") == cluster_name and (
+                c_loc == location or c_loc.startswith(region_prefix)
+            ):
                 return dict(c)
     return None
 
@@ -85,22 +90,36 @@ def _wait_gke_operation(
     sess = session or _authorized_session()
     op_id = op_name.rsplit("/", 1)[-1]
     url = (
-        f"{_GKE_API}/projects/{quote(project_id)}/locations/{quote(location)}"
-        f"/operations/{quote(op_id)}"
+        f"{_GKE_API}/projects/{quote(project_id, safe='')}/locations/{quote(location, safe='')}"
+        f"/operations/{quote(op_id, safe='')}"
     )
     deadline = time.monotonic() + timeout_s
+    transient_errors = 0
     while time.monotonic() < deadline:
         resp = sess.get(url, timeout=_HTTP_TIMEOUT_S)
         if resp.status_code == 404:
-            return
+            raise EngineError(
+                f"GKE operation {op_id} in {location} was not found (HTTP 404): {resp.text[:500]}"
+            )
+        if resp.status_code in (429, 500, 502, 503, 504) and transient_errors < 5:
+            transient_errors += 1
+            _log.warning(
+                "GKE operations.get(%s) returned transient HTTP %d (%d/5); retrying.",
+                op_id,
+                resp.status_code,
+                transient_errors,
+            )
+            time.sleep(min(5.0 * transient_errors, 15.0))
+            continue
         if resp.status_code >= 400:
             raise EngineError(
                 f"GKE operations.get({op_id}) failed (HTTP {resp.status_code}): {resp.text[:500]}"
             )
+        transient_errors = 0
         body = resp.json()
         if body.get("status") == "DONE":
             err = body.get("error") or body.get("statusMessage")
-            if body.get("error"):
+            if err:
                 raise EngineError(f"GKE operation {op_id} in {location} failed: {err}")
             return
         time.sleep(5.0)
@@ -129,7 +148,14 @@ def create_gke_cluster(
                 if cur is not None and cur.get("status") == "RUNNING":
                     return cur
                 time.sleep(10.0)
-    url = f"{_GKE_API}/projects/{quote(project_id)}/locations/{quote(location)}/clusters"
+            raise EngineError(
+                f"Existing GKE cluster {plan.cluster_name!r} in {location} remained PROVISIONING "
+                f"after {_GKE_OP_TIMEOUT_S:.0f}s."
+            )
+    url = (
+        f"{_GKE_API}/projects/{quote(project_id, safe='')}"
+        f"/locations/{quote(location, safe='')}/clusters"
+    )
     body = build_gke_cluster_spec(plan, location=location, labels=labels)
     if (
         plan.subnetwork_uri

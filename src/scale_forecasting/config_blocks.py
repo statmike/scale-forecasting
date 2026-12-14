@@ -478,10 +478,13 @@ class OutputConfig(BaseModel):
     @property
     def effective_target_quantile(self) -> float | None:
         """Resolved operational quantile $q^* = c_u / (c_u + c_o)$ or `target_quantile`."""
+        min_q = 1e-6
+        max_q = 1.0 - 1e-6
         if self.target_quantile is not None:
-            return round(float(self.target_quantile), 6)
+            return min(max_q, max(min_q, round(float(self.target_quantile), 6)))
         if self.underage_cost is not None and self.overage_cost is not None:
-            return round(float(self.underage_cost / (self.underage_cost + self.overage_cost)), 6)
+            ratio = float(self.underage_cost) / float(self.underage_cost + self.overage_cost)
+            return min(max_q, max(min_q, round(ratio, 6)))
         return None
 
     @property

@@ -200,6 +200,7 @@ def build_cluster(
     name: str,
     hardware: str = "cpu",
     gpu_type: str | None = None,
+    accelerator_count: int = 1,
     worker_count: int = _DEFAULT_WORKER_COUNT,
     venv_archive_uri: str | None = None,
     venv_init_uri: str | None = None,
@@ -298,7 +299,7 @@ def build_cluster(
     if venv_init_uri:
         init_actions.append(dataproc.NodeInitializationAction(executable_file=venv_init_uri))
     if hardware == "gpu":
-        worker_machine, accelerators = _gpu_worker(gpu_type)
+        worker_machine, accelerators = _gpu_worker(gpu_type, accelerator_count=accelerator_count)
         if not use_gpu_image:
             # No pre-baked driver image: install the driver on each node at create time. (With a
             # pre-baked image the driver is already on disk, so no init action is needed.)
@@ -425,13 +426,14 @@ def worker_machine_type(
         ) from None
 
 
-def _gpu_worker(gpu_type: str | None) -> tuple[str, list[Any]]:
+def _gpu_worker(gpu_type: str | None, *, accelerator_count: int = 1) -> tuple[str, list[Any]]:
     """The (worker machine type, [AcceleratorConfig]) for a GPU cluster worker (pure)."""
     from google.cloud import dataproc_v1 as dataproc
 
     machine = worker_machine_type("gpu", gpu_type)
     accel = dataproc.AcceleratorConfig(
-        accelerator_type_uri=_GPU_ACCELERATOR_TYPE[gpu_type or "T4"], accelerator_count=1
+        accelerator_type_uri=_GPU_ACCELERATOR_TYPE[gpu_type or "T4"],
+        accelerator_count=max(1, int(accelerator_count)),
     )
     return machine, [accel]
 

@@ -65,10 +65,21 @@ class ForecasterResultsMixin:
             import numpy as np
             import pandas as pd
 
+            from ..errors import ConfigError
+            from ..models import get_model
+
             _, loc_oof, _ = self._resolve_track_k_frames()
             if loc_oof is not None and not loc_oof.empty and "model_type" in loc_oof.columns:
                 rows: list[dict[str, Any]] = []
                 for mtype, grp in loc_oof.groupby("model_type", sort=False):
+                    mtype_str = str(mtype)
+                    if mtype_str.startswith("ensemble_"):
+                        fam_name = "ensemble"
+                    else:
+                        try:
+                            fam_name = get_model(mtype_str).family
+                        except ConfigError:
+                            fam_name = "unknown"
                     yt = pd.to_numeric(grp["y_true"], errors="coerce").to_numpy(dtype=np.float64)
                     yh = pd.to_numeric(grp["yhat"], errors="coerce").to_numpy(dtype=np.float64)
                     mask = np.isfinite(yt) & np.isfinite(yh)
@@ -81,8 +92,8 @@ class ForecasterResultsMixin:
                     rows.append(
                         {
                             "rank": 0,
-                            "model_type": str(mtype),
-                            "family": "statistical",
+                            "model_type": mtype_str,
+                            "family": fam_name,
                             "n_cells": n_cells,
                             "mean_wape": wape,
                             "mean_mae": mae,
@@ -261,7 +272,43 @@ class ForecasterResultsMixin:
         rid = run_id or self.run_id
         effective_ts_ids = [ts_id] if ts_id is not None else ts_ids
         chosen_ts = list(effective_ts_ids)[: max(1, max_series)] if effective_ts_ids else None
+        is_local = (run_id is None or run_id == self.run_id) and (
+            self._predictions_df is not None
+            or self._data is not None
+            or (self._auto_session is not None and self._auto_session.where == "local")
+        )
         if chosen_ts is None:
+            if is_local:
+                local_frame = self.predictions_df(
+                    rid,
+                    models=models,
+                    include_history=True,
+                    include_oof=True,
+                    history_tail=history_tail,
+                )
+                if not local_frame.empty and "ts_id" in local_frame.columns:
+                    chosen_ts = (
+                        local_frame["ts_id"]
+                        .astype(str)
+                        .drop_duplicates()
+                        .tolist()[: max(1, max_series)]
+                    )
+                else:
+                    chosen_ts = []
+                frame = (
+                    local_frame[local_frame["ts_id"].astype(str).isin(chosen_ts)]
+                    if chosen_ts and "ts_id" in local_frame.columns
+                    else local_frame
+                )
+                return plot_forecasts_frame(
+                    frame,
+                    ts_ids=chosen_ts,
+                    models=models,
+                    max_series=max_series,
+                    history_tail=history_tail,
+                    ax=ax,
+                    title=title or rid,
+                )
             sample_preds = read_predictions(
                 rid,
                 models=list(models) if models else None,

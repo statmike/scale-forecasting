@@ -20,8 +20,8 @@ def compute_bias_report(
     """Audit every ``(ts_id, model_type)`` cell for chronic over- or under-forecasting bias.
 
     Computes signed error $\\hat{y}_t - y_t$, percentage bias $\\sum(\\hat{y}_t - y_t)/\\sum|y_t|$,
-    the **Trigg / APICS Tracking Signal** $\\text{TS} = \\sum(\\hat{y}_t - y_t) / \\text{MAD}$, and
-    the longest streak of consecutive folds with positive (over-forecasting) or negative
+    the **Brown's / APICS Tracking Signal** $\\text{TS} = \\sum(\\hat{y}_t - y_t) / \\text{MAD}$,
+    and the longest streak of consecutive folds with positive (over-forecasting) or negative
     (under-forecasting) fold-mean error.
     """
     cols = [

@@ -24,7 +24,6 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
-import warnings
 import zlib
 from abc import abstractmethod
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -262,6 +261,16 @@ class NeuralForecastBaseModel(BaseModel):
             _log.debug("Handled fallback exception in %s: %s", __name__, _exc)
             self._fitted_device = None
 
+    def _release_cuda_cache(self) -> None:
+        """Release cached PyTorch CUDA allocator blocks after fit/predict cycles."""
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception as _exc:  # noqa: BLE001 - best-effort GPU cleanup
+            _log.debug("Handled fallback exception in %s: %s", __name__, _exc)
+
     def fit(self, y: pd.Series, X: pd.DataFrame | None = None) -> None:
         if len(y) < 2:
             raise ModelError(f"{self.name} requires at least 2 observations")
@@ -295,10 +304,10 @@ class NeuralForecastBaseModel(BaseModel):
             hist_cols=self._hist_cols,
             stat_cols=self._stat_cols,
         )
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=UserWarning)
-            warnings.filterwarnings("ignore", category=FutureWarning)
+        try:
             self._nf.fit(df=self._train_df, static_df=self._static_df)
+        finally:
+            self._release_cuda_cache()
         self._record_device_used()
 
     def recondition(self, y_new: pd.Series, X_new: pd.DataFrame | None = None) -> None:
@@ -366,10 +375,10 @@ class NeuralForecastBaseModel(BaseModel):
                         )
                 futr_df = pd.DataFrame(futr_data)
 
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore", category=UserWarning)
-                warnings.filterwarnings("ignore", category=FutureWarning)
+            try:
                 fc = self._nf.predict(df=hist_df, static_df=self._static_df, futr_df=futr_df)
+            finally:
+                self._release_cuda_cache()
 
             chunk_mean = fc[f"{alias}-median"].to_numpy(dtype=float)
             chunk_lo = fc[f"{alias}-lo-80.0"].to_numpy(dtype=float)
@@ -469,10 +478,10 @@ class NeuralForecastBaseModel(BaseModel):
             hist_cols=self._hist_cols,
             stat_cols=self._stat_cols,
         )
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=UserWarning)
-            warnings.filterwarnings("ignore", category=FutureWarning)
+        try:
             self._nf.fit(df=self._train_df, static_df=self._static_df)
+        finally:
+            self._release_cuda_cache()
         self._record_device_used()
 
     def predict_panel(
@@ -490,6 +499,9 @@ class NeuralForecastBaseModel(BaseModel):
 
         uids = sorted(self._panel_last_dates.keys())
         hist_df = self._train_df.copy()
+        hist_by_uid: dict[str, pd.DataFrame] = {
+            str(u): g for u, g in hist_df.groupby("unique_id", sort=False)
+        }
         cur_last = dict(self._panel_last_dates)
         alias = self._nf_model_name
 
@@ -500,12 +512,13 @@ class NeuralForecastBaseModel(BaseModel):
 
         while done < horizon:
             futr_df: pd.DataFrame | None = None
+            futr_by_uid: dict[str, pd.DataFrame] = {}
             chunk_dates_by_uid = {u: self._future_index(cur_last[u], self._fit_h) for u in uids}
             if self._futr_cols:
                 futr_frames: list[pd.DataFrame] = []
                 for uid in uids:
                     u_exog = future_exog_map.get(uid) if future_exog_map else None
-                    u_hist = hist_df[hist_df["unique_id"] == uid]
+                    u_hist = hist_by_uid[uid]
                     fdata: dict[str, Any] = {
                         "unique_id": uid,
                         "ds": chunk_dates_by_uid[uid],
@@ -525,17 +538,22 @@ class NeuralForecastBaseModel(BaseModel):
                             fdata[col] = np.full(
                                 self._fit_h, float(u_hist[col].iloc[-1]), dtype=float
                             )
-                    futr_frames.append(pd.DataFrame(fdata))
+                    u_f_frame = pd.DataFrame(fdata)
+                    futr_frames.append(u_f_frame)
+                    futr_by_uid[uid] = u_f_frame
                 futr_df = pd.concat(futr_frames, ignore_index=True)
 
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore", category=UserWarning)
-                warnings.filterwarnings("ignore", category=FutureWarning)
+            try:
                 fc = self._nf.predict(df=hist_df, static_df=self._static_df, futr_df=futr_df)
+            finally:
+                self._release_cuda_cache()
 
+            fc_by_uid: dict[str, pd.DataFrame] = {
+                str(u): g for u, g in fc.groupby("unique_id", sort=False)
+            }
             next_hist_parts: list[pd.DataFrame] = []
             for uid in uids:
-                ufc = fc[fc["unique_id"] == uid]
+                ufc = fc_by_uid[uid]
                 c_mean = ufc[f"{alias}-median"].to_numpy(dtype=float)
                 c_lo = ufc[f"{alias}-lo-80.0"].to_numpy(dtype=float)
                 c_hi = ufc[f"{alias}-hi-80.0"].to_numpy(dtype=float)
@@ -544,19 +562,21 @@ class NeuralForecastBaseModel(BaseModel):
                 his_by_uid[uid].append(c_hi)
 
                 if done + self._fit_h < horizon:
-                    u_hist = hist_df[hist_df["unique_id"] == uid]
+                    u_hist = hist_by_uid[uid]
                     nrow: dict[str, Any] = {
                         "unique_id": uid,
                         "ds": chunk_dates_by_uid[uid],
                         "y": c_mean,
                     }
-                    if futr_df is not None:
-                        u_futr = futr_df[futr_df["unique_id"] == uid]
+                    if uid in futr_by_uid:
+                        u_futr = futr_by_uid[uid]
                         for col in self._futr_cols:
                             nrow[col] = u_futr[col].to_numpy(dtype=float)
                     for col in self._hist_cols:
                         nrow[col] = np.full(self._fit_h, float(u_hist[col].iloc[-1]), dtype=float)
-                    next_hist_parts.append(pd.DataFrame(nrow))
+                    next_u_df = pd.DataFrame(nrow)
+                    next_hist_parts.append(next_u_df)
+                    hist_by_uid[uid] = pd.concat([u_hist, next_u_df], ignore_index=True)
                     cur_last[uid] = pd.Timestamp(chunk_dates_by_uid[uid][-1])
 
             done += self._fit_h

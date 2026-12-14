@@ -21,6 +21,23 @@ from .duration_priors import (
     EMPIRICAL_PROVISIONING_PRIORS,
 )
 
+_MODEL_FIT_PRIOR_STRENGTH: float = 20.0
+
+
+def _shrink_pair_toward_prior(
+    emp_pair: tuple[float, float],
+    prior_pair: tuple[float, float] | None,
+    n_obs: int,
+    prior_strength: float,
+) -> tuple[float, float]:
+    """Smooth Empirical-Bayes shrinkage blending empirical percentiles with shipped priors."""
+    if prior_pair is None or n_obs <= 0:
+        return emp_pair
+    weight = float(n_obs) / (float(n_obs) + float(prior_strength))
+    p50 = weight * emp_pair[0] + (1.0 - weight) * prior_pair[0]
+    p90 = weight * emp_pair[1] + (1.0 - weight) * prior_pair[1]
+    return (p50, max(p50, p90))
+
 
 def calibrate_duration_from_frames(
     jobs_df: pd.DataFrame,
@@ -101,19 +118,39 @@ def calibrate_duration_from_frames(
                 if str(bname).startswith("ensemble_") or len(grp) < 1:
                     continue
                 fit_vals = grp["fit_seconds"].to_numpy(dtype=np.float64)
+                divisors = np.full(len(fit_vals), np.nan, dtype=np.float64)
                 if "n_fits" in grp.columns:
                     n_fits_arr = pd.to_numeric(grp["n_fits"], errors="coerce").to_numpy(
                         dtype=np.float64
                     )
                     divisors = np.where(
-                        np.isfinite(n_fits_arr) & (n_fits_arr >= 1.0), n_fits_arr, 3.0
+                        np.isfinite(n_fits_arr) & (n_fits_arr >= 1.0), n_fits_arr, divisors
                     )
-                    unit_vals = fit_vals / divisors
-                else:
-                    unit_vals = fit_vals / 3.0
-                p50 = float(np.percentile(unit_vals, 50))
-                p90 = float(np.percentile(unit_vals, 90))
-                models[str(bname)] = (max(0.005, p50), max(0.010, p90))
+                for fold_col in ("n_folds_achieved", "n_folds"):
+                    if fold_col in grp.columns:
+                        f_arr = pd.to_numeric(grp[fold_col], errors="coerce").to_numpy(
+                            dtype=np.float64
+                        )
+                        fold_fits = f_arr + 1.0
+                        divisors = np.where(
+                            np.isfinite(divisors),
+                            divisors,
+                            np.where(
+                                np.isfinite(fold_fits) & (fold_fits >= 1.0), fold_fits, np.nan
+                            ),
+                        )
+                divisors = np.where(np.isfinite(divisors) & (divisors >= 1.0), divisors, 1.0)
+                unit_vals = fit_vals / divisors
+                emp_p50 = max(0.005, float(np.percentile(unit_vals, 50)))
+                emp_p90 = max(0.010, float(np.percentile(unit_vals, 90)))
+                bname_str = str(bname)
+                shrunk_p50, shrunk_p90 = _shrink_pair_toward_prior(
+                    (emp_p50, emp_p90),
+                    models.get(bname_str),
+                    len(unit_vals),
+                    _MODEL_FIT_PRIOR_STRENGTH,
+                )
+                models[bname_str] = (max(0.005, shrunk_p50), max(0.010, shrunk_p90))
 
     return DurationCalibration(
         provisioning_priors=prov,

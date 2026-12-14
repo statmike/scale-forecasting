@@ -119,7 +119,12 @@ class WorkbenchReportingMixin:
 
         rid = run_id or self.run_id
         eff_cfg = self._effective_config_for_run(rid)
-        conf_level = 0.80
+        eff_qs = eff_cfg.output.effective_quantiles
+        if len(eff_qs) >= 2:
+            raw_conf = round(float(max(eff_qs) - min(eff_qs)), 6)
+            conf_level = min(0.999, max(0.01, raw_conf))
+        else:
+            conf_level = 0.80
         freq = str(eff_cfg.data.freq)
 
         # Mode 3: Forward predictions scored against newly arrived actuals_df.

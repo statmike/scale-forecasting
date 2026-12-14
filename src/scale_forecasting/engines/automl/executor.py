@@ -312,12 +312,15 @@ def _execute_automl_fit_and_predict(
     """Run one Vertex AI AutoML / Tabular Workflow fit + BatchPredictionJob and parse outputs."""
     from google.cloud import aiplatform
 
+    from ...hardware import get_aiplatform_init_lock
+
     client = bq_client or bigquery_client(settings.project_id)
-    aiplatform.init(
-        project=settings.project_id,
-        location=settings.region,
-        staging_bucket=plan.root_dir,
-    )
+    with get_aiplatform_init_lock():
+        aiplatform.init(
+            project=settings.project_id,
+            location=settings.region,
+            staging_bucket=plan.root_dir,
+        )
 
     safe_prefix = job_prefix.replace("-", "_").replace("@", "__")
     staging_dataset = settings.registry_dataset_id

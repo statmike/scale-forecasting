@@ -67,12 +67,15 @@ def build_explain_frame(cfg: RunConfig) -> pd.DataFrame:
             machine_type = "sql"
             workers = 1
         else:
+            from ..features import resolve_model_variant
+
             models_str = ", ".join(node.models)
             modes_list: list[str] = []
             for m in node.models:
                 m_cls = get_model(m)
                 default_mode = "global" if m_cls.family == "automl" else "local"
-                m_mode = str(cfg.model_params.get(m, {}).get("training_mode", default_mode))
+                variant = resolve_model_variant(cfg, m)
+                m_mode = str(variant.training_mode or default_mode)
                 modes_list.append(f"{m}:{m_mode}")
             modes_str = ", ".join(modes_list)
             n_cells = (

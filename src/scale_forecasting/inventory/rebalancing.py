@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import Bounds, linprog, milp
 
+from ..errors import ConfigError, get_logger
 from ..prescriptive_frames import resolve_upper_bound_col
 from .contracts import (
     REBALANCING_NODE_COLUMNS,
@@ -16,6 +17,8 @@ from .contracts import (
     RebalancingOptimizationResult,
 )
 from .prepacks import filter_leaf_and_select_model as _filter_leaf_and_select_model
+
+_log = get_logger(__name__)
 
 
 def optimize_rebalancing(
@@ -45,6 +48,7 @@ def optimize_rebalancing(
     item_col: str | None = None,
     location_col: str | None = None,
     ts_id_col: str = "ts_id",
+    allow_synthetic_inventory: bool = True,
 ) -> RebalancingOptimizationResult:
     """Solve the Hitchcock–Koopmans Lateral Store-to-Store / Depot Inventory Rebalancing LP/MILP.
 
@@ -56,6 +60,17 @@ def optimize_rebalancing(
     """
     if initial_inventory is None and current_inventory is not None:
         initial_inventory = current_inventory
+    if initial_inventory is None:
+        if not allow_synthetic_inventory:
+            raise ConfigError(
+                "optimize_rebalancing requires explicit initial_inventory when "
+                "allow_synthetic_inventory=False."
+            )
+        _log.warning(
+            "optimize_rebalancing called with initial_inventory=None; fabricating alternating "
+            "synthetic 1.45x/0.55x target balances for demonstration. Pass explicit "
+            "initial_inventory (or set allow_synthetic_inventory=False to fail closed)."
+        )
     if predictions_df is None or predictions_df.empty:
         return RebalancingOptimizationResult(
             transfers_df=pd.DataFrame(columns=REBALANCING_TRANSFER_COLUMNS),

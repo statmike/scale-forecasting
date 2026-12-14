@@ -215,7 +215,11 @@ def compute_inventory_policy(
         raise ConfigError(f"lead_time_std={lead_time_std!r} must be >= 0.")
     if float(review_period) < 0.0:
         raise ConfigError(f"review_period={review_period!r} must be >= 0.")
-    if service_level is not None and not (0.0 < float(service_level) < 1.0):
+    if (
+        service_level is not None
+        and str(service_level).lower() != "newsvendor"
+        and not (0.0 < float(service_level) < 1.0)
+    ):
         raise ConfigError(f"service_level={service_level!r} must lie strictly in (0.0, 1.0).")
     if fill_rate is not None and not (0.0 < float(fill_rate) < 1.0):
         raise ConfigError(f"fill_rate={fill_rate!r} must lie strictly in (0.0, 1.0).")
@@ -419,7 +423,7 @@ def compute_inventory_policy(
             if not (0.0 < sl_val < 1.0):
                 raise ConfigError(f"service_level={sku_sl!r} must lie strictly in (0.0, 1.0).")
             target_csl = sl_val
-            z_factor = max(0.0, float(stats.norm.ppf(target_csl)))
+            z_factor = float(stats.norm.ppf(target_csl))
             target_mode = "cycle_service_level"
         else:
             if h_cost <= 0.0 or s_cost <= 0.0:
@@ -428,30 +432,31 @@ def compute_inventory_policy(
                     "holding_cost > 0 and stockout_cost > 0."
                 )
             target_csl = float(s_cost / (s_cost + h_cost))
-            z_factor = max(0.0, float(stats.norm.ppf(target_csl)))
+            z_factor = float(stats.norm.ppf(target_csl))
             target_mode = "newsvendor_critical_fractile"
 
-        ss = max(0.0, z_factor * total_std)
-        ss_iid = max(0.0, z_factor * total_iid_std)
-        ss_lin = max(0.0, z_factor * total_lin_std)
+        ss = z_factor * total_std
+        ss_iid = z_factor * total_iid_std
+        ss_lin = z_factor * total_lin_std
 
-        rop = lt_demand + ss
-        out_level = prot_demand + ss
+        rop = max(0.0, lt_demand + ss)
+        out_level = max(0.0, prot_demand + ss)
         inv_pos = oh + oo - bo
         pol_type = "periodic_R_S" if rev_p > 0.0 else "continuous_s_S"
-        triggered = bool(inv_pos < out_level) if rev_p > 0.0 else bool(inv_pos <= rop)
+        needs_order = bool(inv_pos < out_level) if rev_p > 0.0 else bool(inv_pos <= rop)
 
-        raw_q = max(0.0, out_level - inv_pos) if triggered else 0.0
+        raw_q = max(0.0, out_level - inv_pos) if needs_order else 0.0
         rec_q = raw_q
         if rec_q > 0.0:
             if moq > 0.0:
                 rec_q = max(rec_q, moq)
             if mult > 0.0:
                 rec_q = math.ceil(rec_q / mult - 1e-12) * mult
+        triggered = bool(rec_q > 0.0)
 
         exp_short = total_std * _normal_loss(z_factor)
         imp_fill = float(np.clip(1.0 - exp_short / max(prot_demand, 1e-9), 0.0, 1.0))
-        exp_overage = ss + exp_short
+        exp_overage = max(0.0, (out_level - prot_demand) + exp_short)
         exp_hold_cost = h_cost * exp_overage
         exp_stock_cost = s_cost * exp_short
         exp_tot_cost = exp_hold_cost + exp_stock_cost

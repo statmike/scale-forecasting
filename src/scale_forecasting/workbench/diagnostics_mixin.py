@@ -291,6 +291,26 @@ class WorkbenchDiagnosticsMixin:
         from ..registry.reads import read_oof, read_predictions
 
         rid = run_id or self.run_id
+        is_local = (run_id is None or run_id == self.run_id) and (
+            getattr(self, "_predictions_df", None) is not None
+            or getattr(self, "_data", None) is not None
+            or (
+                getattr(self, "_auto_session", None) is not None
+                and self._auto_session.where == "local"
+            )
+        )
+        if is_local:
+            pred_df, oof_df, _ = self._resolve_track_k_frames(run_id=run_id, limit=limit)
+            if pred_df is not None and not pred_df.empty and "segment" in pred_df.columns:
+                fc_only = pred_df[pred_df["segment"] == "forecast"]
+                if not fc_only.empty:
+                    pred_df = fc_only
+            return rollup_time(
+                pred_df if pred_df is not None else pd.DataFrame(),
+                freq=freq,
+                oof_df=oof_df if (oof_df is not None and not oof_df.empty) else None,
+                level=level,
+            )
         pred_rows = read_predictions(rid, limit=limit, settings=self._settings)
         oof_rows = read_oof(rid, limit=limit, settings=self._settings)
         pred_df = pd.DataFrame.from_records(pred_rows) if pred_rows else pd.DataFrame()

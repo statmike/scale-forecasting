@@ -63,10 +63,11 @@ if [[ -z "${{ARCHIVE_URI}}" || -z "${{VENV_DIR}}" ]]; then
   echo "sf venv init: missing venv cluster metadata" >&2
   exit 1
 fi
-mkdir -p "${{VENV_DIR}}"
-gsutil -q cp "${{ARCHIVE_URI}}" /tmp/sf-venv.tar.gz
-tar xzf /tmp/sf-venv.tar.gz -C "${{VENV_DIR}}"
-rm -f /tmp/sf-venv.tar.gz
+TMP_ARCHIVE="$(mktemp -t sf-venv.XXXXXX.tar.gz)"
+trap 'rm -f -- "${{TMP_ARCHIVE}}"' EXIT
+mkdir -p -- "${{VENV_DIR}}"
+gsutil -q cp -- "${{ARCHIVE_URI}}" "${{TMP_ARCHIVE}}"
+tar xzf "${{TMP_ARCHIVE}}" --no-same-owner -C "${{VENV_DIR}}"
 """
 
 

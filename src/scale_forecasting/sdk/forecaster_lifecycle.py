@@ -505,7 +505,16 @@ class ForecasterLifecycleMixin:
         active covariate tiers, and upstream ``depends_on`` keys. ``validate_data`` is accepted for
         parity with dry-run workflows (when ``False``, stays 100% offline).
         """
-        _ = validate_data
+        if validate_data:
+            from ..validation import validate_panel
+
+            if self._data is not None:
+                validate_panel(self._data, self._config)
+            else:
+                from ..engines.ray_engine import read_source_series
+
+                panel_df = read_source_series(self._config, self._settings)
+                validate_panel(panel_df, self._config)
         return build_explain_frame(self._config)
 
     def variant_matrix(self) -> pd.DataFrame:

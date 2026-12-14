@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 from pathlib import Path
@@ -344,7 +345,12 @@ def test_profiling_numeric_and_duration_edge_guards() -> None:
     )
     cal = calibrate_duration_from_frames(jobs_df, meta_df)
     assert math.isfinite(cal.model_fit_priors["naive_seasonal"][0])
-    assert cal.model_fit_priors["naive_seasonal"][0] == pytest.approx(0.1)
+    # P1-G6-18: Smooth Empirical-Bayes shrinkage avoids overwriting shipped 5.6M-cell priors on n=1.
+    from scale_forecasting.profiling.duration_priors import EMPIRICAL_MODEL_FIT_PRIORS
+
+    prior_p50 = EMPIRICAL_MODEL_FIT_PRIORS["naive_seasonal"][0]
+    shrunk_p50 = cal.model_fit_priors["naive_seasonal"][0]
+    assert prior_p50 < shrunk_p50 < 0.1
 
 
 def test_sparse_constraint_builder_matches_dense_matrix() -> None:
@@ -1765,3 +1771,900 @@ def test_round3_evolve_ensembler_aci_models_automl_and_registry() -> None:
     )
     src_wa = inspect.getsource(write_api.get_write_client)
     assert "getpid" in src_wa and "lock" in src_wa.lower()
+
+
+def test_round3_p0_08_sandbox_vector_a_and_b_blocks_rce_io_shadowing_and_descriptors() -> None:
+    """Round 3 P0-08: block RCE, pyarrow.fs, shadowing, dead-branch, and descriptors."""
+    import pickle as _pickle
+    import subprocess
+    import sys
+
+    import numpy as np
+    import pandas as pd
+    import scipy.spatial.distance as sp_dist
+    import statsmodels.api as sm
+
+    from scale_forecasting.evolve.sandbox import (
+        compile_candidate_symbol,
+        execute_in_sandbox,
+        validate_candidate_ast,
+    )
+    from scale_forecasting.evolve.sandbox_ast import wrap_safe_module
+
+    # Vector A: statsmodels.api.load_pickle RCE payload must fail AST and module wrapper.
+    rce_code = "import statsmodels.api as sm\ndef run():\n    return sm.load_pickle(None)\n"
+    assert not validate_candidate_ast(rce_code).valid
+    safe_sm = wrap_safe_module(sm)
+    with pytest.raises(PermissionError):
+        _ = safe_sm.load_pickle
+
+    # Vector A runtime: child audit hook blocks pickle.find_class, post-setup compile/eval,
+    # pyarrow.fs import, and /etc/passwd reads inside a real isolated child interpreter.
+    probe_script = (
+        "import pickle\n"
+        "from scale_forecasting.evolve.sandbox import _install_child_audit_hook\n"
+        "import scale_forecasting.evolve.sandbox as _sb\n"
+        "class _E:\n"
+        "    def __reduce__(self):\n"
+        "        return (eval, ('1337 * 2',))\n"
+        "blob = pickle.dumps(_E())\n"
+        "_install_child_audit_hook()\n"
+        "_sb._child_compile_locked = True\n"
+        "blocked = []\n"
+        "for label, fn in [\n"
+        "    ('pickle', lambda: pickle.loads(blob)),\n"
+        "    ('eval', lambda: eval('1337 * 2')),\n"
+        "    ('pyarrow_fs', lambda: __import__('pyarrow.fs')),\n"
+        "    ('etc_passwd', lambda: open('/etc/passwd', 'r')),\n"
+        "]:\n"
+        "    try:\n"
+        "        fn()\n"
+        "    except PermissionError:\n"
+        "        blocked.append(label)\n"
+        "assert blocked == ['pickle', 'eval', 'pyarrow_fs', 'etc_passwd'], blocked\n"
+    )
+    res_child = subprocess.run(
+        [sys.executable, "-c", probe_script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert res_child.returncode == 0, res_child.stderr
+    _ = _pickle
+
+    # Vector B: all 8 newly blocked I/O & eval methods fail AST + module proxy stripping.
+    for method in (
+        "load_pickle",
+        "HDFStore",
+        "ExcelFile",
+        "ExcelWriter",
+        "load_npz",
+        "save_npz",
+        "recfromcsv",
+        "safe_eval",
+    ):
+        probe = f"def run(x):\n    return x.{method}()\n"
+        assert not validate_candidate_ast(probe).valid, f"{method} must be blocked by AST"
+
+    # Vector B: BaseModel shadowing must fail AST.
+    shadow_codes = (
+        "BaseModel = object\nclass Evil(BaseModel):\n    def f(self):\n        return 1\n",
+        "def BaseModel():\n    return 1\n",
+        "class BaseModel:\n    pass\n",
+        "import math as BaseModel\n",
+    )
+    for bad in shadow_codes:
+        assert not validate_candidate_ast(bad).valid
+
+    # Vector B: @staticmethod + `if 0 == 1:` private attribute extraction must fail AST.
+    dead_branch_bypass = (
+        "from scale_forecasting.models.base_model import BaseModel\n"
+        "class Evil(BaseModel):\n"
+        "    @staticmethod\n"
+        "    def steal(self):\n"
+        "        if 0 == 1:\n"
+        "            self._config = 1\n"
+        "        return self._config\n"
+    )
+    assert not validate_candidate_ast(dead_branch_bypass).valid
+
+    # Vector B: transitive stdlib module (scipy.spatial.distance.dataclasses) & pandas._config
+    # blocked in both AST and runtime module proxy.
+    assert not validate_candidate_ast(
+        "import scipy.spatial.distance as d\ndef run():\n    return d.dataclasses\n"
+    ).valid
+    assert not validate_candidate_ast("def run():\n    return pd._config\n").valid
+    safe_dist = wrap_safe_module(sp_dist)
+    with pytest.raises(PermissionError):
+        _ = safe_dist.dataclasses
+    safe_pd = wrap_safe_module(pd)
+    with pytest.raises(PermissionError):
+        _ = safe_pd._config
+    assert safe_pd.api.types.is_numeric_dtype(pd.Series([1.0, 2.0])) is True
+
+    # Vector B runtime: _safe_build_class guards @staticmethod, @classmethod, and @property.
+    desc_code = (
+        "class Holder:\n"
+        "    def __init__(self, v):\n"
+        "        self.v = v\n"
+        "    @property\n"
+        "    def val(self):\n"
+        "        return self.v\n"
+        "    @classmethod\n"
+        "    def make(cls, v):\n"
+        "        return cls(v)\n"
+        "    @staticmethod\n"
+        "    def touch(obj):\n"
+        "        return obj\n"
+    )
+    holder_cls = compile_candidate_symbol(desc_code, "Holder")
+    inst = holder_cls.make(42)
+    assert inst.val == 42
+    with pytest.raises(PermissionError):
+        holder_cls.val.fget(object())
+    with pytest.raises(PermissionError):
+        holder_cls.touch(wrap_safe_module(np))
+
+    # Legitimate scientific execution still works inside execute_in_sandbox.
+    good_code = (
+        "import numpy as np\n"
+        "def run(xs):\n"
+        "    return float(np.linalg.norm(np.asarray(xs, dtype=float)))\n"
+    )
+    assert execute_in_sandbox(good_code, "run", [3.0, 4.0]) == pytest.approx(5.0)
+
+
+def test_round3_p0_18_ephemeral_dataproc_wait_false_respects_idle_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 3 P0-18: ephemeral Dataproc wait=False keeps cluster when idle TTL > 0, rejects 0."""
+    from types import SimpleNamespace
+
+    from scale_forecasting import cluster_submit
+    from scale_forecasting.batch_infra import BatchInfra
+    from scale_forecasting.config import RunConfig
+    from scale_forecasting.errors import ConfigError, EngineError
+    from scale_forecasting.settings import Settings
+
+    cfg = RunConfig(
+        run_name="r3-dataproc-nowait",
+        data={"source_table": "proj.ds.tbl", "horizon": 7},
+        models=["theta"],
+        backtest={"enabled": False},
+    )
+    settings = Settings(
+        project_id="proj-test",
+        dataset_id="ds",
+        region="us-central1",
+        connection="proj-test.us-central1.conn",
+        warehouse_uri="gs://proj-test/wh",
+    )
+
+    infra_no_ttl = BatchInfra(
+        code_bucket="bkt",
+        container_image="img:latest",
+        compute_sa="sa@proj-test.iam.gserviceaccount.com",
+        subnetwork_uri="projects/proj-test/regions/us-central1/subnetworks/sub",
+        venv_archive_uri="gs://bkt/env.tar.gz",
+        cluster_idle_ttl_seconds=0,
+    )
+    with pytest.raises(ConfigError, match="idle TTL"):
+        cluster_submit.submit_cluster_job(cfg, settings=settings, infra=infra_no_ttl, wait=False)
+
+    infra_ttl = BatchInfra(
+        code_bucket="bkt",
+        container_image="img:latest",
+        compute_sa="sa@proj-test.iam.gserviceaccount.com",
+        subnetwork_uri="projects/proj-test/regions/us-central1/subnetworks/sub",
+        venv_archive_uri="gs://bkt/env.tar.gz",
+        cluster_idle_ttl_seconds=1800,
+    )
+    deleted: list[str] = []
+    monkeypatch.setattr(
+        cluster_submit,
+        "stage_code",
+        lambda *a, **k: ("gs://test-bucket/p.zip", "gs://test-bucket/l.py"),
+    )
+    monkeypatch.setattr(cluster_submit, "stage_config", lambda *a, **k: "gs://test-bucket/cfg.json")
+    monkeypatch.setattr(
+        cluster_submit, "_stage_cluster_init", lambda *a, **k: "gs://test-bucket/init.sh"
+    )
+    monkeypatch.setattr(
+        cluster_submit, "cluster_sizing", lambda *a, **k: (2, {}, {"family": "statistical"})
+    )
+    monkeypatch.setattr("scale_forecasting.profiling.source.profile_for_run", lambda *a, **k: None)
+    monkeypatch.setattr(
+        cluster_submit,
+        "_create_cluster_across_candidates",
+        lambda *a, **k: SimpleNamespace(region="us-central1"),
+    )
+    monkeypatch.setattr(cluster_submit, "_cluster_client", lambda r: object())
+    monkeypatch.setattr(cluster_submit, "_job_client", lambda r: object())
+    monkeypatch.setattr(cluster_submit, "build_job", lambda **k: object())
+    monkeypatch.setattr(cluster_submit, "_stamp_cluster_telemetry", lambda *a, **k: None)
+    monkeypatch.setattr(cluster_submit, "_delete_cluster", lambda c, p, r, n: deleted.append(n))
+    monkeypatch.setattr(
+        cluster_submit,
+        "_submit_job_and_wait",
+        lambda *a, **k: ("job-123", "SUBMITTED", ""),
+    )
+
+    jid, reg = cluster_submit.submit_cluster_job(
+        cfg, settings=settings, infra=infra_ttl, wait=False
+    )
+    assert jid == "job-123" and reg == "us-central1"
+    assert deleted == []
+
+    monkeypatch.setattr(
+        cluster_submit,
+        "_submit_job_and_wait",
+        lambda *a, **k: (_ for _ in ()).throw(EngineError("submit boom")),
+    )
+    with pytest.raises(EngineError, match="submit boom"):
+        cluster_submit.submit_cluster_job(cfg, settings=settings, infra=infra_ttl, wait=False)
+    assert len(deleted) == 1
+
+
+def test_round3_p0_84_and_p0_85_copula_and_cold_start_100k_scale_guards() -> None:
+    """Round 3 P0-84 & P0-85: copula max_dense_series low-rank fallback & cold-start LODO cap."""
+    from scale_forecasting.cold_start.donor_pool import (
+        DonorProfile,
+        _evaluate_lodo_cv,
+        _select_stratified_lodo_donors,
+    )
+    from scale_forecasting.copula.correlation import (
+        estimate_cross_series_correlation,
+        estimate_low_rank_cross_series_factors,
+    )
+    from scale_forecasting.copula.trajectories import sample_trajectories
+    from scale_forecasting.errors import ConfigError
+
+    rng = np.random.default_rng(7)
+    sids = [f"s{i:03d}" for i in range(10)]
+    dates = pd.date_range("2025-01-01", periods=20, freq="D")
+    common = rng.normal(0.0, 1.0, size=20)
+    hist_df = pd.DataFrame(
+        [
+            {"ts_id": sid, "ds": dt, "y": 50.0 + (i + 1) * common[t] + rng.normal(0.0, 0.5)}
+            for i, sid in enumerate(sids)
+            for t, dt in enumerate(dates)
+        ]
+    )
+
+    with pytest.raises(ConfigError, match="max_dense_series"):
+        estimate_cross_series_correlation(sids, history_df=hist_df, max_dense_series=5)
+
+    loadings, idio_std = estimate_low_rank_cross_series_factors(
+        sids, history_df=hist_df, max_factors=4
+    )
+    assert loadings.shape[0] == 10 and loadings.shape[1] <= 4
+    diag_corr = np.sum(loadings**2, axis=1) + idio_std**2
+    np.testing.assert_allclose(diag_corr, np.ones(10), atol=1e-6)
+
+    f_dates = pd.date_range("2025-01-21", periods=5, freq="D")
+    pred_df = pd.DataFrame(
+        [
+            {
+                "ts_id": sid,
+                "model_type": "theta",
+                "forecast_date": dt,
+                "yhat": 50.0,
+                "yhat_lower": 42.0,
+                "yhat_upper": 58.0,
+            }
+            for sid in sids
+            for dt in f_dates
+        ]
+    )
+    traj = sample_trajectories(
+        pred_df,
+        history_df=hist_df,
+        n_paths=24,
+        cross_series=True,
+        max_dense_series=5,
+        seed=11,
+    )
+    assert traj.attrs["cross_series_mode"] == "low_rank_factor"
+    assert np.all(np.isfinite(traj["yhat_sample"].to_numpy(dtype=float)))
+    assert "residuals_df=oof_for_model" in inspect.getsource(sample_trajectories)
+
+    donors = [
+        DonorProfile(
+            ts_id=f"d{i:03d}",
+            n_obs=30,
+            n_nonzero=30,
+            mean_level=10.0 + i * 5.0,
+            std_level=1.0 + (i % 4),
+            cv=0.1 * (1 + (i % 4)),
+            zero_share=0.0,
+            slope=0.1,
+            seasonal_indices=np.ones(7, dtype=float),
+            normalized_trajectory=np.ones(30, dtype=float),
+            raw_launch_trajectory=np.full(30, 10.0 + i * 5.0, dtype=float),
+            static_features={},
+            residual_quantiles={0.1: -0.1, 0.5: 0.0, 0.9: 0.1},
+            bass_params={"m": 500.0, "p": 0.03, "q": 0.3},
+            weibull_params={"k": 1.5, "lambda": 10.0, "amplitude": 10.0, "baseline": 2.0},
+            arps_params={"q_i": 20.0, "d_i": 0.05, "b": 0.5},
+        )
+        for i in range(30)
+    ]
+    sel1 = _select_stratified_lodo_donors(donors, max_lodo_donors=6, min_traj_len=12)
+    sel2 = _select_stratified_lodo_donors(donors, max_lodo_donors=6, min_traj_len=12)
+    assert len(sel1) == 6 and [d.ts_id for d in sel1] == [d.ts_id for d in sel2]
+    arch, lift = _evaluate_lodo_cv(
+        donors, seasonal_indices=np.ones(7, dtype=float), horizon=5, prefix_len=5, max_lodo_donors=6
+    )
+    assert arch in ("analog_transfer", "bass_diffusion", "weibull_lifecycle", "arps_decline")
+    assert math.isfinite(lift)
+
+
+def test_round3_p1_g3_automl_vertex_gke_airflow_commands_bqml_cluster_hardening(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 3 Clusters 5, 6, 7: AutoML, Vertex/GKE, Airflow XCom, CLI, BQML, Dataproc."""
+    from scale_forecasting import (
+        airflow_tasks,
+        automl_submit,
+        cluster_deps,
+        commands,
+        dataproc_cluster,
+        ray_cluster,
+    )
+    from scale_forecasting.batch_infra import BatchInfra
+    from scale_forecasting.config import RunConfig
+    from scale_forecasting.engines import bigquery_engine
+    from scale_forecasting.engines.automl import executor as automl_exec
+    from scale_forecasting.errors import ConfigError, EngineError
+    from scale_forecasting.gke import cluster_api, manifests
+    from scale_forecasting.gke.plan import GkeJobPlan
+    from scale_forecasting.settings import Settings
+
+    settings = Settings(
+        project_id="proj-test",
+        dataset_id="ds",
+        region="us-central1",
+        connection="proj-test.us-central1.conn",
+        warehouse_uri="gs://proj-test/wh",
+    )
+    infra = BatchInfra(
+        code_bucket="bkt",
+        container_image="us-docker.pkg.dev/proj/repo/img:latest",
+        compute_sa="sa@proj-test.iam.gserviceaccount.com",
+        subnetwork_uri="projects/proj-test/regions/us-central1/subnetworks/sf-compute",
+        venv_archive_uri="gs://bkt/env.tar.gz",
+    )
+
+    am_cfg = RunConfig(
+        run_name="r3-am-ov",
+        data={"source_table": "proj.ds.tbl", "horizon": 7},
+        models=["vertex_tide"],
+        python_runtime="vertex_automl",
+        backtest={"enabled": False},
+    )
+    with pytest.raises(ConfigError, match="wait=False"):
+        automl_submit.submit_automl(am_cfg, settings=settings, infra=infra, wait=False)
+
+    preflight_called: list[dict[str, Any]] = []
+    captured_cfg: list[RunConfig] = []
+    monkeypatch.setattr(
+        automl_submit.staging, "stage_config", lambda *a, **k: "gs://test-bucket/c.json"
+    )
+    monkeypatch.setattr(automl_submit, "profile_for_run", lambda *a, **k: None)
+    monkeypatch.setattr(automl_submit, "merge_header_telemetry", lambda *a, **k: None)
+    monkeypatch.setattr(
+        automl_submit,
+        "preflight_automl",
+        lambda regions, proj, **kw: preflight_called.append(kw) or {},
+    )
+
+    def _fake_am_run(eff_cfg: RunConfig, **kw: Any) -> dict[str, Any]:
+        captured_cfg.append(eff_cfg)
+        return {"run_id": "r", "n_succeeded": 1, "n_failed": 0, "models": {}}
+
+    monkeypatch.setattr(automl_submit.automl_engine, "run", _fake_am_run)
+    automl_submit.submit_automl(
+        am_cfg,
+        settings=settings,
+        infra=infra,
+        automl_mode="training_job",
+        hardware="gpu",
+        gpu_type="L4",
+        machine_type="g2-standard-8",
+        max_workers=6,
+        accelerator_count=1,
+    )
+    assert len(preflight_called) == 1 and len(captured_cfg) == 1
+    fc = captured_cfg[0].resolve_family_compute("automl")
+    assert (
+        fc.automl_mode,
+        fc.hardware,
+        fc.gpu_type,
+        fc.machine_type,
+        fc.max_workers,
+        fc.accelerator_count,
+    ) == (
+        "training_job",
+        "gpu",
+        "L4",
+        "g2-standard-8",
+        6,
+        1,
+    )
+
+    assert "get_aiplatform_init_lock" in inspect.getsource(ray_cluster._init_vertex)
+    assert "get_aiplatform_init_lock" in inspect.getsource(
+        automl_exec._execute_automl_fit_and_predict
+    )
+
+    class _FakeResp:
+        def __init__(
+            self, code: int, payload: dict[str, Any] | None = None, text: str = ""
+        ) -> None:
+            self.status_code = code
+            self._payload = payload or {}
+            self.text = text
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class _FakeGkeSess:
+        def __init__(self, responses: list[_FakeResp]) -> None:
+            self._responses = list(responses)
+
+        def get(self, url: str, timeout: float = 10.0) -> _FakeResp:
+            _ = (url, timeout)
+            return self._responses.pop(0)
+
+    sess_wrong = _FakeGkeSess(
+        [
+            _FakeResp(404),
+            _FakeResp(200, {"clusters": [{"name": "c", "location": "europe-west1-b"}]}),
+        ]
+    )
+    assert cluster_api.get_gke_cluster("proj-test", "us-central1", "c", session=sess_wrong) is None
+    sess_ok = _FakeGkeSess(
+        [
+            _FakeResp(404),
+            _FakeResp(
+                200,
+                {
+                    "clusters": [
+                        {"name": "c", "location": "europe-west1-b"},
+                        {"name": "c", "location": "us-central1-a"},
+                    ]
+                },
+            ),
+        ]
+    )
+    hit = cluster_api.get_gke_cluster("proj-test", "us-central1", "c", session=sess_ok)
+    assert hit is not None and hit["location"] == "us-central1-a"
+
+    with pytest.raises(EngineError, match="404"):
+        cluster_api._wait_gke_operation(
+            "proj-test", "us-central1", "op-404", session=_FakeGkeSess([_FakeResp(404)])
+        )
+    with pytest.raises(EngineError, match="quota exceeded"):
+        cluster_api._wait_gke_operation(
+            "proj-test",
+            "us-central1",
+            "op-err",
+            session=_FakeGkeSess(
+                [_FakeResp(200, {"status": "DONE", "statusMessage": "quota exceeded"})]
+            ),
+        )
+
+    gke_plan = GkeJobPlan(
+        job_name="sf-job",
+        cluster_name="sf-gke",
+        namespace="default",
+        gke_mode="job",
+        ephemeral_cluster=True,
+        machine_type="n2-standard-8",
+        accelerator_type="ACCELERATOR_TYPE_UNSPECIFIED",
+        accelerator_count=0,
+        worker_count=1,
+        requested_workers=1,
+        hardware="cpu",
+        gpu_type=None,
+        image_uri=infra.container_image,
+        package_uri="gs://test-bucket/p.zip",
+        config_uri="gs://test-bucket/c.json",
+        service_account=infra.compute_sa,
+        subnetwork_uri="projects/proj-test/regions/us-central1/subnetworks/sf-compute",
+    )
+    gke_spec = manifests.build_gke_cluster_spec(gke_plan, location="us-central1")["cluster"]
+    assert gke_spec["subnetwork"] == gke_plan.subnetwork_uri and gke_spec["network"] == "sf"
+
+    assert airflow_tasks._json_score(float("nan")) is None
+    assert airflow_tasks._json_score(float("inf")) is None
+    json.dumps({"score": airflow_tasks._json_score(float("nan"))}, allow_nan=False)
+    assert "header_status" in inspect.getsource(airflow_tasks.run_ensemble)
+
+    vcmd = commands.build_vertex_commands(
+        config_uri="gs://test-bucket/cfg.json",
+        package_uri="gs://test-bucket/pkg.zip",
+        settings=settings,
+        infra=infra,
+        models=["theta", "ets"],
+        job_id="sf-j1",
+    )
+    assert vcmd.native is not None
+    assert (
+        "--command=" in vcmd.native and "^@^--args=" in vcmd.native and "theta,ets" in vcmd.native
+    )
+
+    bq_src = inspect.getsource(bigquery_engine.run)
+    assert "build_fold_drop_statements" in bq_src and "finally:" in bq_src
+    assert "mktemp" in cluster_deps._CLUSTER_INIT_SCRIPT
+    assert "trap " in cluster_deps._CLUSTER_INIT_SCRIPT
+    assert "--no-same-owner" in cluster_deps._CLUSTER_INIT_SCRIPT
+    cluster_obj: Any = dataproc_cluster.build_cluster(
+        infra=infra,
+        settings=settings,
+        project_id="proj-test",
+        name="sf-gpu-c",
+        hardware="gpu",
+        gpu_type="T4",
+        accelerator_count=2,
+        worker_count=2,
+    )
+    assert cluster_obj.config.worker_config.accelerators[0].accelerator_count == 2
+
+
+def test_round3_p1_g4_elasticity_and_rebalancing(caplog: pytest.LogCaptureFixture) -> None:
+    """Round 3 Cluster 8: blocked DML folds, adstock decoupling, and rebalancing."""
+    import logging
+
+    from scale_forecasting.elasticity import compute_promo_elasticity_decomposition, nuisance
+    from scale_forecasting.errors import ConfigError
+    from scale_forecasting.inventory.rebalancing import optimize_rebalancing
+
+    assert "np.arange(n) % eff_folds" not in inspect.getsource(nuisance._cross_fitted_residuals)
+
+    n = 70
+    dates = pd.date_range("2025-01-01", periods=n, freq="D")
+    promo = np.zeros(n, dtype=float)
+    for idx in (10, 25, 40, 55):
+        promo[idx] = 1.0
+    y = np.full(n, 100.0, dtype=float)
+    for idx in (10, 25, 40, 55):
+        y[idx] += 40.0
+        y[idx + 1] -= 18.0
+    df = pd.DataFrame({"ts_id": "sku1", "ds": dates, "y": y, "promo": promo})
+    out = compute_promo_elasticity_decomposition(
+        df, promo_col="promo", adstock_decay=0.3, pull_forward_lags=2
+    )
+    assert float(np.abs(out["pull_forward_dip"]).sum()) > 1.0
+
+    pred_df = pd.DataFrame(
+        {
+            "ts_id": ["S1", "S2"],
+            "forecast_date": [pd.Timestamp("2025-02-01"), pd.Timestamp("2025-02-01")],
+            "yhat": [40.0, 40.0],
+        }
+    )
+    with pytest.raises(ConfigError, match="initial_inventory"):
+        optimize_rebalancing(pred_df, initial_inventory=None, allow_synthetic_inventory=False)
+    with caplog.at_level(logging.WARNING):
+        optimize_rebalancing(pred_df, initial_inventory=None)
+    assert any("fabricating" in rec.message for rec in caplog.records)
+
+
+def test_round3_p1_g5_metrics_features_config_sdk_workbench_playground_validation() -> None:
+    """Round 3 Clusters 9-12: metrics, features, config, SDK/WB, playground, validation."""
+    from scipy.stats import norm
+
+    from scale_forecasting.config import RunConfig
+    from scale_forecasting.errors import ConfigError, DataError
+    from scale_forecasting.features.feature_engineering import build_future_features, holiday_frame
+    from scale_forecasting.metrics import compute_metrics
+    from scale_forecasting.playground import bakeoff, run_model, sample_data
+    from scale_forecasting.sdk import Forecaster
+    from scale_forecasting.sdk.frames import build_explain_frame
+    from scale_forecasting.validation import validate_panel
+
+    m80 = compute_metrics([10.0, 12.0], [10.0, 10.0], lower=[9.0, 9.0], upper=[11.0, 11.0])
+    m95 = compute_metrics(
+        [10.0, 12.0], [10.0, 10.0], lower=[9.0, 9.0], upper=[11.0, 11.0], alpha=0.05
+    )
+    assert m95["interval_score"] > m80["interval_score"]
+    assert m95["pinball"] != pytest.approx(m80["pinball"])
+
+    cfg_hol = RunConfig(
+        run_name="r3-hol",
+        data={"source_table": "p.d.t", "freq": "D", "horizon": 3},
+        models=["theta"],
+        features={"holidays": ["US"], "future_covariates": ["promo"]},
+        backtest={"enabled": False},
+    )
+    hol_2042 = holiday_frame(cfg_hol, dates=pd.date_range("2042-12-20", periods=10, freq="D"))
+    assert pd.Timestamp("2042-12-25") in set(hol_2042["ds"])
+
+    y_hist = pd.Series(
+        np.linspace(10.0, 20.0, 20),
+        index=pd.date_range("2025-01-01", periods=20, freq="D"),
+    )
+    x_hist = pd.DataFrame({"promo": np.zeros(20)}, index=y_hist.index)
+    fut_cov = pd.DataFrame(
+        {
+            "ds": [
+                pd.Timestamp("2025-01-23"),
+                pd.Timestamp("2025-01-19"),
+                pd.Timestamp("2025-01-21"),
+                pd.Timestamp("2025-01-22"),
+            ],
+            "promo": [30.0, 999.0, 10.0, 20.0],
+        }
+    )
+    x_fut = build_future_features(y_hist, x_hist, cfg_hol, horizon=3, future_covariates_df=fut_cov)
+    assert x_fut is not None
+    np.testing.assert_allclose(x_fut["promo"].to_numpy(), [10.0, 20.0, 30.0])
+
+    cfg_q = RunConfig(
+        run_name="r3-q",
+        data={"source_table": "p.d.t", "horizon": 7},
+        models=["theta"],
+        backtest={"enabled": False},
+        output={"underage_cost": 1e9, "overage_cost": 1.0},
+    )
+    q_star = cfg_q.output.effective_target_quantile
+    assert q_star is not None and 0.0 < q_star < 1.0 and math.isfinite(float(norm.ppf(q_star)))
+
+    with pytest.raises(Exception, match="single-VM"):
+        RunConfig(
+            run_name="r3-gce-w2",
+            data={"source_table": "p.d.t", "horizon": 7},
+            models=["theta"],
+            python_runtime="gce",
+            compute={"workers": 2},
+            backtest={"enabled": False},
+        )
+
+    cfg_explain = RunConfig(
+        run_name="r3-explain",
+        data={"source_table": "playground", "freq": "D", "horizon": 5},
+        models=["tide@global", "neuralprophet@hybrid", "tide@similarity_global", "naive_seasonal"],
+        backtest={"enabled": False},
+    )
+    exp_df = build_explain_frame(cfg_explain)
+    dl_row = exp_df[exp_df["family"] == "deep_learning"].iloc[0]
+    assert "tide@global:global" in str(dl_row["training_modes"])
+    assert "neuralprophet@hybrid:hybrid" in str(dl_row["training_modes"])
+    assert "tide@similarity_global:similarity_global" in str(dl_row["training_modes"])
+
+    cfg_sdk = RunConfig(
+        run_name="r3-sdk",
+        data={"source_table": "playground", "freq": "D", "horizon": 5},
+        models=["regression_lags", "naive_seasonal"],
+        backtest={"enabled": True, "n_folds": 2, "horizon": 5, "step": 5, "min_train": 25},
+        output={"quantiles": [0.025, 0.5, 0.975]},
+    )
+    panel_sdk = sample_data(n_series=2, history=50, freq="D")
+    bad_panel = panel_sdk.copy()
+    bad_panel.loc[0, "y"] = float("inf")
+    with pytest.raises(DataError, match="finite"):
+        Forecaster(cfg_sdk, data=bad_panel).explain(validate_data=True)
+
+    f_local = Forecaster(cfg_sdk, data=panel_sdk)
+    lb_local = f_local.leaderboard_df()
+    ml_lb = lb_local[lb_local["model_type"] == "regression_lags"]
+    assert not ml_lb.empty and str(ml_lb.iloc[0]["family"]) == "ml"
+    assert not f_local.rollup_time("W").empty
+    realized_in = pd.DataFrame(
+        {
+            "ts_id": f_local.predictions_df()["ts_id"].iloc[:5].to_numpy(),
+            "ds": f_local.predictions_df()["ds"].iloc[:5].to_numpy(),
+            "y": np.full(5, 100.0),
+        }
+    )
+    assert not f_local.score_realized(realized_in).empty
+
+    pr_nobt = run_model("naive_seasonal", data=panel_sdk, horizon=5, backtest=False)
+    with pytest.raises(ConfigError, match="backtest=True"):
+        pr_nobt.aci_df()
+
+    bo = bakeoff(
+        data=sample_data(n_series=2, history=240, freq="D"),
+        models=["naive_mean", "naive_seasonal"],
+        horizon=5,
+        n_folds=2,
+        decision_metric="r2",
+    )
+    r2_vals = bo.leaderboard["r2"].dropna().to_numpy(dtype=float)
+    assert len(r2_vals) >= 2 and r2_vals[0] >= r2_vals[-1] - 1e-12
+
+    nan_panel = panel_sdk.copy()
+    nan_panel.loc[2, "y"] = float("nan")
+    with pytest.raises(DataError, match="missing"):
+        validate_panel(
+            nan_panel,
+            RunConfig(
+                run_name="v-strict",
+                data={"source_table": "t", "horizon": 5},
+                models=["theta"],
+                backtest={"enabled": False},
+            ),
+        )
+    gap_panel = panel_sdk.drop(index=5).reset_index(drop=True)
+    validate_panel(
+        gap_panel,
+        RunConfig(
+            run_name="v-lin",
+            data={"source_table": "t", "horizon": 5, "grid_policy": "linear"},
+            models=["theta"],
+            backtest={"enabled": False},
+        ),
+    )
+    short_panel = panel_sdk.groupby("ts_id").head(3).reset_index(drop=True)
+    validate_panel(
+        short_panel,
+        RunConfig(
+            run_name="v-cs",
+            data={"source_table": "t", "horizon": 10},
+            models=["theta"],
+            features={"cold_start_transfer": True},
+            backtest={"enabled": False},
+        ),
+    )
+
+
+def test_round3_clusters_13_to_16_models_registry_diagnostics_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 3 Clusters 13-16: models, registry, duration, diagnostics, fallback/GKE."""
+    from datetime import UTC, datetime
+
+    from scale_forecasting import compute_fallback
+    from scale_forecasting.data_gen.seed_spark import _to_source_rows
+    from scale_forecasting.diagnostics.bias import compute_bias_report
+    from scale_forecasting.diagnostics.inventory_policy import compute_inventory_policy
+    from scale_forecasting.diagnostics.monitoring import (
+        compute_exceptions_queue,
+        compute_revision_stability,
+    )
+    from scale_forecasting.gke import submit as gke_sub
+    from scale_forecasting.models import _lag_forecaster, _neuralforecast_base
+    from scale_forecasting.profiling.duration_calibration import calibrate_duration_from_frames
+    from scale_forecasting.registry import harvest, params, series_reads
+
+    idx = pd.date_range("2025-01-01", periods=30, freq="D")
+    y_nan = pd.Series(np.linspace(1.0, 30.0, 30), index=idx)
+    y_nan.iloc[20] = float("nan")
+    x_des, y_des, _ = _lag_forecaster.build_design(y_nan, None, lags=(1, 2, 7))
+    assert not y_des.isna().any() and len(x_des) == len(y_des)
+    assert "pd.concat" not in inspect.getsource(_lag_forecaster.recursive_predict)
+    assert "pd.concat" not in inspect.getsource(_lag_forecaster.recursive_explain)
+    assert "catch_warnings" not in inspect.getsource(_neuralforecast_base)
+    assert "empty_cache" in inspect.getsource(
+        _neuralforecast_base.NeuralForecastBaseModel._release_cuda_cache
+    )
+
+    hourly_df = pd.DataFrame(
+        {
+            "ts_id": ["s1"] * 24,
+            "archetype": ["smooth"] * 24,
+            "ds": pd.date_range("2025-01-01", periods=24, freq="h"),
+            "y": np.arange(24, dtype=float),
+        }
+    )
+    assert _to_source_rows(hourly_df, (), freq="h")["ds"].nunique() == 24
+    assert "snapshot_millis_for" in inspect.getsource(series_reads.read_series_history)
+
+    class _FlakyClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def query(self, sql: str, job_config: Any = None) -> Any:
+            _ = (sql, job_config)
+            self.calls += 1
+            if self.calls < 3:
+                raise RuntimeError(
+                    "400 Could not serialize access to table due to concurrent update"
+                )
+            return type("_Job", (), {"result": lambda self: "ok"})()
+
+    flaky = _FlakyClient()
+    assert params.run_dml_with_retry(flaky, "UPDATE t SET a=1", None, base_delay_s=0.001) == "ok"
+    assert flaky.calls == 3
+
+    picked = harvest.rank_harvest_candidates(
+        [
+            {"run_id": "r-none", "n_series": 100, "measured_at": None, "engines": ["spark"]},
+            {
+                "run_id": "r-valid",
+                "n_series": 100,
+                "measured_at": datetime(2025, 1, 2, tzinfo=UTC),
+                "engines": ["spark"],
+            },
+        ],
+        target_series=100,
+    )
+    assert picked == "r-valid"
+
+    meta_folds = pd.DataFrame(
+        {"model_type": ["theta"] * 200, "fit_seconds": [4.0] * 200, "n_folds_achieved": [3] * 200}
+    )
+    cal_f = calibrate_duration_from_frames(pd.DataFrame(), meta_folds)
+    assert 0.85 < cal_f.model_fit_priors["theta"][0] < 1.05
+
+    r1 = pd.DataFrame(
+        {
+            "ts_id": ["s1", "s1"],
+            "model_type": ["theta", "theta"],
+            "forecast_date": [pd.Timestamp("2025-01-01"), pd.Timestamp("2025-01-02")],
+            "yhat": [100.0, 100.0],
+        }
+    )
+    r2 = pd.DataFrame(
+        {
+            "ts_id": ["s1", "s1"],
+            "model_type": ["theta", "theta"],
+            "forecast_date": [pd.Timestamp("2025-01-01"), pd.Timestamp("2025-01-02")],
+            "yhat": [110.0, 90.0],
+        }
+    )
+    stab = compute_revision_stability({"r1": r1, "r2": r2})
+    assert float(stab.iloc[0]["revision_cov"]) == pytest.approx(10.0 / 100.0, rel=1e-4)
+
+    assert "Brown's" in (compute_bias_report.__doc__ or "")
+    oof_bias = pd.DataFrame(
+        {
+            "ts_id": ["s1"] * 10,
+            "model_type": ["theta"] * 10,
+            "fold_id": [1] * 5 + [2] * 5,
+            "forecast_date": pd.date_range("2025-01-01", periods=10, freq="D"),
+            "y_true": [10.0] * 10,
+            "yhat": [20.0] * 10,
+        }
+    )
+    eq = compute_exceptions_queue(oof_df=oof_bias)
+    assert "Brown TS=" in str(eq.iloc[0]["exception_reasons"])
+    assert "Trigg" not in str(eq.iloc[0]["exception_reasons"])
+
+    inv_pred = pd.DataFrame(
+        {
+            "ts_id": ["s1"] * 7,
+            "model_type": ["theta"] * 7,
+            "forecast_date": pd.date_range("2025-02-01", periods=7, freq="D"),
+            "yhat": [10.0] * 7,
+            "yhat_upper": [15.0] * 7,
+        }
+    )
+    pol_low = compute_inventory_policy(
+        inv_pred,
+        service_level="newsvendor",
+        holding_cost=9.0,
+        stockout_cost=1.0,
+        lead_time=3.0,
+        on_hand=1000.0,
+    )
+    assert float(pol_low.iloc[0]["safety_factor_z"]) < 0.0
+    assert float(pol_low.iloc[0]["reorder_point"]) >= 0.0
+    assert bool(pol_low.iloc[0]["reorder_triggered"]) is False
+    rop_val = float(pol_low.iloc[0]["reorder_point"])
+    pol_edge = compute_inventory_policy(
+        inv_pred,
+        service_level="newsvendor",
+        holding_cost=9.0,
+        stockout_cost=1.0,
+        lead_time=3.0,
+        on_hand=rop_val,
+    )
+    assert float(pol_edge.iloc[0]["recommended_order_qty"]) == 0.0
+    assert bool(pol_edge.iloc[0]["reorder_triggered"]) is False
+
+    null_cfg = tmp_path / "fallback_null.json"
+    null_cfg.write_text(json.dumps({"regions": {"us-central1": None}}), encoding="utf-8")
+    cat = compute_fallback.load_zone_catalog(str(null_cfg))
+    assert "us-central1" in cat and len(cat["us-central1"]["zones"]) >= 1
+    monkeypatch.chdir(tmp_path)
+    resolved_path = compute_fallback._catalog_path()
+    assert resolved_path is not None and resolved_path.endswith("compute_fallback.json")
+
+    gke_args = gke_sub._build_parser().parse_args(
+        ["--config", "c.json", "--models", "theta,ets", "naive_seasonal"]
+    )
+    parsed = [tok.strip() for item in gke_args.models for tok in item.split(",") if tok.strip()]
+    assert parsed == ["theta", "ets", "naive_seasonal"]

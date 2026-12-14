@@ -18,6 +18,9 @@ from .contracts import VALID_COPULA_TYPES
 
 _log = get_logger(__name__)
 
+DEFAULT_MAX_DENSE_SERIES: int = 2500
+DEFAULT_LOW_RANK_FACTORS: int = 16
+
 
 def _nearest_correlation_matrix(mat: np.ndarray, min_eig: float = 1e-6) -> np.ndarray:
     """Project a symmetric matrix onto the space of SPD correlation matrices with unit diagonal."""
@@ -285,19 +288,15 @@ def _estimate_horizon_correlation(
     return toeplitz_corr
 
 
-def _estimate_cross_series_correlation(
+def _extract_panel_innovation_matrix(
     series_ids: Sequence[str],
     oof_df: pd.DataFrame | None = None,
     history_df: pd.DataFrame | None = None,
     *,
     model_type: str | None = None,
     ts_id_col: str = "ts_id",
-) -> np.ndarray:
-    """Estimate the $N \\times N$ SPD cross-series residual correlation matrix $\\Sigma_N$."""
-    n_series = len(series_ids)
-    if n_series <= 1:
-        return np.ones((max(1, n_series), max(1, n_series)), dtype=float)
-
+) -> np.ndarray | None:
+    """Return a ``(T, N)`` matrix of aligned OOF residuals or differenced histories."""
     if oof_df is not None and not oof_df.empty and {"y_true", "yhat"}.issubset(oof_df.columns):
         sub = oof_df
         if model_type is not None and "model_type" in sub.columns:
@@ -319,10 +318,7 @@ def _estimate_cross_series_correlation(
                 .fillna(0.0)
             )
             if piv.shape[0] >= 3:
-                cov_n, _ = schafer_strimmer_shrinkage(piv.to_numpy(dtype=float))
-                std_n = np.sqrt(np.maximum(np.diag(cov_n), 1e-12))
-                corr_n = cov_n / np.outer(std_n, std_n)
-                return _nearest_correlation_matrix(corr_n)
+                return piv.to_numpy(dtype=float)
 
     if history_df is not None and not history_df.empty and ts_id_col in history_df.columns:
         dcol = (
@@ -344,11 +340,111 @@ def _estimate_cross_series_correlation(
                 .fillna(0.0)
             )
             if piv_h.shape[0] >= 4:
-                diffs = np.diff(piv_h.to_numpy(dtype=float), axis=0)
-                cov_n, _ = schafer_strimmer_shrinkage(diffs)
-                std_n = np.sqrt(np.maximum(np.diag(cov_n), 1e-12))
-                corr_n = cov_n / np.outer(std_n, std_n)
-                return _nearest_correlation_matrix(corr_n)
+                return np.diff(piv_h.to_numpy(dtype=float), axis=0)
+
+    return None
+
+
+def estimate_low_rank_cross_series_factors(
+    series_ids: Sequence[str],
+    oof_df: pd.DataFrame | None = None,
+    history_df: pd.DataFrame | None = None,
+    *,
+    model_type: str | None = None,
+    ts_id_col: str = "ts_id",
+    max_factors: int = DEFAULT_LOW_RANK_FACTORS,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Estimate low-rank cross-series correlation factors ``(L, d)`` in $O(T N K)$ memory.
+
+    Produces factor loadings ``L`` of shape ``(N, K)`` and idiosyncratic standard deviations ``d``
+    of shape ``(N,)`` such that the implied correlation matrix ``L @ L.T + diag(d**2)`` has exact
+    unit diagonal and strict positive-definiteness without ever materializing an ``(N, N)`` matrix.
+    """
+    n_series = len(series_ids)
+    if n_series <= 1:
+        return np.zeros((max(1, n_series), 0), dtype=float), np.ones(max(1, n_series), dtype=float)
+
+    eff_k = max(1, int(max_factors))
+    mat = _extract_panel_innovation_matrix(
+        series_ids,
+        oof_df=oof_df,
+        history_df=history_df,
+        model_type=model_type,
+        ts_id_col=ts_id_col,
+    )
+    if mat is None or mat.shape[0] < 3:
+        return np.zeros((n_series, 0), dtype=float), np.ones(n_series, dtype=float)
+
+    n_obs = int(mat.shape[0])
+    centered = mat - np.mean(mat, axis=0, keepdims=True)
+    col_std = np.std(centered, axis=0, keepdims=True)
+    z_mat = np.where(col_std > 1e-12, centered / np.where(col_std > 1e-12, col_std, 1.0), 0.0)
+    z_mat = np.where(np.isfinite(z_mat), z_mat, 0.0)
+
+    # Dual T x T Gram eigendecomposition avoids O(N^2) covariance allocation completely.
+    gram_t = (z_mat @ z_mat.T) / float(n_obs)
+    gram_t = 0.5 * (gram_t + gram_t.T)
+    eigvals, eigvecs = np.linalg.eigh(gram_t)
+    order = np.argsort(eigvals)[::-1]
+    k_keep = min(eff_k, n_obs, n_series)
+    top_vals = np.maximum(eigvals[order[:k_keep]], 0.0)
+    valid_mask = top_vals > 1e-10
+    if not np.any(valid_mask):
+        return np.zeros((n_series, 0), dtype=float), np.ones(n_series, dtype=float)
+
+    top_vals = top_vals[valid_mask]
+    top_u = eigvecs[:, order[:k_keep]][:, valid_mask]
+    # Singular values of Z / sqrt(T) are sqrt(top_vals); loadings F = Z.T @ U / sqrt(T) = V @ Sigma.
+    raw_loadings = (z_mat.T @ top_u) / float(np.sqrt(n_obs))
+    # Shrink loadings gently toward independence so diagonal dominance holds in high dimensions.
+    shrink_lam = float(np.clip(n_series / float(n_series + 4 * n_obs), 0.15, 0.65))
+    loadings = np.sqrt(1.0 - shrink_lam) * raw_loadings
+    row_energy = np.sum(loadings**2, axis=1)
+    max_communality = 0.95
+    over_mask = row_energy > max_communality
+    if np.any(over_mask):
+        scale = np.sqrt(max_communality / np.maximum(row_energy[over_mask], 1e-12))
+        loadings[over_mask] *= scale[:, np.newaxis]
+        row_energy = np.sum(loadings**2, axis=1)
+    idio_std = np.sqrt(np.maximum(1.0 - row_energy, 1.0 - max_communality))
+    return loadings, idio_std
+
+
+def _estimate_cross_series_correlation(
+    series_ids: Sequence[str],
+    oof_df: pd.DataFrame | None = None,
+    history_df: pd.DataFrame | None = None,
+    *,
+    model_type: str | None = None,
+    ts_id_col: str = "ts_id",
+    max_dense_series: int = DEFAULT_MAX_DENSE_SERIES,
+) -> np.ndarray:
+    """Estimate the $N \\times N$ SPD cross-series residual correlation matrix $\\Sigma_N$."""
+    n_series = len(series_ids)
+    if max_dense_series < 1:
+        raise ConfigError(f"max_dense_series must be >= 1, got {max_dense_series!r}")
+    if n_series > max_dense_series:
+        raise ConfigError(
+            f"Dense cross-series correlation matrix ({n_series}x{n_series}) exceeds "
+            f"max_dense_series={max_dense_series}. Use estimate_low_rank_cross_series_factors() "
+            f"or sample_trajectories(..., max_dense_series={max_dense_series}) for O(T*N*K) "
+            f"low-rank factor fallback."
+        )
+    if n_series <= 1:
+        return np.ones((max(1, n_series), max(1, n_series)), dtype=float)
+
+    mat = _extract_panel_innovation_matrix(
+        series_ids,
+        oof_df=oof_df,
+        history_df=history_df,
+        model_type=model_type,
+        ts_id_col=ts_id_col,
+    )
+    if mat is not None and mat.shape[0] >= 3:
+        cov_n, _ = schafer_strimmer_shrinkage(mat)
+        std_n = np.sqrt(np.maximum(np.diag(cov_n), 1e-12))
+        corr_n = cov_n / np.outer(std_n, std_n)
+        return _nearest_correlation_matrix(corr_n)
 
     return np.eye(n_series, dtype=float)
 

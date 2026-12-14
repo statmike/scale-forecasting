@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
@@ -27,12 +27,17 @@ def parse_similarity_cluster_col(series: pd.Series) -> pd.Series:
 _parse_similarity_cluster_col = parse_similarity_cluster_col
 
 
-def holiday_frame(cfg: RunConfig) -> pd.DataFrame:
+def holiday_frame(
+    cfg: RunConfig,
+    *,
+    dates: pd.DatetimeIndex | Sequence[Any] | None = None,
+) -> pd.DataFrame:
     """Canonical holiday calendar for the run.
 
     ``features.holidays`` lists ISO country codes (e.g. ``["US"]``). Returns a frame with
     ``ds`` (datetime64[ns]) and ``holiday`` (name) columns, empty when none configured.
-    A generous fixed year window keeps the calendar deterministic; callers filter by ds.
+    Derives the year range dynamically from ``dates`` (with +/- 1 year padding for lead/lag
+    windows), falling back to ``range(2015, 2036)`` when no dates are supplied.
     """
     codes = cfg.features.holidays
     if not codes:
@@ -40,7 +45,13 @@ def holiday_frame(cfg: RunConfig) -> pd.DataFrame:
 
     import holidays as holidays_pkg
 
-    years = range(2015, 2036)  # generous, deterministic window
+    years: range = range(2015, 2036)
+    if dates is not None:
+        parsed_dates = pd.to_datetime(pd.Index(dates), errors="coerce").dropna()
+        if len(parsed_dates) > 0:
+            min_yr = int(parsed_dates.min().year) - 1
+            max_yr = int(parsed_dates.max().year) + 1
+            years = range(max(1900, min_yr), min(2200, max_yr) + 1)
     records: list[tuple[pd.Timestamp, str]] = []
     for code in codes:
         try:
@@ -262,13 +273,14 @@ def build_features(
 
     # Holiday flag from the canonical calendar (parity with BQML).
     if f.holidays:
-        hol = holiday_frame(cfg)
+        idx_dt = pd.DatetimeIndex(frame.index)
+        hol = holiday_frame(cfg, dates=idx_dt)
         holiday_days = set(hol["ds"].to_numpy())
-        cols["is_holiday"] = np.isin(frame.index.to_numpy(), list(holiday_days)).astype(float)
+        cols["is_holiday"] = np.isin(idx_dt.normalize().to_numpy(), list(holiday_days)).astype(
+            float
+        )
         if f.holiday_window is not None and f.holiday_window.enabled:
-            cols.update(
-                build_holiday_window_features(pd.DatetimeIndex(frame.index), hol, f.holiday_window)
-            )
+            cols.update(build_holiday_window_features(idx_dt, hol, f.holiday_window))
 
     # Fourier seasonality terms (yearly), for ML models.
     if f.fourier:
@@ -337,9 +349,11 @@ def build_future_features(
 
     known: dict[str, np.ndarray] = {}
     if f.holidays:
-        hol = holiday_frame(cfg)
+        hol = holiday_frame(cfg, dates=future)
         holiday_days = set(hol["ds"].to_numpy())
-        known["is_holiday"] = np.isin(future.to_numpy(), list(holiday_days)).astype(float)
+        known["is_holiday"] = np.isin(future.normalize().to_numpy(), list(holiday_days)).astype(
+            float
+        )
         if f.holiday_window is not None and f.holiday_window.enabled:
             known.update(build_holiday_window_features(future, hol, f.holiday_window))
     if f.fourier:
@@ -360,14 +374,51 @@ def build_future_features(
     if "is_outlier" in X.columns:
         known["is_outlier"] = np.zeros(h, dtype=float)
 
-    if future_covariates_df is not None and len(future_covariates_df) >= h:
-        for name in f.known_future_covariates:
-            if name in future_covariates_df.columns:
-                known[name] = future_covariates_df[name].to_numpy(dtype=float)[:h]
-
     # Recency stand-in for the columns we cannot know: the last `h` observed rows.
     tail_rows = np.clip(np.arange(len(X) - h, len(X)), 0, len(X) - 1)
     tail = X.iloc[tail_rows]
+
+    if future_covariates_df is not None and not future_covariates_df.empty:
+        fut_dcol = next(
+            (
+                cand
+                for cand in (d.date_col, "ds", "forecast_date", "date")
+                if cand in future_covariates_df.columns
+            ),
+            None,
+        )
+        aligned_fut: pd.DataFrame | None = None
+        if fut_dcol is not None:
+            tmp_fut = future_covariates_df.copy()
+            tmp_fut[fut_dcol] = pd.to_datetime(tmp_fut[fut_dcol], errors="coerce").astype(
+                "datetime64[ns]"
+            )
+            tmp_fut = (
+                tmp_fut.dropna(subset=[fut_dcol])
+                .drop_duplicates(subset=[fut_dcol], keep="last")
+                .set_index(fut_dcol)
+            )
+            aligned_fut = tmp_fut.reindex(future)
+        elif isinstance(future_covariates_df.index, pd.DatetimeIndex):
+            tmp_fut = future_covariates_df.copy()
+            tmp_fut.index = pd.DatetimeIndex(tmp_fut.index).as_unit("ns")
+            tmp_fut = tmp_fut[~tmp_fut.index.duplicated(keep="last")]
+            aligned_fut = tmp_fut.reindex(future)
+
+        for name in f.known_future_covariates:
+            if name not in future_covariates_df.columns:
+                continue
+            if aligned_fut is not None:
+                vals = pd.to_numeric(aligned_fut[name], errors="coerce").to_numpy(dtype=float)
+                if np.any(np.isfinite(vals)):
+                    fallback = (
+                        tail[name].to_numpy(dtype=float)
+                        if name in tail.columns
+                        else np.zeros(h, dtype=float)
+                    )
+                    known[name] = np.where(np.isfinite(vals), vals, fallback)
+            elif len(future_covariates_df) >= h:
+                known[name] = future_covariates_df[name].to_numpy(dtype=float)[:h]
 
     if f.degree_day_cols:
         for name, base_temp in f.degree_day_cols.items():

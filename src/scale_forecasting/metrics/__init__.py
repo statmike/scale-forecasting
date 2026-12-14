@@ -224,6 +224,9 @@ def compute_metrics(
     lower: Sequence[float] | np.ndarray | None = None,
     upper: Sequence[float] | np.ndarray | None = None,
     seasonal_period: int | None = None,
+    *,
+    alpha: float | None = None,
+    quantiles: Sequence[float] | None = None,
 ) -> dict[str, float]:
     """Compute the full metric panel for one forecast window.
 
@@ -262,5 +265,7 @@ def compute_metrics(
         lower=lower,
         upper=upper,
         seasonal_period=seasonal_period,
+        alpha=alpha,
+        quantiles=quantiles,
     )
     return {name: ctx.value(name) for name in METRIC_NAMES}

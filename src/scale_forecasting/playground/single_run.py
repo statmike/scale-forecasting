@@ -581,19 +581,18 @@ class PlaygroundRun(PlaygroundWorkbenchMixin):
             else None
         )
         eff_cov = (1.0 - float(target_alpha)) if target_alpha is not None else target_coverage
-        source_oof = (
-            oof
-            if (oof is not None and not oof.empty)
-            else (
-                actuals_df
-                if actuals_df is not None
-                else self.series.assign(
-                    y_true=self.series["y"],
-                    yhat=self.series["y"].rolling(3, min_periods=1).mean(),
-                    model_type=self.result.model_type,
-                )
+        if oof is not None and not oof.empty:
+            source_oof = oof
+        elif actuals_df is not None and not actuals_df.empty:
+            source_oof = actuals_df
+        else:
+            from ..errors import ConfigError
+
+            raise ConfigError(
+                "PlaygroundRun.aci_df() requires backtest OOF predictions (re-run with "
+                "backtest=True) or an explicit actuals_df; refusing to fabricate synthetic "
+                "rolling-mean OOF residuals."
             )
-        )
         return compute_aci_df(
             source_oof,
             predictions_df=preds if not preds.empty else None,

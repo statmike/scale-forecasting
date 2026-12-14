@@ -406,6 +406,7 @@ def bakeoff(
     cap: float | None = None,
     integer_rounding: str = "none",
     quantiles: list[float] | None = None,
+    decision_metric: str = "wape",
 ) -> BakeOff:
     """Run several models head-to-head on one series and add two ensembles — via the framework.
 
@@ -478,7 +479,13 @@ def bakeoff(
         "data": {"source_table": "playground", "freq": freq, "horizon": horizon},
         "models": models,
         "features": features_cfg,
-        "backtest": {"enabled": True, "n_folds": n_folds, "horizon": horizon, "step": horizon},
+        "backtest": {
+            "enabled": True,
+            "n_folds": n_folds,
+            "horizon": horizon,
+            "step": horizon,
+            "decision_metric": decision_metric,
+        },
         "output": output_cfg,
         "ensemble": {
             "enabled": True,
@@ -510,6 +517,23 @@ def bakeoff(
     for model in cfg.models:
         if is_panel_model(model, cfg):
             panel_results = run_panel(data, model, cfg)
+            if not panel_results:
+                vdiag = variant_diagnostics_for(model, cfg)
+                empty_row: dict[str, Any] = {
+                    "model": model,
+                    "base_model": vdiag["base_model"],
+                    "scope_capability": vdiag["scope_capability"],
+                    "training_mode": vdiag["training_mode"],
+                    "cov_profile": vdiag["cov_profile"],
+                    "is_univariate": vdiag["is_univariate"],
+                    "covariates_used": vdiag["covariates_used"],
+                    "model_spec_hash": vdiag["model_spec_hash"],
+                    "kind": "base",
+                    "status": "error",
+                }
+                empty_row.update({m: float("nan") for m in METRIC_NAMES})
+                base_rows.append(empty_row)
+                continue
             result = next((r for r in panel_results if r.ts_id == chosen), panel_results[0])
         else:
             result = run_cell(series, model, cfg)
@@ -619,9 +643,21 @@ def bakeoff(
         row.update({m: panel.get(m, float("nan")) for m in METRIC_NAMES})
         base_rows.append(row)
 
-    leaderboard = (
-        pd.DataFrame(base_rows).sort_values(decision, na_position="last").reset_index(drop=True)
-    )
+    from ..metrics import loss_of
+
+    lb_raw = pd.DataFrame(base_rows)
+    if not lb_raw.empty and decision in lb_raw.columns:
+        rank_keys = [
+            loss_of(decision, float(v)) if pd.notna(v) else float("inf") for v in lb_raw[decision]
+        ]
+        leaderboard = (
+            lb_raw.assign(_rank_loss=rank_keys)
+            .sort_values("_rank_loss", kind="mergesort")
+            .drop(columns=["_rank_loss"])
+            .reset_index(drop=True)
+        )
+    else:
+        leaderboard = lb_raw.reset_index(drop=True)
     predictions = pd.concat(pred_parts, ignore_index=True) if pred_parts else pd.DataFrame()
     all_oof_parts = [p for p in (oof_df, ens_oof) if not p.empty]
     all_oof = pd.concat(all_oof_parts, ignore_index=True) if all_oof_parts else pd.DataFrame()

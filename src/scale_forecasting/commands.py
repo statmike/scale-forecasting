@@ -300,7 +300,13 @@ def build_vertex_commands(
             manage_header=False,
             provisioned_hardware=hardware,
         )
-        gcloud.append("--args=" + ",".join(["--package-uri", package_uri, *driver_args]))
+        from .code_delivery import VERTEX_BOOTSTRAP_CODE
+
+        cmd_tokens = ["/opt/venv/bin/python", "-c", VERTEX_BOOTSTRAP_CODE]
+        arg_tokens = ["--package-uri", package_uri, *driver_args]
+        arg_delim = "@" if not any("@" in tok for tok in arg_tokens) else "|"
+        gcloud.append("^@^--command=" + "@".join(cmd_tokens))
+        gcloud.append(f"^{arg_delim}^--args=" + arg_delim.join(arg_tokens))
         native = shell_join(gcloud)
 
     return LaunchCommands(runtime="vertex", universal=shell_join(argv), native=native)

@@ -150,20 +150,26 @@ _COVARIATE_COLUMNS: tuple[str, ...] = (
 )
 
 
+def _is_subdaily_freq(freq: str) -> bool:
+    """Return True when ``freq`` is hourly or finer (requires TIMESTAMP rather than DATE)."""
+    norm = str(freq or "D").strip().lower()
+    stripped = norm.lstrip("0123456789")
+    return stripped in ("h", "hr", "hour", "t", "min", "s", "sec", "ms", "us", "ns")
+
+
 def _to_source_rows(
     df: pd.DataFrame,
     holidays: tuple[str, ...],
     *,
     include_covariates: bool = False,
+    freq: str = "D",
 ) -> pd.DataFrame:
     """Reconcile one generator partition to the ``source_series`` schema (pure, no Spark).
 
     The generator emits ``ts_id, archetype, ds(datetime64[ns]), y`` (plus optional hierarchy and
     covariate columns); the default table is ``ts_id STRING, ds DATE, y FLOAT64, archetype STRING,
-    is_holiday BOOL``. This casts ``ds`` to python ``date``, derives ``is_holiday`` from the same
-    calendar as the panel's holiday bump (parity, via `is_holiday_flags`), and projects to the DDL
-    column order. Pass ``include_covariates=True`` to retain any hierarchy/covariate columns
-    present on ``df`` (`region, category, promo_flag, price_index, temperature`).
+    is_holiday BOOL`` (or ``ds TIMESTAMP`` for sub-daily ``--freq`` such as ``h`` / ``15min`` so
+    intra-day timestamps never collapse into duplicate dates).
     """
     import pandas as pd
 
@@ -176,9 +182,13 @@ def _to_source_rows(
         empty = {c: pd.Series(dtype="object") for c in cols_order}
         return pd.DataFrame(empty)
 
+    parsed_ds = pd.to_datetime(df["ds"])
+    ds_col: object = (
+        [ts.to_pydatetime() for ts in parsed_ds] if _is_subdaily_freq(freq) else parsed_ds.dt.date
+    )
     data: dict[str, object] = {
         "ts_id": df["ts_id"].astype("string"),
-        "ds": pd.to_datetime(df["ds"]).dt.date,
+        "ds": ds_col,
         "y": df["y"].astype("float64"),
         "archetype": df["archetype"].astype("string"),
         "is_holiday": pd.Series(is_holiday_flags(df["ds"], holidays), dtype="boolean"),
@@ -194,11 +204,11 @@ def _to_source_rows(
     return out[cols_order]
 
 
-def _source_series_schema(*, include_covariates: bool = False) -> object:
-    """Explicit Spark ``StructType`` matching the ``source_series`` DDL (STRING/DATE/DOUBLE/BOOL).
+def _source_series_schema(*, include_covariates: bool = False, freq: str = "D") -> object:
+    """Explicit Spark ``StructType`` matching the ``source_series`` DDL.
 
-    Declared explicitly (not inferred) so a type never collapses on an all-NULL partition and so
-    the write matches the managed-Iceberg table exactly.
+    Uses ``TimestampType()`` for ``ds`` on sub-daily frequencies and ``DateType()`` on daily or
+    coarser frequencies so intra-day timestamps are preserved losslessly.
     """
     from pyspark.sql.types import (
         BooleanType,
@@ -208,11 +218,13 @@ def _source_series_schema(*, include_covariates: bool = False) -> object:
         StringType,
         StructField,
         StructType,
+        TimestampType,
     )
 
+    ds_type = TimestampType() if _is_subdaily_freq(freq) else DateType()
     fields = [
         StructField("ts_id", StringType(), False),
-        StructField("ds", DateType(), False),
+        StructField("ds", ds_type, False),
         StructField("y", DoubleType(), True),
         StructField("archetype", StringType(), True),
         StructField("is_holiday", BooleanType(), True),
@@ -280,6 +292,8 @@ def _variant_tables(
 def _ensure_covariate_tables(
     settings: Settings,
     targets: tuple[tuple[str, bool], ...],
+    *,
+    freq: str = "D",
 ) -> None:
     """Create the 10-column covariate + hierarchy source tables if they do not yet exist."""
     from ..registry.metadata import (
@@ -289,10 +303,11 @@ def _ensure_covariate_tables(
         sync_existing_descriptions,
     )
 
+    subdaily = _is_subdaily_freq(freq)
     dataset = f"{settings.project_id}.{settings.dataset_id}"
     col_defs: tuple[tuple[str, str], ...] = (
         ("ts_id", "STRING NOT NULL"),
-        ("ds", "DATE NOT NULL"),
+        ("ds", "TIMESTAMP NOT NULL" if subdaily else "DATE NOT NULL"),
         ("y", "FLOAT64"),
         ("archetype", "STRING"),
         ("is_holiday", "BOOL"),
@@ -331,9 +346,10 @@ def _ensure_covariate_tables(
                 + ");"
             )
         else:
+            partition_expr = "DATE(ds)" if subdaily else "ds"
             stmt = (
                 header
-                + "PARTITION BY ds\nCLUSTER BY ts_id\n"
+                + f"PARTITION BY {partition_expr}\nCLUSTER BY ts_id\n"
                 + f"OPTIONS (\n  description = '{table_desc}'\n);"
             )
         client.query(stmt).result()
@@ -362,6 +378,7 @@ def _driver_load_variants(
     targets: tuple[tuple[str, bool], ...],
     *,
     include_covariates: bool,
+    freq: str = "D",
 ) -> None:
     """Load an in-memory pandas DataFrame directly into the target BigQuery / Iceberg table(s)."""
     from google.cloud import bigquery
@@ -369,12 +386,13 @@ def _driver_load_variants(
     from ..registry.metadata import column_description
 
     ref_table = SOURCE_COVARIATES_NATIVE if include_covariates else "source_series_native"
+    bq_ds_type = "TIMESTAMP" if _is_subdaily_freq(freq) else "DATE"
     schema = [
         bigquery.SchemaField(
             "ts_id", "STRING", mode="REQUIRED", description=column_description(ref_table, "ts_id")
         ),
         bigquery.SchemaField(
-            "ds", "DATE", mode="REQUIRED", description=column_description(ref_table, "ds")
+            "ds", bq_ds_type, mode="REQUIRED", description=column_description(ref_table, "ds")
         ),
         bigquery.SchemaField("y", "FLOAT64", description=column_description(ref_table, "y")),
         bigquery.SchemaField(
@@ -478,7 +496,7 @@ def main(argv: list[str] | None = None) -> None:
     ensure_tables(settings=settings)
     baseline_backfill: tuple[tuple[str, bool], ...] = ()
     if include_covs:
-        _ensure_covariate_tables(settings, targets)
+        _ensure_covariate_tables(settings, targets, freq=args.freq)
         baseline_backfill = _empty_baseline_targets(settings, args.variant)
     for name, iceberg in targets:
         _clear_existing(settings, name, iceberg=iceberg)
@@ -493,11 +511,17 @@ def main(argv: list[str] | None = None) -> None:
     )
     if args.driver_load:
         raw_df = generate_panel(args.n_series, gen_cfg, args.master_seed)
-        rows_df = _to_source_rows(raw_df, args.holidays, include_covariates=include_covs)
-        _driver_load_variants(rows_df, settings, targets, include_covariates=include_covs)
+        rows_df = _to_source_rows(
+            raw_df, args.holidays, include_covariates=include_covs, freq=args.freq
+        )
+        _driver_load_variants(
+            rows_df, settings, targets, include_covariates=include_covs, freq=args.freq
+        )
         if baseline_backfill:
             base_df = rows_df[list(_SOURCE_COLUMNS)]
-            _driver_load_variants(base_df, settings, baseline_backfill, include_covariates=False)
+            _driver_load_variants(
+                base_df, settings, baseline_backfill, include_covariates=False, freq=args.freq
+            )
         return
 
     from pyspark.sql import SparkSession
@@ -505,6 +529,7 @@ def main(argv: list[str] | None = None) -> None:
     # Bind loop-invariants into locals so the executor closure captures values, not `args`.
     holidays = args.holidays
     master_seed = args.master_seed
+    seed_freq = args.freq
 
     def partition_to_rows(ids: object) -> object:
         # Runs on executors: generate this id-slice's panel and yield source_series row dicts.
@@ -512,7 +537,7 @@ def main(argv: list[str] | None = None) -> None:
         if not id_list:
             return iter(())
         frame = generate_partition(id_list, gen_cfg, master_seed)
-        rows = _to_source_rows(frame, holidays, include_covariates=include_covs)
+        rows = _to_source_rows(frame, holidays, include_covariates=include_covs, freq=seed_freq)
         # pd.NA → None so Spark writes SQL NULL for any missing cell.
         # (pandas-stubs<3 has no .where(cond, None) overload though it's valid at runtime.)
         records = (
@@ -529,7 +554,8 @@ def main(argv: list[str] | None = None) -> None:
         )
         row_rdd = ids_rdd.mapPartitions(partition_to_rows)
         sdf = spark.createDataFrame(
-            row_rdd, schema=_source_series_schema(include_covariates=include_covs)
+            row_rdd,
+            schema=_source_series_schema(include_covariates=include_covs, freq=args.freq),
         )
         # Generate once, write to each target format. cache() so the second write reuses the same
         # rows instead of recomputing the panel (and so the two variants are provably identical).

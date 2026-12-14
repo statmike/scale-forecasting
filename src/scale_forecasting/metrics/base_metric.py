@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 import numpy as np
 
 from ..errors import ConfigError
+from ._intervals import INTERVAL_ALPHA, LOWER_Q, UPPER_Q, resolve_interval_quantiles
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -86,6 +87,9 @@ class MetricContext:
     lower: np.ndarray | None = None
     upper: np.ndarray | None = None
     seasonal_period: int | None = None
+    interval_alpha: float = INTERVAL_ALPHA
+    lower_q: float = LOWER_Q
+    upper_q: float = UPPER_Q
     # Memo for `value`. Mutated through the frozen dataclass, which is legal because the field
     # itself is never rebound — only the dict it points at. Excluded from equality and repr so a
     # context that has answered questions still compares equal to one that has not.
@@ -100,6 +104,9 @@ class MetricContext:
         lower: Sequence[float] | np.ndarray | None = None,
         upper: Sequence[float] | np.ndarray | None = None,
         seasonal_period: int | None = None,
+        *,
+        alpha: float | None = None,
+        quantiles: Sequence[float] | None = None,
     ) -> MetricContext:
         """Normalise a caller's arrays into a context, or raise on a window that cannot be scored.
 
@@ -121,6 +128,7 @@ class MetricContext:
             raise ValueError(f"y_true and lower shape mismatch: {yt.shape} vs {lo_arr.shape}")
         if hi_arr is not None and hi_arr.shape != yt.shape:
             raise ValueError(f"y_true and upper shape mismatch: {yt.shape} vs {hi_arr.shape}")
+        lo_q, hi_q, eff_alpha = resolve_interval_quantiles(alpha=alpha, quantiles=quantiles)
         return cls(
             y_true=yt,
             yhat=yh,
@@ -130,6 +138,9 @@ class MetricContext:
             lower=lo_arr,
             upper=hi_arr,
             seasonal_period=seasonal_period,
+            interval_alpha=eff_alpha,
+            lower_q=lo_q,
+            upper_q=hi_q,
         )
 
     @property

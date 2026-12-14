@@ -300,7 +300,7 @@ def test_hpo_propagates_monotone_variant_constraints_and_audit_monotonicity() ->
             "features": {
                 "future_covariates": ["price_index", "promo_flag"],
             },
-            "backtest": {"enabled": True, "n_folds": 2, "horizon": 7, "step": 7},
+            "backtest": {"enabled": True, "n_folds": 2, "horizon": 7, "step": 7, "min_train": 40},
             "hpo": {"enabled": True, "n_trials": 2},
         }
     )

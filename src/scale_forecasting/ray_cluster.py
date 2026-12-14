@@ -143,7 +143,10 @@ def _init_vertex(
     """
     from google.cloud import aiplatform
 
-    aiplatform.init(project=settings.project_id, location=region)
+    from .hardware import get_aiplatform_init_lock
+
+    with get_aiplatform_init_lock():
+        aiplatform.init(project=settings.project_id, location=region)
 
 
 def _resolve_regions(cfg: RunConfig, settings: Settings) -> list[str]:

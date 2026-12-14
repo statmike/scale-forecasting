@@ -457,7 +457,11 @@ class CapacityConfig(BaseModel):
             for key, value in override.model_dump().items()
             if value is not None and key != "max_passes"
         }
-        max_passes = 1 if not self.enabled else (override.max_passes or base.max_passes)
+        max_passes = (
+            1
+            if not self.enabled
+            else (override.max_passes if override.max_passes is not None else base.max_passes)
+        )
         return replace(base, max_passes=max_passes, **fields)
 
 

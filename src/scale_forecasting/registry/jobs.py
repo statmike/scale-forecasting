@@ -118,8 +118,10 @@ def update_job(
     if unless_status_in:
         params.append(_status_guard_param(unless_status_in))
     client = bigquery_client(resolved.project_id)
+    from .params import run_dml_with_retry
+
     try:
-        client.query(sql, job_config=bigquery.QueryJobConfig(query_parameters=params)).result()
+        run_dml_with_retry(client, sql, job_config=bigquery.QueryJobConfig(query_parameters=params))
     except Exception as exc:  # re-raised with context
         raise RegistryError(f"update_job failed for job {job_id}: {exc}") from exc
 

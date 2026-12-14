@@ -457,16 +457,15 @@ def compute_promo_elasticity_decomposition(
         adstock_by_series[tid_str] = round(eff_lambda, 4)
         a_vec = _compute_adstock_vector(d_vec, eff_lambda) if eff_lambda > 1e-6 else d_vec
 
-        # Build post-promo pull-forward lag features (D_{t} == 0 and D_{t-k} > 0) when not in
-        # positive ad-stock carryover regime.
+        # Build post-promo pull-forward lag features (D_{t} == 0 and D_{t-k} > 0) independently of
+        # ad-stock carryover so pantry-loading dips are identified even when adstock_decay > 0.
         unpromoted_mask = (d_vec <= 1e-9).astype(np.float64)
         lag_cols: list[np.ndarray] = []
-        if eff_lambda <= 1e-6:
-            for k in range(1, eff_lags + 1):
-                d_lag = np.zeros(n_t, dtype=np.float64)
-                if n_t > k:
-                    d_lag[k:] = d_vec[:-k] * unpromoted_mask[k:]
-                lag_cols.append(d_lag)
+        for k in range(1, eff_lags + 1):
+            d_lag = np.zeros(n_t, dtype=np.float64)
+            if n_t > k:
+                d_lag[k:] = d_vec[:-k] * unpromoted_mask[k:]
+            lag_cols.append(d_lag)
 
         # Assemble treatment matrix T = [a_vec, (opt disc_vec), lag_1..lag_L, peer_vec, halo_vec]
         treat_list: list[np.ndarray] = [a_vec]
@@ -520,13 +519,30 @@ def compute_promo_elasticity_decomposition(
         # Fit sign-constrained second-stage DML estimator on (T_tilde, y_tilde)
         from scipy.optimize import lsq_linear
 
+        lb_arr = np.asarray(lb_list, dtype=np.float64)
+        ub_arr = np.asarray(ub_list, dtype=np.float64)
         res_dml = lsq_linear(
             T_tilde,
             y_tilde,
-            bounds=(np.asarray(lb_list, dtype=np.float64), np.asarray(ub_list, dtype=np.float64)),
+            bounds=(lb_arr, ub_arr),
             lsmr_tol="auto",
         )
-        theta_dml = np.asarray(res_dml.x, dtype=np.float64)
+        if not res_dml.success or not np.all(np.isfinite(res_dml.x)):
+            _log.warning(
+                "DML lsq_linear did not converge cleanly for series %s (status=%s); "
+                "retrying with ridge stabilization.",
+                tid_str,
+                getattr(res_dml, "status", "unknown"),
+            )
+            n_treat = T_tilde.shape[1]
+            t_aug = np.vstack([T_tilde, np.eye(n_treat, dtype=np.float64) * 1e-2])
+            y_aug = np.concatenate([y_tilde, np.zeros(n_treat, dtype=np.float64)])
+            res_dml = lsq_linear(t_aug, y_aug, bounds=(lb_arr, ub_arr), lsmr_tol="auto")
+        theta_dml = (
+            np.asarray(res_dml.x, dtype=np.float64)
+            if (res_dml.success and np.all(np.isfinite(res_dml.x)))
+            else np.zeros(T_tilde.shape[1], dtype=np.float64)
+        )
 
         # Compute structural component series
         adstock_effect = (

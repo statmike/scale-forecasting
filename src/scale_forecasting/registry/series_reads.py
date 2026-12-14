@@ -180,8 +180,21 @@ def read_series_history(
                 "models": ["naive_seasonal"],
             }
         )
+    if ts_ids is not None and not ts_ids:
+        return []
     resolved = resolve_settings(settings)
-    base_sql = build_history_query(cfg, resolved.dataset_ref).rstrip().rstrip(";")
+    from .header import snapshot_millis_for
+
+    try:
+        snapshot_millis = snapshot_millis_for(run_id, settings=resolved)
+    except Exception as _snap_exc:  # noqa: BLE001 - best-effort snapshot lookup
+        _log.debug("snapshot_millis_for(%s) unavailable: %s", run_id, _snap_exc)
+        snapshot_millis = None
+    base_sql = (
+        build_history_query(cfg, resolved.dataset_ref, snapshot_millis=snapshot_millis)
+        .rstrip()
+        .rstrip(";")
+    )
     if cfg.hierarchy.enabled:
         client = bigquery_client(resolved.project_id)
         try:
