@@ -16,7 +16,9 @@ with two runtime enforcement layers before any cross-validation fold is scored:
 
 from __future__ import annotations
 
+import ast
 import contextlib
+import importlib
 import io
 import math
 import multiprocessing
@@ -90,6 +92,8 @@ _BLOCKED_AUDIT_PREFIXES: tuple[str, ...] = (
     "socket.connect",
     "socket.bind",
     "socket.getaddrinfo",
+    "socket.sendmsg",
+    "socket.sendto",
     "urllib.",
     "http.client.",
     "os.system",
@@ -105,6 +109,28 @@ _BLOCKED_AUDIT_PREFIXES: tuple[str, ...] = (
     "os.mkdir",
     "os.chmod",
     "os.chown",
+    "os.utime",
+    "os.truncate",
+    "os.symlink",
+    "os.link",
+    "os.chroot",
+    "os.kill",
+    "os.putenv",
+    "os.unsetenv",
+    "os.walk",
+    "shutil.",
+    "glob.",
+    "gc.",
+    "sys._current_frames",
+    "sys.settrace",
+    "sys.setprofile",
+    "sys.addaudithook",
+)
+_PATH_RESTRICTED_AUDIT_EVENTS: frozenset[str] = frozenset(
+    {"os.listdir", "os.scandir", "os.stat", "os.lstat"}
+)
+_SAFE_GETFRAME_STDLIB_NAMES: frozenset[str] = frozenset(
+    {"typing.py", "warnings.py", "dataclasses.py"}
 )
 
 _forkserver_lock = threading.Lock()
@@ -167,35 +193,83 @@ def _apply_child_rlimits(cpu_limit_s: int) -> None:
         _log.debug("Resource limits could not be applied in sandbox worker: %r", exc)
 
 
-def _install_child_audit_hook() -> list[bool]:
-    """Install a child-only ``sys.addaudithook`` blocking native/shell/network/file escapes."""
-    active_flag = [False]
+def _preimport_validated_modules(code: str) -> None:
+    """Pre-import AST-validated candidate modules before arming the permanent audit hook."""
+    validation = validate_candidate_ast(code)
+    if not validation.valid:
+        return
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return
+    modules_to_load: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                modules_to_load.append(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            modules_to_load.append(node.module)
+    for mod_name in dict.fromkeys(modules_to_load):
+        if mod_name == "__future__" or mod_name in sys.modules:
+            continue
+        try:
+            importlib.import_module(mod_name)
+        except Exception as exc:  # noqa: BLE001 - candidate exec reports missing imports cleanly
+            _log.debug("Pre-import of validated sandbox module %r skipped: %r", mod_name, exc)
+
+
+def _install_child_audit_hook() -> None:
+    """Install a permanent child-only ``sys.addaudithook`` blocking escapes irrevocably."""
     allowed_prefixes = tuple(
         os.path.realpath(p)
         for p in (sys.prefix, sys.base_prefix, sys.exec_prefix, os.path.dirname(__file__))
         if p
     )
 
+    stdlib_prefixes = tuple(
+        os.path.realpath(p) for p in (sys.prefix, sys.base_prefix, sys.exec_prefix) if p
+    )
+
+    def _is_allowed_path(path_arg: Any) -> bool:
+        if not isinstance(path_arg, (str, bytes, os.PathLike)):
+            return False
+        resolved = os.path.realpath(os.fsdecode(path_arg))
+        return any(
+            resolved == root or resolved.startswith(root + os.sep) for root in allowed_prefixes
+        )
+
+    def _is_safe_stdlib_getframe(args: tuple[Any, ...]) -> bool:
+        if not args:
+            return False
+        frame = args[0]
+        code_obj = getattr(frame, "f_code", None)
+        filename = getattr(code_obj, "co_filename", None)
+        if (
+            not isinstance(filename, str)
+            or os.path.basename(filename) not in _SAFE_GETFRAME_STDLIB_NAMES
+        ):
+            return False
+        resolved = os.path.realpath(filename)
+        return any(resolved.startswith(root + os.sep) for root in stdlib_prefixes)
+
     def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
-        if not active_flag[0]:
-            return
         if event.startswith(_BLOCKED_AUDIT_PREFIXES):
             raise PermissionError(f"Sandbox audit hook blocked '{event}'.")
+        if event == "sys._getframe" and not _is_safe_stdlib_getframe(args):
+            raise PermissionError("Sandbox audit hook blocked 'sys._getframe'.")
+        if event in _PATH_RESTRICTED_AUDIT_EVENTS:
+            path_arg = args[0] if args else None
+            if not _is_allowed_path(path_arg):
+                raise PermissionError(f"Sandbox audit hook blocked '{event}' outside runtime root.")
         if event == "open" and args:
             path_arg = args[0]
             mode_arg = str(args[1]) if len(args) > 1 and args[1] is not None else "r"
             if any(flag in mode_arg for flag in ("w", "a", "x", "+")):
                 raise PermissionError(f"Sandbox audit hook blocked write open ({mode_arg!r}).")
-            if isinstance(path_arg, (str, bytes, os.PathLike)):
-                resolved = os.path.realpath(os.fsdecode(path_arg))
-                if not any(
-                    resolved == root or resolved.startswith(root + os.sep)
-                    for root in allowed_prefixes
-                ):
-                    raise PermissionError("Sandbox audit hook blocked host file read.")
+            if isinstance(path_arg, (str, bytes, os.PathLike)) and not _is_allowed_path(path_arg):
+                raise PermissionError("Sandbox audit hook blocked host file read.")
 
     sys.addaudithook(_audit_hook)
-    return active_flag
 
 
 def _execute_sandbox_action(action: str, payload: Any) -> tuple[str, Any]:
@@ -253,6 +327,15 @@ def _execute_sandbox_action(action: str, payload: Any) -> tuple[str, Any]:
     return "ERR", ("ValueError", f"Unknown sandbox action: {action!r}")
 
 
+def _extract_payload_code(action: str, payload: Any) -> str | None:
+    """Return candidate source code from ``payload`` when available."""
+    if action in ("call", "verify", "model_eval") and isinstance(payload, tuple) and payload:
+        first = payload[0]
+        if isinstance(first, str):
+            return first
+    return None
+
+
 def _sandbox_dispatch_worker(conn: Any, cpu_limit_s: int) -> None:
     """Child entrypoint for multiprocessing-isolated candidate execution."""
     conn.send(("READY", None))
@@ -261,13 +344,12 @@ def _sandbox_dispatch_worker(conn: Any, cpu_limit_s: int) -> None:
     action, payload = conn.recv()
     _scrub_child_environment()
     _apply_child_rlimits(cpu_limit_s)
-    audit_active = _install_child_audit_hook()
-    audit_active[0] = True
-    try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            status, result = _execute_sandbox_action(action, payload)
-    finally:
-        audit_active[0] = False
+    candidate_code = _extract_payload_code(action, payload)
+    if candidate_code:
+        _preimport_validated_modules(candidate_code)
+    _install_child_audit_hook()
+    with contextlib.redirect_stdout(io.StringIO()):
+        status, result = _execute_sandbox_action(action, payload)
     conn.send((status, result))
 
 
@@ -277,13 +359,12 @@ def _run_stdio_worker() -> None:
     action, cpu_limit_s, payload = pickle.loads(sys.stdin.buffer.read())
     _scrub_child_environment()
     _apply_child_rlimits(cpu_limit_s)
-    audit_active = _install_child_audit_hook()
-    audit_active[0] = True
-    try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            status, result = _execute_sandbox_action(action, payload)
-    finally:
-        audit_active[0] = False
+    candidate_code = _extract_payload_code(action, payload)
+    if candidate_code:
+        _preimport_validated_modules(candidate_code)
+    _install_child_audit_hook()
+    with contextlib.redirect_stdout(io.StringIO()):
+        status, result = _execute_sandbox_action(action, payload)
     out_stream.write(pickle.dumps((status, result), protocol=pickle.HIGHEST_PROTOCOL))
     out_stream.flush()
 

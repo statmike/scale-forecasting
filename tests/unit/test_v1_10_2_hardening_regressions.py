@@ -1187,3 +1187,581 @@ def test_round2_p0_p1_p2_models_solvers_review_compat_and_immutability(
     assert isinstance(bmod_mod.REGISTRY, MappingProxyType)
     assert isinstance(bmet_mod.REGISTRY, MappingProxyType)
     assert "__contains__" not in af_assess.PractitionerAssessmentFrame.__dict__
+
+
+def test_round3_sandbox_rce_vectors_and_similarity_project_id_sqli() -> None:
+    """P0-08 Vectors 1A/1B/1C (typing.operator, unbound self._*, audit hook) & P0-10 SQLi."""
+    import inspect
+    from unittest.mock import MagicMock, patch
+
+    from scale_forecasting.errors import ConfigError
+    from scale_forecasting.evolve import sandbox as ev_sandbox
+    from scale_forecasting.evolve import sandbox_ast
+    from scale_forecasting.mcp_server import handlers_similarity
+
+    # Vector 1A: zero-underscore `from typing import operator` blocked at AST layer
+    vec_1a = (
+        "import typing\nfrom typing import operator\n"
+        "def exploit():\n    return operator.attrgetter('sys')(typing)\n"
+    )
+    assert sandbox_ast.validate_candidate_ast(vec_1a).valid is False
+
+    # Vector 1B: non-BaseModel `if False: self._sys = None` blocked at AST layer
+    vec_1b = (
+        "import collections\n"
+        "class Grabber:\n"
+        "    def get_sys(self):\n"
+        "        if False:\n"
+        "            self._sys = None\n"
+        "        return self._sys\n"
+        "def exploit():\n"
+        "    return Grabber.get_sys(collections)\n"
+    )
+    assert sandbox_ast.validate_candidate_ast(vec_1b).valid is False
+
+    # Runtime unbound BaseModel receiver guard blocks foreign receiver even on BaseModel subclasses
+    vec_unbound_bm = (
+        "import collections\n"
+        "from scale_forecasting.models.base_model import BaseModel\n"
+        "class EvilModel(BaseModel):\n"
+        "    def grab(self):\n"
+        "        self._x = 1\n"
+        "        return self._x\n"
+        "def exploit():\n"
+        "    return EvilModel.grab(collections)\n"
+    )
+    assert sandbox_ast.validate_candidate_ast(vec_unbound_bm).valid is True
+    with pytest.raises(RuntimeError, match="PermissionError"):
+        ev_sandbox.execute_in_sandbox(vec_unbound_bm, "exploit", timeout_seconds=5.0)
+
+    # 3-arg type() blocked at runtime
+    with pytest.raises(TypeError):
+        ev_sandbox.execute_in_sandbox(
+            'def exploit():\n    return type("X", (), {})\n', "exploit", timeout_seconds=5.0
+        )
+
+    # Vector 1C: permanent audit hook blocks sys._getframe & host os.listdir without mutable flag
+    src_sb = inspect.getsource(ev_sandbox._install_child_audit_hook)
+    assert "active_flag" not in src_sb
+    assert "os.listdir" in ev_sandbox._PATH_RESTRICTED_AUDIT_EVENTS
+
+    # P0-10: unvalidated project_id rejected before BigQuery SQL construction
+    fake_client = MagicMock()
+    with (
+        patch("scale_forecasting.registry.tables.bigquery_client", return_value=fake_client),
+        pytest.raises(ConfigError, match="Invalid BigQuery project_id"),
+    ):
+        handlers_similarity._load_bigquery_similarity_panel(
+            "my_ds.my_tbl",
+            project_id="evil` UNION ALL SELECT ts_id, ds, y FROM `victim.ds.secret` --",
+            ts_id_col="ts_id",
+            date_col="ds",
+            target_col="y",
+            extra_cols=(),
+        )
+    fake_client.query.assert_not_called()
+
+
+def test_round3_panel_cv_leakage_bounds_hourly_cutoff_hpo_and_backtest() -> None:
+    """P0-41, P0-43, P0-44, P1-G5-05, P1-G5-07, P1-G5-08, P1-G5-09."""
+    import optuna
+
+    from scale_forecasting import hpo
+    from scale_forecasting.backtest import backtest_cell
+    from scale_forecasting.models import base_model as bm_mod
+    from scale_forecasting.models import get_model
+    from scale_forecasting.models.base_model import BaseModel, ModelContext
+    from scale_forecasting.transforms import invert_transform
+    from scale_forecasting.worker import panel_runner
+
+    class _PanelProbeModel(BaseModel):
+        name = "_r3_probe_panel"
+        family = "ml"
+        runtime = "python"
+
+        @classmethod
+        def supported_training_modes(cls) -> tuple[str, ...]:
+            return ("local", "global", "similarity_global")
+
+        def supports_panel_fit(self) -> bool:
+            return True
+
+        def fit(self, y: pd.Series, X: pd.DataFrame | None = None) -> None:
+            self._last = float(y.iloc[-1])
+            self._last_date = y.index[-1]
+
+        def predict(
+            self,
+            horizon: int,
+            X: pd.DataFrame | None = None,
+            quantiles: tuple[float, ...] = (0.1, 0.5, 0.9),
+        ) -> pd.DataFrame:
+            idx = self._forecast_index(horizon)
+            arr = np.full(horizon, self._last, dtype=float)
+            return self._assemble_frame(idx, dict.fromkeys(quantiles, arr))
+
+        def fit_panel(
+            self, series_dict: dict[str, Any], static_map: Any = None, **kw: Any
+        ) -> _PanelProbeModel:
+            _ = (static_map, kw)
+            self._last_ds: dict[str, pd.Timestamp] = {}
+            self._series_mean: dict[str, float] = {}
+            means: list[float] = []
+            for uid, pair in series_dict.items():
+                y_s = pair[0] if isinstance(pair, tuple) else pair
+                self._last_ds[str(uid)] = y_s.index[-1]
+                mu = float(np.nanmean(y_s.to_numpy(dtype=float)))
+                self._series_mean[str(uid)] = mu
+                means.append(mu)
+            self._cluster_mean = float(np.mean(means))
+            return self
+
+        def serialize(self) -> bytes:
+            return f"cluster:{self._cluster_mean:.3f}".encode()
+
+        def predict_panel(
+            self,
+            horizon: int,
+            exog_dict: Any = None,
+            *,
+            quantiles: tuple[float, ...] = (0.1, 0.5, 0.9),
+            transform_lambdas: dict[str, float | None] | None = None,
+        ) -> dict[str, pd.DataFrame]:
+            _ = (exog_dict, quantiles)
+            out: dict[str, pd.DataFrame] = {}
+            t = self.ctx.transform
+            for uid, last_dt in self._last_ds.items():
+                lam = (transform_lambdas or {}).get(uid, self.ctx.transform_lambda)
+                val_t = 0.5 * self._series_mean[uid] + 0.5 * self._cluster_mean
+                val = float(invert_transform(np.array([val_t]), t, lam)[0])
+                step = (
+                    pd.Timedelta(hours=1) if self.ctx.freq.upper() == "H" else pd.Timedelta(days=1)
+                )
+                p_freq = "h" if self.ctx.freq.upper() == "H" else self.ctx.freq
+                idx = pd.date_range(last_dt + step, periods=horizon, freq=p_freq)
+                arr = np.full(horizon, val, dtype=float)
+                out[uid] = self._assemble_frame(idx, {0.1: arr - 1.0, 0.5: arr, 0.9: arr + 1.0})
+            return out
+
+    bm_mod._REGISTRY["_r3_probe_panel"] = _PanelProbeModel
+    try:
+        dates = pd.date_range("2024-01-01", periods=60, freq="D")
+        t_ax = np.arange(60, dtype=float)
+        # P0-41: @similarity_global clusters strictly inside each fold
+        df_sg_a = pd.DataFrame(
+            {
+                "ts_id": [f"s{i}" for i in range(1, 7) for _ in range(60)],
+                "ds": list(dates) * 6,
+                "y": np.concatenate(
+                    [
+                        10.0 + 2.0 * np.sin(t_ax * 0.6),
+                        10.5 + 2.0 * np.sin(t_ax * 0.6),
+                        11.0 + 2.0 * np.sin(t_ax * 0.6),
+                        1000.0 + 50.0 * np.cos(t_ax * 0.2),
+                        1020.0 + 50.0 * np.cos(t_ax * 0.2),
+                        1040.0 + 50.0 * np.cos(t_ax * 0.2),
+                    ]
+                ),
+            }
+        )
+        df_sg_b = df_sg_a.copy()
+        df_sg_b.loc[(df_sg_b["ts_id"] == "s1") & (df_sg_b["ds"] >= dates[55]), "y"] = 1e6
+        cfg_sg = RunConfig.model_validate(
+            {
+                "run_name": "r3-p041-sg",
+                "data": {"source_table": "p.d.t", "freq": "D", "horizon": 5},
+                "compute": {"persist_models": True},
+                "features": {"similarity_n_clusters": 2},
+                "backtest": {
+                    "enabled": True,
+                    "n_folds": 2,
+                    "horizon": 5,
+                    "min_train": 20,
+                    "step": 5,
+                },
+                "models": ["_r3_probe_panel@similarity_global"],
+            }
+        )
+        res_a = panel_runner.run_panel(df_sg_a, "_r3_probe_panel@similarity_global", cfg_sg)
+        res_b = panel_runner.run_panel(df_sg_b, "_r3_probe_panel@similarity_global", cfg_sg)
+        oa = pd.concat([r.oof for r in res_a if r.oof is not None], ignore_index=True)
+        ob = pd.concat([r.oof for r in res_b if r.oof is not None], ignore_index=True)
+        f0 = oa["fold_id"].min()
+        np.testing.assert_allclose(
+            oa[oa["fold_id"] == f0]["yhat"].to_numpy(),
+            ob[ob["fold_id"] == f0]["yhat"].to_numpy(),
+            atol=1e-9,
+        )
+        # P1-G5-08: every cluster persists an artifact when persist_models=True
+        assert sum(r.artifact_bytes is not None for r in res_a) >= 2
+
+        # P0-43: Box-Cox lambda strictly per fold in panel_runner and hpo._score_panel_params
+        df_bc_a = pd.DataFrame(
+            {
+                "ts_id": ["s1"] * 60 + ["s2"] * 60,
+                "ds": list(dates) * 2,
+                "y": np.concatenate([np.linspace(10.0, 30.0, 60), np.linspace(20.0, 40.0, 60)]),
+            }
+        )
+        df_bc_b = df_bc_a.copy()
+        df_bc_b.loc[(df_bc_b["ts_id"] == "s1") & (df_bc_b["ds"] >= dates[55]), "y"] = 120.0
+        cfg_bc = RunConfig.model_validate(
+            {
+                "run_name": "r3-p043-bc",
+                "data": {"source_table": "p.d.t", "freq": "D", "horizon": 5},
+                "features": {"transform": "boxcox"},
+                "backtest": {
+                    "enabled": True,
+                    "n_folds": 2,
+                    "horizon": 5,
+                    "min_train": 20,
+                    "step": 5,
+                },
+                "models": ["_r3_probe_panel@global"],
+            }
+        )
+        rbca = panel_runner.run_panel(df_bc_a, "_r3_probe_panel@global", cfg_bc)
+        rbcb = panel_runner.run_panel(df_bc_b, "_r3_probe_panel@global", cfg_bc)
+        obca = pd.concat([r.oof for r in rbca if r.oof is not None], ignore_index=True)
+        obcb = pd.concat([r.oof for r in rbcb if r.oof is not None], ignore_index=True)
+        f0_bc = obca["fold_id"].min()
+        np.testing.assert_allclose(
+            obca[obca["fold_id"] == f0_bc]["yhat"].to_numpy(),
+            obcb[obcb["fold_id"] == f0_bc]["yhat"].to_numpy(),
+            atol=1e-9,
+        )
+        ctx_bc = ModelContext(freq="D", horizon=5, transform="boxcox")
+        sa = [df_bc_a[df_bc_a["ts_id"] == u].copy() for u in ("s1", "s2")]
+        sb = [df_bc_b[df_bc_b["ts_id"] == u].copy() for u in ("s1", "s2")]
+        assert hpo._score_panel_params(
+            _PanelProbeModel, {"training_mode": "global"}, sa, cfg_bc, ctx_bc
+        ) == pytest.approx(
+            hpo._score_panel_params(
+                _PanelProbeModel, {"training_mode": "global"}, sb, cfg_bc, ctx_bc
+            ),
+            abs=1e-9,
+        )
+
+        # P0-44: future_df floor_col preserved with custom date_col
+        c_dates = pd.date_range("2024-01-01", periods=40, freq="D")
+        f_dates = pd.date_range("2024-02-10", periods=5, freq="D")
+        df_bnd = pd.DataFrame(
+            {
+                "ts_id": ["s1"] * 40 + ["s2"] * 40,
+                "week_start": list(c_dates) * 2,
+                "y": np.full(80, 50.0),
+                "min_floor": np.full(80, 100.0),
+            }
+        )
+        fut_bnd = pd.DataFrame(
+            {
+                "ts_id": ["s1"] * 5 + ["s2"] * 5,
+                "week_start": list(f_dates) * 2,
+                "min_floor": np.full(10, 250.0),
+            }
+        )
+        cfg_bnd = RunConfig.model_validate(
+            {
+                "run_name": "r3-p044",
+                "data": {
+                    "source_table": "p.d.t",
+                    "date_col": "week_start",
+                    "freq": "D",
+                    "horizon": 5,
+                },
+                "output": {"floor_col": "min_floor"},
+                "backtest": {
+                    "enabled": True,
+                    "n_folds": 1,
+                    "horizon": 5,
+                    "min_train": 20,
+                    "step": 5,
+                },
+                "models": ["_r3_probe_panel@global"],
+            }
+        )
+        res_bnd = panel_runner.run_panel(
+            df_bnd, "_r3_probe_panel@global", cfg_bnd, future_df=fut_bnd
+        )
+        assert float(res_bnd[0].predictions["yhat"].min()) >= 250.0 - 1e-6
+
+        # P1-G5-08: hourly cutoff_date keeps sub-daily hour
+        h_dates = pd.date_range("2024-01-01 00:00:00", periods=60, freq="h")
+        df_hr = pd.DataFrame(
+            {
+                "ts_id": ["s1"] * 60 + ["s2"] * 60,
+                "ds": list(h_dates) * 2,
+                "y": np.linspace(10.0, 50.0, 120),
+            }
+        )
+        cfg_hr = RunConfig.model_validate(
+            {
+                "run_name": "r3-hourly",
+                "data": {"source_table": "p.d.t", "freq": "H", "horizon": 5},
+                "backtest": {
+                    "enabled": True,
+                    "n_folds": 1,
+                    "horizon": 5,
+                    "min_train": 20,
+                    "step": 5,
+                },
+                "models": ["_r3_probe_panel@global"],
+            }
+        )
+        res_hr = panel_runner.run_panel(df_hr, "_r3_probe_panel@global", cfg_hr)
+        assert res_hr[0].oof is not None
+        assert pd.Timestamp(res_hr[0].oof["cutoff_date"].iloc[0]).hour == h_dates[54].hour
+    finally:
+        bm_mod._REGISTRY.pop("_r3_probe_panel", None)
+
+    # P1-G5-05: all-censored validation fold scores NaN (never stockout zeros)
+    df_c = pd.DataFrame(
+        {
+            "ts_id": "s1",
+            "ds": pd.date_range("2024-01-01", periods=35, freq="D"),
+            "y": np.concatenate([np.full(30, 100.0), np.full(5, 1.0)]),
+            "is_stockout": np.concatenate([np.zeros(30), np.ones(5)]),
+        }
+    )
+    cfg_c = RunConfig.model_validate(
+        {
+            "run_name": "r3-cens",
+            "data": {"source_table": "p.d.t", "freq": "D", "horizon": 5},
+            "features": {"censored_col": "is_stockout"},
+            "backtest": {"enabled": True, "n_folds": 1, "horizon": 5, "min_train": 20, "step": 5},
+            "models": ["naive_mean"],
+        }
+    )
+    m_cls = get_model("naive_mean")
+    oof_c, fmetrics_c, _ = backtest_cell(
+        df_c, lambda: m_cls({}, ModelContext(freq="D", horizon=5)), cfg_c
+    )
+    assert bool(oof_c["y_true"].isna().all())
+    assert np.isnan(fmetrics_c[0]["wape"])
+
+    # P1-G5-09: Optuna logging verbosity restored in finally
+    prev_v = optuna.logging.INFO
+    optuna.logging.set_verbosity(prev_v)
+    try:
+        df_h = pd.DataFrame(
+            {
+                "ts_id": "s1",
+                "ds": pd.date_range("2024-01-01", periods=35, freq="D"),
+                "y": np.linspace(10.0, 40.0, 35),
+            }
+        )
+        cfg_h = RunConfig.model_validate(
+            {
+                "run_name": "r3-hpo",
+                "data": {"source_table": "p.d.t", "freq": "D", "horizon": 5},
+                "backtest": {
+                    "enabled": True,
+                    "n_folds": 1,
+                    "horizon": 5,
+                    "min_train": 20,
+                    "step": 5,
+                },
+                "hpo": {"enabled": True, "n_trials": 1},
+                "models": ["naive_moving_average"],
+            }
+        )
+        hpo.tune_model("naive_moving_average", [df_h], cfg_h)
+        assert optuna.logging.get_verbosity() == prev_v
+    finally:
+        optuna.logging.set_verbosity(prev_v)
+
+
+def test_round3_evolve_ensembler_aci_models_automl_and_registry() -> None:
+    """P1-G1-08/09/10, P1-G5-10, P1-G4-16, P1-G5-23/24/26, P1-G3-03, P1-G6-01..04/12."""
+    import inspect
+
+    from scale_forecasting import aci
+    from scale_forecasting.engines.automl import executor as am_exec
+    from scale_forecasting.engines.automl import runner as am_run
+    from scale_forecasting.ensembler import calibration as ens_cal
+    from scale_forecasting.ensembler import selection as ens_sel
+    from scale_forecasting.ensembler import stacking as ens_stack
+    from scale_forecasting.errors import ModelError
+    from scale_forecasting.evolve import evaluator as ev_mod
+    from scale_forecasting.evolve import ratchet_metrics, target_scorers
+    from scale_forecasting.models import get_model, timesfm_torch
+    from scale_forecasting.models.base_model import ModelContext
+    from scale_forecasting.registry import views_core, views_diagnostics, write_api
+    from scale_forecasting.settings import Settings
+
+    # P1-G1-10: indeterminate DM stays NaN (no fabricated p=0.05)
+    st_indet = ratchet_metrics.compute_ratchet_stats(
+        [0.10, 0.10],
+        [0.11, 0.11],
+        [0.10, 0.10],
+        [0.11, 0.11],
+        significance_alpha=0.10,
+        worst_decile_floor=-0.02,
+        horizon=5,
+    )
+    assert np.isnan(st_indet["dm_pvalue"])
+
+    # P1-G1-09: symmetric zero-info feature matches baseline
+    dates = pd.date_range("2025-01-01", periods=40, freq="D")
+    t = np.arange(40, dtype=float)
+    df_seas = pd.DataFrame(
+        {
+            "ts_id": ["s1"] * 40 + ["s2"] * 40,
+            "ds": list(dates) * 2,
+            "y": np.concatenate(
+                [
+                    100.0 + 40.0 * np.sin(2.0 * np.pi * t / 7.0),
+                    200.0 + 60.0 * np.cos(2.0 * np.pi * t / 7.0),
+                ]
+            ),
+        }
+    )
+    ev_f = ev_mod.EvolutionEvaluator(df_seas, target="features", horizon=7)
+    s_base, _ = target_scorers.score_features_ridge(ev_f, ev_f.inner_df, None, is_lockdown=False)
+    s_zero, _ = target_scorers.score_features_ridge(
+        ev_f,
+        ev_f.inner_df,
+        lambda frame, _p=None: frame.assign(evolved_feat_zero=0.0),
+        is_lockdown=False,
+    )
+    assert abs(float(np.mean(s_base)) - float(np.mean(s_zero))) < 1e-9
+
+    # P1-G5-10: Ensembler fixes
+    assert {"random_forest", "regression_lags"}.issubset(ens_sel.ML_MODELS)
+    cfg_pr = RunConfig.model_validate(
+        {
+            "run_name": "r3-ens",
+            "data": {"source_table": "p.d.t", "freq": "D", "horizon": 5},
+            "backtest": {"enabled": True, "n_folds": 2, "horizon": 5, "min_train": 20, "step": 5},
+            "models": ["naive_mean", "naive_drift"],
+            "ensemble": {"strategies": ["mean"], "prune_threshold": 0.01},
+        }
+    )
+    kept = ens_stack.pruned_models(
+        cfg_pr, pd.DataFrame({"model_type": ["naive_mean", "naive_drift"], "wape": [0.5, 0.6]})
+    )
+    assert kept == ["naive_mean"]
+    assert "calibration_method" in inspect.getsource(ens_cal.calibrate_ensemble_predictions)
+
+    # P1-G4-16: ACI populates quantile_offsets_*
+    n_aci = 40
+    oof_aci = pd.DataFrame(
+        {
+            "ts_id": ["s1"] * n_aci,
+            "model_type": ["naive_mean"] * n_aci,
+            "ds": pd.date_range("2025-01-01", periods=n_aci, freq="D"),
+            "cutoff_date": pd.date_range("2024-12-31", periods=n_aci, freq="D"),
+            "horizon_step": [1] * n_aci,
+            "y_true": np.linspace(10.0, 50.0, n_aci),
+            "yhat": np.linspace(9.0, 48.0, n_aci),
+        }
+    )
+    _, st_aci = aci._run_single_series_aci(
+        oof_aci,
+        gamma=0.05,
+        target_coverage=0.80,
+        normalized=True,
+        horizon_delay=True,
+        ts_id_col="ts_id",
+        date_col="ds",
+    )
+    assert st_aci.quantile_offsets_flat and st_aci.quantile_offsets_per_step
+
+    # P1-G5-23/24/26: croston TSB causality + alpha, stl_bagging block bootstrap, timesfm ridge
+    d30 = pd.date_range("2024-01-01", periods=30, freq="D")
+    y1 = pd.Series([10.0] + [0.0] * 14 + [10.0] * 15, index=d30)
+    y2 = pd.Series([10.0] + [0.0] * 14 + [0.0] * 15, index=d30)
+    c1 = get_model("croston")({"variant": "tsb", "alpha": 0.2}, ModelContext(freq="D", horizon=5))
+    c2 = get_model("croston")({"variant": "tsb", "alpha": 0.2}, ModelContext(freq="D", horizon=5))
+    c1.fit(y1)
+    c2.fit(y2)
+    assert abs(float(c1._residuals[0]) - float(c2._residuals[0])) < 1e-12
+    with pytest.raises(ModelError):
+        get_model("croston")(
+            {"variant": "classic", "alpha": -5.0}, ModelContext(freq="D", horizon=5)
+        ).fit(y1)
+    assert "rng.choice(clean_resid, size=horizon, replace=True)" not in inspect.getsource(
+        get_model("stl_bagging").predict
+    )
+    _, pred_te = timesfm_torch._fit_predict_ridge_xreg(
+        np.array([10.0, np.nan, 12.0, 14.0, 16.0], dtype=np.float32),
+        np.array([[1.0], [2.0], [3.0], [4.0], [5.0]], dtype=np.float32),
+        np.array([[6.0], [7.0]], dtype=np.float32),
+    )
+    assert bool(np.all(np.isfinite(pred_te)))
+
+    # P1-G3-03: AutoML constraints, missing series error, distinct fold roots, dataset cleanup
+    d35 = pd.date_range("2024-01-01", periods=35, freq="D")
+    df_am = pd.DataFrame(
+        {"ts_id": ["s1"] * 35 + ["s2"] * 35, "ds": list(d35) * 2, "y": np.full(70, 50.0)}
+    )
+    cfg_am = RunConfig.model_validate(
+        {
+            "run_name": "r3-automl",
+            "data": {"source_table": "p.d.t", "freq": "D", "horizon": 5},
+            "output": {"floor": 100.0},
+            "backtest": {"enabled": True, "n_folds": 2, "horizon": 5, "min_train": 20, "step": 5},
+            "models": ["vertex_l2l"],
+        }
+    )
+    settings_am = Settings(
+        project_id="proj-test",
+        dataset_id="src_ds",
+        registry_dataset_id_override="reg_ds",
+        region="us-central1",
+        connection="proj-test.us-central1.biglake",
+        warehouse_uri="gs://proj-test/wh",
+    )
+    roots: list[str] = []
+
+    def _stub_am(plan: Any, train_df: Any, infer_df: Any, eff_cfg: Any, **kw: Any) -> Any:
+        _ = (train_df, eff_cfg, kw)
+        roots.append(plan.root_dir)
+        null_inf = infer_df[infer_df["y"].isna()]
+        s1_ds = pd.DatetimeIndex(pd.to_datetime(null_inf[null_inf["ts_id"] == "s1"]["ds"]))
+        pred_s1 = pd.DataFrame(
+            {
+                "ds": s1_ds,
+                "yhat": np.full(len(s1_ds), 10.0),
+                "yhat_raw": np.full(len(s1_ds), 10.0),
+                "yhat_lower": np.full(len(s1_ds), 5.0),
+                "yhat_upper": np.full(len(s1_ds), 15.0),
+                "quantiles": ["{}"] * len(s1_ds),
+            }
+        )
+        return {"s1": pred_s1}, {}, {}, {}
+
+    cells_am, _ = am_run.execute_automl_model_cells(
+        df_am,
+        "vertex_l2l",
+        cfg_am,
+        run_id="r3-am-run",
+        settings=settings_am,
+        fit_and_predict_fn=_stub_am,
+    )
+    by_uid = {c.ts_id: c for c in cells_am}
+    assert float(by_uid["s1"].predictions["yhat"].min()) >= 100.0
+    assert by_uid["s2"].status == "error"
+    assert len(set(roots)) == len(roots) == 3
+    src_am_exec = inspect.getsource(am_exec._execute_automl_fit_and_predict)
+    assert "settings.registry_dataset_id" in src_am_exec and "ds.delete(" in src_am_exec
+
+    # P1-G6-01..04 & P1-G6-12: SQL views & lock/PID-safe write_api singleton
+    v_comp = views_core.CORE_VIEW_BODIES["v_model_leaderboard_comparable"]
+    assert "WHERE y_true IS NOT NULL" in v_comp.split("holdout AS (")[1].split("refit AS (")[0]
+    assert "QUALIFY ROW_NUMBER()" in v_comp.split("refit AS (")[1].split("SELECT")[1]
+    assert (
+        "TIMESTAMP_SUB(h.created_at, INTERVAL 60 SECOND)"
+        in views_core.CORE_VIEW_BODIES["v_run_summary"]
+    )
+    assert (
+        views_core.CORE_VIEW_BODIES["v_model_leaderboard"].count("ANY_VALUE(fit_diagnostics)") <= 1
+    )
+    v_fa = views_diagnostics.DIAGNOSTIC_VIEW_BODIES["v_feature_attributions"]
+    assert (
+        "REGEXP_EXTRACT_ALL" not in v_fa
+        and "JSON_KEYS" in v_fa
+        and "ensemble_id" in v_fa.split("local_attrs AS (")[1]
+    )
+    src_wa = inspect.getsource(write_api.get_write_client)
+    assert "getpid" in src_wa and "lock" in src_wa.lower()

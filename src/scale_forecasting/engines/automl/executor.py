@@ -320,9 +320,11 @@ def _execute_automl_fit_and_predict(
     )
 
     safe_prefix = job_prefix.replace("-", "_").replace("@", "__")
-    train_table_id = f"{settings.project_id}.{settings.dataset_id}._sf_automl_train_{safe_prefix}"
-    infer_table_id = f"{settings.project_id}.{settings.dataset_id}._sf_automl_infer_{safe_prefix}"
+    staging_dataset = settings.registry_dataset_id
+    train_table_id = f"{settings.project_id}.{staging_dataset}._sf_automl_train_{safe_prefix}"
+    infer_table_id = f"{settings.project_id}.{staging_dataset}._sf_automl_infer_{safe_prefix}"
     temp_tables = [train_table_id, infer_table_id]
+    ds: Any = None
 
     try:
         infer_bq_uri = _stage_dataframe_to_bq(
@@ -441,7 +443,7 @@ def _execute_automl_fit_and_predict(
                 f"Model resource (artifacts: {artifacts_info})"
             )
 
-        bp_dest_prefix = f"bq://{settings.project_id}.{settings.dataset_id}"
+        bp_dest_prefix = f"bq://{settings.project_id}.{staging_dataset}"
         bp_job = _batch_predict_with_fallback(
             model_resource,
             job_display_name=f"sf-bp-{job_prefix}",
@@ -456,7 +458,7 @@ def _execute_automl_fit_and_predict(
         bq_out_table = getattr(output_info, "bigquery_output_table", "") or ""
         bq_out_dataset = (
             getattr(output_info, "bigquery_output_dataset", "")
-            or f"bq://{settings.project_id}.{settings.dataset_id}"
+            or f"bq://{settings.project_id}.{staging_dataset}"
         ).removeprefix("bq://")
         clean_dataset = bq_out_dataset.replace(":", ".")
         full_pred_table = f"{clean_dataset}.{bq_out_table}" if bq_out_table else ""
@@ -489,6 +491,11 @@ def _execute_automl_fit_and_predict(
         )
         return preds_by_s, exps_by_s, global_attrs_by_s, artifacts_info
     finally:
+        if ds is not None:
+            try:
+                ds.delete(sync=False)
+            except Exception as exc:  # noqa: BLE001 - best-effort cleanup of temp TimeSeriesDataset
+                _log.warning("Could not delete temporary Vertex TimeSeriesDataset: %s", exc)
         _drop_bq_tables(temp_tables, project_id=settings.project_id, bq_client=client)
 
 

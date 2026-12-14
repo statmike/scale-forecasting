@@ -8,6 +8,8 @@ writes big enough to be worth the Write API rather than a parameterized INSERT.
 
 from __future__ import annotations
 
+import os
+import threading
 import time
 from functools import cache
 from typing import Any
@@ -171,29 +173,29 @@ _WRITE_RETRY_ATTEMPTS = 5  # total attempts per append (1 initial + 4 retries)
 _WRITE_RETRY_BACKOFF_SECONDS = 2.0  # exponential base: 2, 4, 8, 16s
 
 
+_write_client_lock = threading.Lock()
 _write_client: Any = None
+_write_client_pid: int | None = None
 
 
 def get_write_client() -> Any:  # pragma: no cover - constructs a real gRPC client
-    """The process's `BigQueryWriteClient`, built on first use and reused after that.
+    """The process's `BigQueryWriteClient`, built lazily per PID under a thread lock.
 
-    **Lazy on purpose, and it must stay lazy.** A `BigQueryWriteClient` owns a gRPC channel with
-    background threads; PySpark forks its Python workers from a daemon process, and a channel
-    created before that fork is inherited broken — the child gets file descriptors whose threads
-    did not come with them. Building it at first *use* means it is always built inside the process
-    that will use it. That is also why this is a function and not a module-level constant: import
-    happens wherever the module is imported, which on Spark is the daemon.
-
-    Reuse matters at fan-out scale. Each bucket's `write_cells` was constructing a fresh client —
-    channel setup, credential resolution and all — so 62,500 buckets paid 62,500 client
-    constructions of pure setup on the critical path, to talk to the same endpoint every time.
+    **Lazy and PID-keyed on purpose.** A `BigQueryWriteClient` owns a gRPC channel with
+    background threads; PySpark or multiprocessing forks inherit broken file descriptors if a
+    channel is created before `fork()`. Keying the cache by `os.getpid()` inside a lock ensures
+    every process builds its own healthy gRPC channel thread-safely on first use while reusing it
+    across all buckets inside that process.
     """
-    global _write_client
-    if _write_client is None:
-        from google.cloud import bigquery_storage_v1
+    global _write_client, _write_client_pid
+    pid = os.getpid()
+    with _write_client_lock:
+        if _write_client is None or _write_client_pid != pid:
+            from google.cloud import bigquery_storage_v1
 
-        _write_client = bigquery_storage_v1.BigQueryWriteClient()
-    return _write_client
+            _write_client = bigquery_storage_v1.BigQueryWriteClient()
+            _write_client_pid = pid
+        return _write_client
 
 
 @cache
@@ -402,8 +404,8 @@ def _append_via_write_api(
     stream = f"{parent}/_default"  # default stream = at-least-once, no stream management
     batches = _chunk_rows(serialized)
 
-    def requests() -> Any:
-        for i, batch in enumerate(batches):
+    def requests(start_idx: int) -> Any:
+        for i, batch in enumerate(batches[start_idx:]):
             request = types.AppendRowsRequest()
             proto_data = types.AppendRowsRequest.ProtoData()
             if i == 0:
@@ -415,17 +417,19 @@ def _append_via_write_api(
             request.proto_rows = proto_data
             yield request
 
-    # Rebuild the request iterator per attempt: requests() is a generator *function*, so each call
-    # yields a fresh, complete iterator (a retry re-sends the whole append).
+    # Retry only uncommitted batches so transient mid-stream errors do not duplicate already-
+    # acknowledged sub-chunks (P1-G6-12).
+    committed_batches = 0
     for attempt in range(1, _WRITE_RETRY_ATTEMPTS + 1):
         try:
-            for response in write_client.append_rows(requests=requests()):
-                if response.error.code != 0:
-                    detail = "; ".join(
-                        f"row {re.index}: {re.message}"
-                        for re in getattr(response, "row_errors", [])
-                    )
-                    low_detail = detail.lower()
+            for response in write_client.append_rows(requests=requests(committed_batches)):
+                row_errors = list(getattr(response, "row_errors", []) or [])
+                error_obj = getattr(response, "error", None)
+                error_code = int(getattr(error_obj, "code", 0) or 0)
+                error_msg = str(getattr(error_obj, "message", "") or "")
+                if error_code != 0 or row_errors:
+                    detail = "; ".join(f"row {re.index}: {re.message}" for re in row_errors)
+                    low_detail = f"{error_msg} {detail}".lower()
                     if "outside the allowed bounds" in low_detail or "3650 days" in low_detail:
                         _log.info(
                             "Partition date on %s is outside Storage Write API [-3650d, +366d] "
@@ -438,10 +442,10 @@ def _append_via_write_api(
                         )
                         return
                     raise RegistryError(
-                        f"Storage Write API append to {table} failed: "
-                        f"{response.error.code} {response.error.message}"
+                        f"Storage Write API append to {table} failed: {error_code} {error_msg}"
                         + (f" [{detail}]" if detail else "")
                     )
+                committed_batches += 1
             return
         except GoogleAPICallError as exc:
             # Non-retryable API error (real bad schema/data) — same behavior as before the retry

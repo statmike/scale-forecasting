@@ -92,9 +92,9 @@ def test_run_summary_ledger_covers_the_headers_own_launch_and_skips_repairs() ->
     from scale_forecasting.registry.ids import REPAIR_SUFFIX
 
     stmt = render_create_views("d")["v_run_summary"]
-    # The summary row is the latest header's; its ledger is the jobs that launch wrote. A run
-    # resumed hours later must not be charged the idle time between its launches.
-    assert "WHERE j.created_at >= h.created_at" in stmt
+    # The summary row is the latest header's; its ledger is the jobs that launch wrote (with a 60s
+    # NTP clock-skew buffer so sibling jobs written slightly before header commit are not dropped).
+    assert "WHERE j.created_at >= TIMESTAMP_SUB(h.created_at, INTERVAL 60 SECOND)" in stmt
     # A repair is filed later under its own family token and writes no header, so it would
     # stretch the span to cover the gap. The suffix comes from registry.ids, not a literal.
     assert f"AND NOT ENDS_WITH(j.family, '{REPAIR_SUFFIX}')" in stmt
@@ -335,8 +335,9 @@ def test_the_comparable_leaderboard_joins_refit_modes_without_dropping_base_mode
     # LEFT, so a model whose metadata row never landed still ranks with a NULL label rather than
     # disappearing: the ranking is the product here, and the label is the annotation.
     assert "LEFT JOIN refit AS r" in stmt
-    # The label is joined in at the cell grain the metadata table actually has.
-    assert "  FROM `d.forecast_metadata`\n  WHERE fold_id IS NULL" in stmt
+    # The label is joined in at the deduplicated cell grain the metadata table actually has.
+    assert "FROM `d.forecast_metadata`\n    WHERE fold_id IS NULL" in stmt
+    assert "QUALIFY ROW_NUMBER()" in stmt.split("refit AS (", 1)[1]
 
 
 def test_views_snapshot() -> None:

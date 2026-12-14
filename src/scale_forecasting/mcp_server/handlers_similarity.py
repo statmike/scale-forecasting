@@ -24,6 +24,8 @@ _LOCAL_FILE_SUFFIXES: frozenset[str] = frozenset(
     {".csv", ".parquet", ".json", ".tsv", ".txt", ".xlsx", ".feather"}
 )
 _BQ_TABLE_REF_RE = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)?$")
+_BQ_TABLE_FQN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+$")
+_BQ_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _BQ_COL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,299}$")
 _PLAYGROUND_PRESETS: Mapping[str, Mapping[str, Any]] = MappingProxyType(
     {
@@ -77,6 +79,13 @@ def _load_bigquery_similarity_panel(
     from ..registry.tables import bigquery_client
     from ..settings import Settings
 
+    if not isinstance(table_ref, str) or not _BQ_TABLE_REF_RE.fullmatch(table_ref):
+        raise ConfigError(f"Invalid BigQuery table reference: {table_ref!r}")
+    if project_id is not None and (
+        not isinstance(project_id, str) or not _BQ_PROJECT_ID_RE.fullmatch(project_id)
+    ):
+        raise ConfigError(f"Invalid BigQuery project_id: {project_id!r}")
+
     parts = table_ref.split(".")
     eff_project: str | None
     if len(parts) == 3:
@@ -97,6 +106,11 @@ def _load_bigquery_similarity_panel(
         full_table = f"{eff_project}.{table_ref}"
     else:
         raise ConfigError(f"Invalid BigQuery table reference: {table_ref!r}")
+
+    if not _BQ_PROJECT_ID_RE.fullmatch(eff_project):
+        raise ConfigError(f"Invalid BigQuery project_id: {eff_project!r}")
+    if not _BQ_TABLE_FQN_RE.fullmatch(full_table):
+        raise ConfigError(f"Invalid fully qualified BigQuery table reference: {full_table!r}")
 
     select_cols: list[str] = []
     for col in (ts_id_col, date_col, target_col, *extra_cols):

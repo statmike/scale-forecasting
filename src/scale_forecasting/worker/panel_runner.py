@@ -34,6 +34,7 @@ from ..features import (
     should_stamp_variant_diagnostics,
     variant_diagnostics_for,
 )
+from ..features.target_hygiene import clean_training_target, fill_target_series
 from ..hardware import visible_device
 from ..metrics import METRIC_NAMES
 from ..models import base_model_name, get_model
@@ -147,11 +148,22 @@ def run_panel(
             target_col=target_col,
         )
         supersession_chains = dict(panel.attrs.get("supersession_chains") or {})
+    raw_grid_frames: dict[str, pd.DataFrame] = {}
     series_frames: dict[str, pd.DataFrame] = {}
     for raw_uid, sub in panel.groupby(id_col, sort=True):
-        reg_sub = regularize_series_grid(sub, cfg).sort_values(date_col).reset_index(drop=True)
-        reg_sub.attrs = {}
-        series_frames[str(raw_uid)] = reg_sub
+        raw_sub = (
+            regularize_series_grid(sub, cfg, fill_target=False)
+            .sort_values(date_col)
+            .reset_index(drop=True)
+        )
+        raw_sub.attrs = {}
+        raw_grid_frames[str(raw_uid)] = raw_sub
+        filled_sub = raw_sub.copy()
+        if target_col in filled_sub.columns:
+            filled_sub[target_col] = fill_target_series(
+                filled_sub[target_col], cfg.data.grid_policy
+            )
+        series_frames[str(raw_uid)] = filled_sub
     future_frames: dict[str, pd.DataFrame] = {}
     if future_df is not None and not future_df.empty and id_col in future_df.columns:
         for raw_uid, f_sub in future_df.groupby(id_col, sort=False):
@@ -291,9 +303,13 @@ def run_panel(
         first_val_by_uid: dict[str, date | None] = dict.fromkeys(uids, None)
         last_val_by_uid: dict[str, date | None] = dict.fromkeys(uids, None)
 
+        eff_qs = cfg.output.effective_quantiles
+
         if model_cfg.backtest.enabled:
             try:
-                folds_by_uid = {uid: make_folds(len(series_frames[uid]), model_cfg) for uid in uids}
+                folds_by_uid = {
+                    uid: make_folds(len(raw_grid_frames[uid]), model_cfg) for uid in uids
+                }
                 folds_by_uid_id = {u: {f.fold_id: f for f in fl} for u, fl in folds_by_uid.items()}
                 all_fold_ids = sorted({fid for fmap in folds_by_uid_id.values() for fid in fmap})
                 oof_chunks_by_uid: dict[str, list[pd.DataFrame]] = {u: [] for u in uids}
@@ -306,20 +322,28 @@ def run_panel(
                     active_uids = [u for u in uids if fold_id in folds_by_uid_id[u]]
                     if not active_uids:
                         continue
+
+                    fold_train_slices: dict[str, pd.DataFrame] = {}
+                    for uid in active_uids:
+                        fold = folds_by_uid_id[uid][fold_id]
+                        train_slice = (
+                            raw_grid_frames[uid].iloc[fold.train_start : fold.train_end].copy()
+                        )
+                        if target_col in train_slice.columns:
+                            train_slice[target_col] = fill_target_series(
+                                train_slice[target_col], model_cfg.data.grid_policy
+                            )
+                        fold_train_slices[uid] = train_slice
+
                     fold_cluster_int: dict[str, int] = {}
                     fold_sim_med: dict[str, float] = {}
-                    if model_cfg.features.similarity_cluster_feature:
+                    fold_clusters_uids: dict[str, list[str]] = {"__all__": list(active_uids)}
+                    if is_similarity_global or model_cfg.features.similarity_cluster_feature:
                         from ..similarity import cluster_by_similarity_df
 
-                        fold_train_frames = [
-                            series_frames[u].iloc[
-                                folds_by_uid_id[u][fold_id].train_start : folds_by_uid_id[u][
-                                    fold_id
-                                ].train_end
-                            ]
-                            for u in active_uids
-                        ]
-                        fold_panel = pd.concat(fold_train_frames, ignore_index=True)
+                        fold_panel = pd.concat(
+                            [fold_train_slices[u] for u in active_uids], ignore_index=True
+                        )
                         fold_clusters = cluster_by_similarity_df(
                             fold_panel,
                             cfg=model_cfg,
@@ -330,23 +354,34 @@ def run_panel(
                             date_col=date_col,
                             target_col=target_col,
                         )
+                        if is_similarity_global:
+                            fold_clusters_uids = {}
+                        assigned_fold_uids: set[str] = set()
                         for _, frow in fold_clusters.iterrows():
                             fu = str(frow["ts_id"])
+                            cid = str(frow["similarity_cluster_id"])
                             fold_cluster_int[fu] = int(frow.get("cluster_int_id", 0))
                             fold_sim_med[fu] = float(frow.get("similarity_to_medoid", 1.0))
+                            if is_similarity_global and fu in fold_train_slices:
+                                fold_clusters_uids.setdefault(cid, []).append(fu)
+                                assigned_fold_uids.add(fu)
+                        if is_similarity_global:
+                            for fu in active_uids:
+                                if fu not in assigned_fold_uids:
+                                    fold_clusters_uids.setdefault("cluster_0", []).append(fu)
 
                     fold_series_map: dict[str, tuple[pd.Series, pd.DataFrame | None]] = {}
                     fold_futr_map: dict[str, pd.DataFrame | None] = {}
                     fold_lams: dict[str, float | None] = {}
                     for uid in active_uids:
                         fold = folds_by_uid_id[uid][fold_id]
-                        sub = series_frames[uid]
-                        train_slice = sub.iloc[fold.train_start : fold.train_end]
+                        sub_raw = raw_grid_frames[uid]
+                        train_slice = fold_train_slices[uid]
                         if model_cfg.features.similarity_cluster_feature:
                             train_slice = train_slice.copy()
                             train_slice["similarity_cluster_id"] = fold_cluster_int.get(uid, 0)
                             train_slice["similarity_to_medoid"] = fold_sim_med.get(uid, 1.0)
-                        val_future = sub.iloc[fold.train_end : fold.val_end]
+                        val_future = sub_raw.iloc[fold.train_end : fold.val_end]
                         if model_cfg.features.past_covariates:
                             val_future = val_future.drop(
                                 columns=[
@@ -355,8 +390,24 @@ def run_panel(
                                     if c in val_future.columns
                                 ]
                             )
+                        train_target = _target(train_slice, model_cfg)
+                        if (
+                            model_cfg.features.censored_col
+                            or model_cfg.features.outlier_policy != "none"
+                        ):
+                            train_target, _ = clean_training_target(
+                                train_target, train_slice, model_cfg
+                            )
+                        fold_lam = fit_transform_lambda(
+                            train_target,
+                            model_cfg.features.transform,
+                            simplex_sum=model_cfg.features.simplex_sum,
+                        )
                         y_tr, X_tr = build_features(
-                            train_slice, model_cfg, lams[uid], model_cls.lags_covariates_internally
+                            train_slice,
+                            model_cfg,
+                            fold_lam,
+                            model_cls.lags_covariates_internally,
                         )
                         fold_series_map[uid] = (y_tr, X_tr)
                         fold_futr_map[uid] = build_future_features(
@@ -366,11 +417,11 @@ def run_panel(
                             horizon=gap + bt_h,
                             future_covariates_df=val_future,
                         )
-                        fold_lams[uid] = lams[uid]
+                        fold_lams[uid] = fold_lam
                         train_rows_total += len(y_tr)
 
                     preds_map: dict[str, pd.DataFrame] = {}
-                    for _cid, c_uids in sorted(clusters_uids.items()):
+                    for _cid, c_uids in sorted(fold_clusters_uids.items()):
                         c_active = [u for u in c_uids if u in fold_series_map]
                         if not c_active:
                             continue
@@ -388,15 +439,15 @@ def run_panel(
                         c_preds = fold_model.predict_panel(
                             gap + bt_h,
                             {u: fold_futr_map[u] for u in c_active},
+                            quantiles=eff_qs,
                             transform_lambdas={u: fold_lams[u] for u in c_active},
                         )
                         preds_map.update(c_preds)
 
                     for uid in active_uids:
                         fold = folds_by_uid_id[uid][fold_id]
-                        sub = series_frames[uid]
-                        train_slice = sub.iloc[fold.train_start : fold.train_end]
-                        val_slice = sub.iloc[fold.val_start : fold.val_end]
+                        train_slice = fold_train_slices[uid]
+                        val_slice = raw_grid_frames[uid].iloc[fold.val_start : fold.val_end]
                         pred = preds_map[uid].iloc[gap:].reset_index(drop=True)
                         y_train_raw = train_slice[target_col].to_numpy(dtype=float)
                         y_val = val_slice[target_col].to_numpy(dtype=float)
@@ -407,7 +458,7 @@ def run_panel(
                         )
                         lower = pred["yhat_lower"].to_numpy(dtype=float)
                         upper = pred["yhat_upper"].to_numpy(dtype=float)
-                        cutoff = pd.Timestamp(train_slice[date_col].iloc[-1]).normalize()
+                        cutoff = pd.Timestamp(train_slice[date_col].iloc[-1])
                         fold_oof = pd.DataFrame(
                             {
                                 "ds": pd.to_datetime(val_slice[date_col]).to_numpy(),
@@ -426,7 +477,10 @@ def run_panel(
                         )
                         if has_output_constraints(model_cfg.output):
                             fold_oof = apply_output_constraints(
-                                fold_oof, model_cfg.output, bounds_df=val_slice
+                                fold_oof,
+                                model_cfg.output,
+                                bounds_df=val_slice,
+                                date_col=model_cfg.data.date_col,
                             )
                             yhat = fold_oof["yhat"].to_numpy(dtype=float)
                             lower = fold_oof["yhat_lower"].to_numpy(dtype=float)
@@ -488,7 +542,6 @@ def run_panel(
             )
             train_rows_total += len(y_full)
 
-        eff_qs = cfg.output.effective_quantiles
         raw_preds_map: dict[str, pd.DataFrame] = {}
         models_by_uid: dict[str, BaseModel] = {}
         first_model: BaseModel | None = None
@@ -540,6 +593,7 @@ def run_panel(
             donor_pool_panel = build_cold_start_donor_pool(panel, model_cfg)
 
         results: list[CellResult] = []
+        serialized_model_ids: set[int] = set()
         for idx, uid in enumerate(uids):
             uid_model = models_by_uid.get(uid, model)
             oof = oof_by_uid[uid]
@@ -615,7 +669,7 @@ def run_panel(
                 predictions = apply_output_constraints(
                     predictions,
                     cfg.output,
-                    bounds_df=(fut_df, series_frames[uid]),
+                    bounds_df=(future_frames.get(uid), fut_df, series_frames[uid]),
                     date_col=cfg.data.date_col,
                 )
             arm_comparison = (
@@ -631,7 +685,9 @@ def run_panel(
             )
 
             artifact_bytes: bytes | None = None
-            if cfg.compute.persist_models and idx == 0:
+            model_obj_id = id(uid_model)
+            if cfg.compute.persist_models and model_obj_id not in serialized_model_ids:
+                serialized_model_ids.add(model_obj_id)
                 try:
                     artifact_bytes = uid_model.serialize()
                 except Exception as e:  # noqa: BLE001

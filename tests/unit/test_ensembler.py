@@ -205,11 +205,16 @@ def test_learned_with_empty_oof_is_rejected() -> None:
         fit_learned(empty, cfg)
 
 
-def test_learned_missing_a_base_model_is_rejected() -> None:
+def test_learned_missing_single_base_model_falls_back_to_survivors() -> None:
     cfg = _cfg(["nnls"])
     partial = _oof(["theta", "sarimax"])  # xgboost absent from OOF
-    with pytest.raises(ConfigError, match="missing base models"):
-        fit_learned(partial, cfg)
+    weights, _arts, _basis = fit_learned(partial, cfg)
+    assert set(weights["nnls"]) == {"theta", "sarimax"}
+
+    # Missing ALL configured base models still raises ConfigError.
+    unrelated = _oof(["naive_mean"])
+    with pytest.raises(ConfigError, match="missing all base models"):
+        fit_learned(unrelated, cfg)
 
 
 # --- the newest fold is never fit on ------------------------------------------

@@ -137,10 +137,11 @@ def calibrate_ensemble_predictions(
     target_qs = cfg.output.effective_quantiles
     lo_q, hi_q = target_qs[0], target_qs[-1]
     emit_quantiles = cfg.output.quantiles is not None or (had_quantiles_col and len(df) <= 50_000)
+    use_aci = cfg.output.calibration_method in ("aci", "aci_normalized")
 
-    # Fast array-indexed path when no custom per-row quantile JSON or cost-weighted target quantile
-    # is needed (avoiding 2 * n_cells DataFrame allocations on 100k-series panels).
-    if not emit_quantiles and not need_q_or_cost:
+    # Fast array-indexed path when static conformal calibration is used and no custom per-row
+    # quantile JSON or cost-weighted target quantile is needed.
+    if not emit_quantiles and not need_q_or_cost and not use_aci:
         if need_constraints and "yhat_raw" not in df.columns:
             df["yhat_raw"] = df["yhat"].to_numpy(dtype=float)
         if need_cal:
@@ -235,7 +236,13 @@ def calibrate_ensemble_predictions(
             if need_cal:
                 oof_slice = oof_by_cell.get((str(tid), str(mtype)))
                 if oof_slice is not None and not oof_slice.empty:
-                    cal = calibrate_from_oof(oof_slice, target_qs, residual_column="yhat")
+                    cal = calibrate_from_oof(
+                        oof_slice,
+                        target_qs,
+                        residual_column="yhat",
+                        method=cfg.output.calibration_method,
+                        aci_gamma=cfg.output.aci_gamma,
+                    )
                     if cal is not None:
                         calibrated_this_cell = True
                         yhat_vals = cell_df["yhat"].to_numpy(dtype=float)

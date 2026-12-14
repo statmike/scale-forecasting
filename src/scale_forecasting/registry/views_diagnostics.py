@@ -359,11 +359,12 @@ WITH meta_deduped AS (
     run_id,
     ts_id,
     model_type,
-    TO_JSON_STRING(JSON_QUERY(fit_diagnostics, '$.feature_attributions')) AS attr_json
+    IFNULL(ensemble_id, '') AS ensemble_key,
+    JSON_QUERY(fit_diagnostics, '$.feature_attributions') AS attr_json
   FROM `{d}.forecast_metadata`
   WHERE fold_id IS NULL
   QUALIFY ROW_NUMBER() OVER (
-    PARTITION BY run_id, ts_id, model_type, fold_id, ensemble_id
+    PARTITION BY run_id, ts_id, model_type, fold_id, IFNULL(ensemble_id, '')
     ORDER BY created_at DESC NULLS LAST
   ) = 1
 ),
@@ -372,18 +373,14 @@ global_attrs AS (
     m.run_id,
     m.ts_id,
     m.model_type,
+    m.ensemble_key,
     'global_fit' AS attribution_scope,
-    REGEXP_EXTRACT(kv, r'^"([^"]+)"') AS feature_name,
-    SAFE_CAST(REGEXP_EXTRACT(kv, r':\\s*(.+)$') AS FLOAT64) AS mean_attribution,
-    ABS(SAFE_CAST(REGEXP_EXTRACT(kv, r':\\s*(.+)$') AS FLOAT64)) AS mean_abs_attribution,
+    feature_name,
+    LAX_FLOAT64(m.attr_json[feature_name]) AS mean_attribution,
+    ABS(LAX_FLOAT64(m.attr_json[feature_name])) AS mean_abs_attribution,
     CAST(NULL AS INT64) AS n_horizon_steps
   FROM meta_deduped AS m,
-  UNNEST(
-    REGEXP_EXTRACT_ALL(
-      m.attr_json,
-      r'"[^"]+"\\s*:\\s*-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?'
-    )
-  ) AS kv
+  UNNEST(JSON_KEYS(m.attr_json, max_depth => 1)) AS feature_name
   WHERE m.attr_json IS NOT NULL
 ),
 pred_deduped AS (
@@ -391,11 +388,12 @@ pred_deduped AS (
     run_id,
     ts_id,
     model_type,
+    ensemble_id,
     forecast_date,
-    TO_JSON_STRING(JSON_QUERY(explanations, '$.attributions')) AS attr_json
+    JSON_QUERY(explanations, '$.attributions') AS attr_json
   FROM `{d}.forecast_predictions`
   QUALIFY ROW_NUMBER() OVER (
-    PARTITION BY run_id, ts_id, model_type, forecast_date, ensemble_id
+    PARTITION BY run_id, ts_id, model_type, forecast_date, IFNULL(ensemble_id, '')
     ORDER BY created_at DESC NULLS LAST
   ) = 1
 ),
@@ -404,15 +402,11 @@ local_unpacked AS (
     p.run_id,
     p.ts_id,
     p.model_type,
-    REGEXP_EXTRACT(kv, r'^"([^"]+)"') AS feature_name,
-    SAFE_CAST(REGEXP_EXTRACT(kv, r':\\s*(.+)$') AS FLOAT64) AS attr_val
+    p.ensemble_id,
+    feature_name,
+    LAX_FLOAT64(p.attr_json[feature_name]) AS attr_val
   FROM pred_deduped AS p,
-  UNNEST(
-    REGEXP_EXTRACT_ALL(
-      p.attr_json,
-      r'"[^"]+"\\s*:\\s*-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?'
-    )
-  ) AS kv
+  UNNEST(JSON_KEYS(p.attr_json, max_depth => 1)) AS feature_name
   WHERE p.attr_json IS NOT NULL
 ),
 local_attrs AS (
@@ -420,6 +414,7 @@ local_attrs AS (
     run_id,
     ts_id,
     model_type,
+    IFNULL(ensemble_id, '') AS ensemble_key,
     'horizon_local' AS attribution_scope,
     feature_name,
     AVG(attr_val) AS mean_attribution,
@@ -427,7 +422,7 @@ local_attrs AS (
     COUNT(*) AS n_horizon_steps
   FROM local_unpacked
   WHERE feature_name IS NOT NULL AND attr_val IS NOT NULL
-  GROUP BY run_id, ts_id, model_type, feature_name
+  GROUP BY run_id, ts_id, model_type, IFNULL(ensemble_id, ''), feature_name
 ),
 combined AS (
   SELECT * FROM global_attrs WHERE feature_name IS NOT NULL AND mean_attribution IS NOT NULL

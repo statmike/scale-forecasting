@@ -95,6 +95,7 @@ def _run_single_series_aci(
     horizon_delay: bool,
     ts_id_col: str,
     date_col: str,
+    quantiles: Sequence[float] = DEFAULT_QUANTILES,
 ) -> tuple[pd.DataFrame, AciCalibrationState]:
     """Run leak-free online ACI on a single `(ts_id, model_type)` slice ordered chronologically."""
     df = sub_df.copy()
@@ -393,11 +394,61 @@ def _run_single_series_aci(
 
     valid_res = signed_resids[np.isfinite(signed_resids)]
     terminal_scale_mult = _normal_quantile_ratio(terminal_alpha, alpha_target) * terminal_vol_scale
+    scale_mult_clamped = float(np.clip(terminal_scale_mult, 0.35, 15.0))
     q80_flat = (
         float(np.quantile(np.abs(valid_res), target_cov)) * terminal_scale_mult
         if valid_res.size > 0
         else float(np.mean(aci_width) * 0.5)
     )
+    q_seq = tuple(sorted({round(float(q), 6) for q in quantiles} | {0.1, 0.5, 0.9}))
+    if valid_res.size > 0:
+        ordered_all = np.sort(valid_res)
+        base_pooled = StepCalibration(
+            quantiles={float(q): empirical_quantile(ordered_all, float(q)) for q in q_seq},
+            mean=float(np.mean(valid_res)),
+            n=int(ordered_all.size),
+        )
+        scaled_pooled = _scale_step_calibration(base_pooled, scale_mult_clamped, q_seq)
+        q_offsets_flat = {float(q): round(float(v), 6) for q, v in scaled_pooled.quantiles.items()}
+    else:
+        z_ref = max(float(norm.ppf(1.0 - 0.5 * alpha_target)), 0.05)
+        raw_fallback = {
+            float(q): round(
+                float(q80_flat * float(norm.ppf(np.clip(q, 1e-4, 1.0 - 1e-4))) / z_ref), 6
+            )
+            for q in q_seq
+        }
+        q_offsets_flat = rearrange_monotone_quantiles(raw_fallback)
+
+    q80_per_step: dict[int, float] = {}
+    q_offsets_per_step: dict[int, dict[float, float]] = {}
+    finite_mask = np.isfinite(signed_resids) & np.isfinite(h_steps)
+    if bool(np.any(finite_mask)):
+        valid_r_steps = signed_resids[finite_mask]
+        valid_h_steps = h_steps[finite_mask].astype(int)
+        unique_steps = [int(s) for s in np.unique(valid_h_steps)]
+        grouped_steps = {s: valid_r_steps[valid_h_steps == s] for s in unique_steps}
+        for step in unique_steps:
+            sample = window_residuals(grouped_steps, step, unique_steps)
+            if sample.size > 0:
+                ord_s = np.sort(sample)
+                base_s = StepCalibration(
+                    quantiles={float(q): empirical_quantile(ord_s, float(q)) for q in q_seq},
+                    mean=float(np.mean(sample)),
+                    n=int(ord_s.size),
+                )
+                scaled_s = _scale_step_calibration(base_s, scale_mult_clamped, q_seq)
+                q_offsets_per_step[step] = {
+                    float(q): round(float(v), 6) for q, v in scaled_s.quantiles.items()
+                }
+                q80_per_step[step] = round(
+                    float(np.quantile(np.abs(sample), target_cov)) * terminal_scale_mult, 6
+                )
+    if not q80_per_step:
+        q80_per_step = {1: round(q80_flat, 6)}
+    if not q_offsets_per_step:
+        q_offsets_per_step = {1: dict(q_offsets_flat)}
+
     finite_static_cov = static_cov_point[np.isfinite(static_cov_point)]
     finite_aci_cov = aci_cov_point[np.isfinite(aci_cov_point)]
     emp_cov_split = (
@@ -420,10 +471,10 @@ def _run_single_series_aci(
         drift_detected=bool(np.any(drift_flags)),
         alpha_trajectory=tuple(round(float(x), 6) for x in alpha_traj),
         err_trajectory=tuple(int(x) for x in err_traj if math.isfinite(x)),
-        q80_per_step={1: round(q80_flat, 6)},
+        q80_per_step=q80_per_step,
         q80_flat=round(q80_flat, 6),
-        quantile_offsets_per_step={},
-        quantile_offsets_flat={},
+        quantile_offsets_per_step=q_offsets_per_step,
+        quantile_offsets_flat=q_offsets_flat,
     )
     return out_df, state
 
@@ -626,6 +677,7 @@ def calibrate_aci_from_oof(
         horizon_delay=True,
         ts_id_col="ts_id" if "ts_id" in oof_for_aci.columns else "fold_id",
         date_col="ds" if "ds" in oof_for_aci.columns else "cutoff_date",
+        quantiles=quantiles,
     )
 
     # Compute effective scale multiplier from terminal_alpha and volatility_scale

@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 
 from ..features import build_features
-from ..metrics import compute_metrics, loss_of
+from ..metrics import METRIC_NAMES, compute_metrics, loss_of
 from ..seasonality import seasonal_period
 from ..transforms import invert_transform
 from .geometry import (
@@ -554,7 +554,7 @@ def backtest_cell(
         val_uncensored = np.ones(fold.val_size, dtype=bool)
         if cens_full is not None:
             vc = cens_full[fold.val_start : fold.val_end]
-            if vc.any() and (~vc).any():
+            if vc.any():
                 val_uncensored = ~vc
 
         y_true_oof = np.where(val_uncensored, y_true, np.nan)
@@ -599,43 +599,58 @@ def backtest_cell(
             yhat_stale = fold_oof["yhat_stale"].to_numpy(dtype=float)
 
         oof_parts.append(fold_oof)
-        fold_metrics.append(
-            {
-                **compute_metrics(
-                    y_true[val_uncensored],
-                    yhat[val_uncensored],
-                    y_train=y_train_orig,
-                    lower=lower[val_uncensored],
-                    upper=upper[val_uncensored],
-                    seasonal_period=seasonal_period(cfg.data.freq),
-                ),
-                # Which fold this panel belongs to, so a caller can hold the newest one out of a
-                # fit (`holdout_fold_id`). The list is in fold order and a survivor keeps its
-                # original id, so position would *usually* work and would be wrong exactly when a
-                # series is short — the case the invariant is most delicate on. `rollup_metrics`
-                # walks `METRIC_NAMES`, so this extra key is carried, never averaged.
-                "fold_id": fold.fold_id,
-            }
-        )
+        if val_uncensored.any():
+            fold_panel_metrics = compute_metrics(
+                y_true[val_uncensored],
+                yhat[val_uncensored],
+                y_train=y_train_orig,
+                lower=lower[val_uncensored],
+                upper=upper[val_uncensored],
+                seasonal_period=seasonal_period(cfg.data.freq),
+            )
+        else:
+            fold_panel_metrics = {name: float("nan") for name in METRIC_NAMES}
+        fold_metrics.append({**fold_panel_metrics, "fold_id": fold.fold_id})
         if blind_pred is not None:
             # Scored on the same dates, the same actuals and the same training window as the
             # primary arm, so the difference between the two panels is the staleness and nothing
             # else. Kept out of `fold_metrics` — see the note in this function's docstring.
-            stale_lower = blind_pred["yhat_lower"].to_numpy()[: fold.val_size]
-            stale_upper = blind_pred["yhat_upper"].to_numpy()[: fold.val_size]
-            stale_metrics.append(
-                compute_metrics(
-                    y_true[val_uncensored],
-                    yhat_stale[val_uncensored],
-                    y_train=y_train_orig,
-                    # Its own bounds, not the primary arm's — an interval that widens as the model
-                    # goes stale is part of what the control arm has to say, and borrowing the
-                    # fresh arm's band would score `coverage` against the wrong interval.
-                    lower=stale_lower[val_uncensored],
-                    upper=stale_upper[val_uncensored],
-                    seasonal_period=seasonal_period(cfg.data.freq),
-                )
+            stale_frame = pd.DataFrame(
+                {
+                    "ds": pd.DatetimeIndex(val_dates).as_unit("ns"),
+                    "yhat": yhat_stale,
+                    "yhat_lower": blind_pred["yhat_lower"].to_numpy()[: fold.val_size],
+                    "yhat_upper": blind_pred["yhat_upper"].to_numpy()[: fold.val_size],
+                }
             )
+            if has_output_constraints(cfg.output):
+                val_bounds = reg_series.iloc[fold.val_start : fold.val_end]
+                stale_frame = apply_output_constraints(
+                    stale_frame,
+                    cfg.output,
+                    bounds_df=val_bounds,
+                    date_col=cfg.data.date_col,
+                )
+            stale_yhat = stale_frame["yhat"].to_numpy(dtype=float)
+            stale_lower = stale_frame["yhat_lower"].to_numpy(dtype=float)
+            stale_upper = stale_frame["yhat_upper"].to_numpy(dtype=float)
+            if val_uncensored.any():
+                stale_metrics.append(
+                    compute_metrics(
+                        y_true[val_uncensored],
+                        stale_yhat[val_uncensored],
+                        y_train=y_train_orig,
+                        # Its own bounds, not the primary arm's — an interval that widens as the
+                        # model goes stale is part of what the control arm has to say, and
+                        # borrowing the fresh arm's band would score `coverage` against the wrong
+                        # interval.
+                        lower=stale_lower[val_uncensored],
+                        upper=stale_upper[val_uncensored],
+                        seasonal_period=seasonal_period(cfg.data.freq),
+                    )
+                )
+            else:
+                stale_metrics.append({name: float("nan") for name in METRIC_NAMES})
 
     oof = (
         pd.concat(oof_parts, ignore_index=True)

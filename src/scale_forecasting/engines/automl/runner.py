@@ -15,7 +15,15 @@ from ...backtest import (
     make_folds,
     resolve_geometry,
 )
-from ...calibration import apply_calibration, calibrate_from_oof, compare_arms, resolve_arm
+from ...calibration import (
+    apply_calibration,
+    apply_output_constraints,
+    apply_quantile_and_cost_rules,
+    calibrate_from_oof,
+    compare_arms,
+    has_output_constraints,
+    resolve_arm,
+)
 from ...config import corrected_arm_for
 from ...features import (
     effective_config_for_model,
@@ -93,6 +101,15 @@ def execute_automl_model_cells(
     series_groups: dict[str, pd.DataFrame] = {
         str(tid): grp.reset_index(drop=True) for tid, grp in df.groupby(ts_id_col, sort=False)
     }
+    future_groups: dict[str, pd.DataFrame] = {}
+    if future_df is not None and not future_df.empty and ts_id_col in future_df.columns:
+        fdf = future_df.copy()
+        fdf[ts_id_col] = fdf[ts_id_col].astype(str)
+        fdf[date_col] = pd.to_datetime(fdf[date_col]).dt.tz_localize(None)
+        for tid, fgrp in fdf.groupby(ts_id_col, sort=False):
+            future_groups[str(tid)] = fgrp.sort_values(date_col, kind="mergesort").reset_index(
+                drop=True
+            )
     uids = sorted(series_groups.keys())
 
     authored = dict(cfg.model_params.get(model_type, {}))
@@ -126,6 +143,7 @@ def execute_automl_model_cells(
         service_account=default_sa,
         subnetwork_uri=default_subnet,
         prior_tuning_uri=prior_tuning_uri,
+        root_subdir="full",
     )
 
     oof_by_uid: dict[str, pd.DataFrame | None] = dict.fromkeys(uids, None)
@@ -178,6 +196,7 @@ def execute_automl_model_cells(
                 service_account=default_sa,
                 subnetwork_uri=default_subnet,
                 prior_tuning_uri=prior_tuning_uri,
+                root_subdir=f"fold_{fold_idx + 1}",
             )
             fold_train = prepare_training_panel(
                 active_df, eff_cfg, horizon=bt_horizon, train_end_by_series=train_end_map
@@ -227,6 +246,30 @@ def execute_automl_model_cells(
                 yhat = yhat_raw if cfg.output.point_forecast == "raw" else yhat_adjusted
                 lower = merged["yhat_lower"].to_numpy(dtype=float)
                 upper = merged["yhat_upper"].to_numpy(dtype=float)
+                cutoff = pd.Timestamp(train_end_map[uid])
+                fold_oof = pd.DataFrame(
+                    {
+                        "ds": pd.to_datetime(merged["ds"]).to_numpy(),
+                        "fold_id": f.fold_id,
+                        "y_true": y_val,
+                        "yhat": yhat,
+                        "yhat_raw": yhat_raw,
+                        "yhat_adjusted": yhat_adjusted,
+                        "yhat_lower": lower,
+                        "yhat_upper": upper,
+                        "cutoff_date": cutoff,
+                        "horizon_step": np.arange(1, len(y_val) + 1),
+                        "yhat_stale": np.full(len(y_val), np.nan),
+                    },
+                    columns=list(OOF_COLUMNS),
+                )
+                if has_output_constraints(cfg.output):
+                    fold_oof = apply_output_constraints(
+                        fold_oof, cfg.output, bounds_df=val_slice, date_col=date_col
+                    )
+                    yhat = fold_oof["yhat"].to_numpy(dtype=float)
+                    lower = fold_oof["yhat_lower"].to_numpy(dtype=float)
+                    upper = fold_oof["yhat_upper"].to_numpy(dtype=float)
                 fmetrics_by_uid[uid].append(
                     compute_metrics(
                         y_val,
@@ -237,25 +280,7 @@ def execute_automl_model_cells(
                         seasonal_period=m_period,
                     )
                 )
-                cutoff = pd.Timestamp(train_end_map[uid]).normalize()
-                oof_chunks_by_uid[uid].append(
-                    pd.DataFrame(
-                        {
-                            "ds": pd.to_datetime(merged["ds"]).to_numpy(),
-                            "fold_id": f.fold_id,
-                            "y_true": y_val,
-                            "yhat": yhat,
-                            "yhat_raw": yhat_raw,
-                            "yhat_adjusted": yhat_adjusted,
-                            "yhat_lower": lower,
-                            "yhat_upper": upper,
-                            "cutoff_date": cutoff,
-                            "horizon_step": np.arange(1, len(y_val) + 1),
-                            "yhat_stale": np.full(len(y_val), np.nan),
-                        },
-                        columns=list(OOF_COLUMNS),
-                    )
-                )
+                oof_chunks_by_uid[uid].append(fold_oof)
 
         for uid in uids:
             sub = series_groups[uid]
@@ -287,6 +312,7 @@ def execute_automl_model_cells(
             service_account=default_sa,
             subnetwork_uri=default_subnet,
             prior_tuning_uri=prior_tuning_uri,
+            root_subdir="full",
         )
 
     final_train = prepare_training_panel(df, eff_cfg, horizon=cfg.data.horizon)
@@ -336,15 +362,17 @@ def execute_automl_model_cells(
     metric = cfg.backtest.decision_metric
     corrected = corrected_arm_for(metric)
 
+    eff_qs = cfg.output.effective_quantiles or DEFAULT_QUANTILES
     results: list[CellResult] = []
     for idx, uid in enumerate(uids):
         s_df = series_groups[uid]
-        raw_pred = preds_by_s.get(uid)
-        if raw_pred is None or raw_pred.empty:
+        raw_pred_opt = preds_by_s.get(uid)
+        series_missing = raw_pred_opt is None or raw_pred_opt.empty
+        if raw_pred_opt is None or raw_pred_opt.empty:
             fut_dates = _future_dates(
                 pd.Timestamp(s_df[date_col].iloc[-1]), cfg.data.horizon, cfg.data.freq
             )
-            raw_pred = pd.DataFrame(
+            raw_pred: pd.DataFrame = pd.DataFrame(
                 {
                     "ds": fut_dates,
                     "yhat": np.nan,
@@ -355,6 +383,8 @@ def execute_automl_model_cells(
                 },
                 columns=list(PREDICTION_COLUMNS),
             )
+        else:
+            raw_pred = raw_pred_opt
 
         oof = oof_by_uid[uid]
         uid_y_train = (
@@ -374,7 +404,7 @@ def execute_automl_model_cells(
         cal = (
             calibrate_from_oof(
                 oof,
-                DEFAULT_QUANTILES,
+                eff_qs,
                 method=cfg.output.calibration_method,
                 aci_gamma=cfg.output.aci_gamma,
             )
@@ -382,6 +412,25 @@ def execute_automl_model_cells(
             else None
         )
         calibrated, interval_calibration = apply_calibration(raw_pred, cal, arm)
+        if not series_missing:
+            calibrated, arm_override = apply_quantile_and_cost_rules(calibrated, cfg.output)
+            if arm_override is not None:
+                arm = arm_override
+                arm_decision = "configured"
+            if has_output_constraints(cfg.output):
+                calibrated = apply_output_constraints(
+                    calibrated,
+                    cfg.output,
+                    bounds_df=(future_groups.get(uid), s_df),
+                    date_col=date_col,
+                )
+        cell_status = "error" if series_missing else "ok"
+        cell_error = (
+            f"Vertex AutoML BatchPredictionJob returned no predictions for series {uid!r}"
+            if series_missing
+            else None
+        )
+        cell_error_class = "engine" if series_missing else None
         arm_comparison = (
             compare_arms(
                 oof,
@@ -412,8 +461,9 @@ def execute_automl_model_cells(
                 model_type=model_type,
                 compute_engine="vertex_automl",
                 model_hash=make_model_hash(run_id, uid, model_type, cfg),
-                status="ok",
-                error=None,
+                status=cell_status,
+                error=cell_error,
+                error_class=cell_error_class,
                 predictions=calibrated,
                 oof=oof,
                 metrics=metrics_by_uid[uid],

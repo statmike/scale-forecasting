@@ -79,9 +79,18 @@ def score_features_ridge(
             eff_h = min(h, max(2, n // 4))
             y_tr = y_all[:-eff_h]
             y_val = true_val_by_id.get(str(tid_k), y_all[-eff_h:])
+            if len(y_tr) == 0:
+                continue
+            n_tr = len(y_tr)
+            y_mean = float(np.mean(y_tr))
+            period = min(7, max(1, n_tr))
+            seasonal_anchor = np.array(
+                [y_tr[n_tr - period + (i % period)] for i in range(eff_h)],
+                dtype=float,
+            )
             if not evolved_cols:
-                # Baseline without evolved features: simple damped mean/lag anchor
-                pred = np.full(eff_h, float(np.mean(y_tr[-min(len(y_tr), 5) :])), dtype=float)
+                # Identical base predictor structure for baseline vs candidate (P1-G1-09).
+                pred = 0.55 * y_mean + 0.45 * seasonal_anchor
             else:
                 x_all = (
                     grp_s[evolved_cols]
@@ -95,16 +104,8 @@ def score_features_ridge(
                 x_std = np.where(np.std(x_tr, axis=0) > 1e-8, np.std(x_tr, axis=0), 1.0)
                 x_tr_n = (x_tr - x_mean) / x_std
                 x_val_n = (x_val - x_mean) / x_std
-                y_mean = float(np.mean(y_tr))
                 gram = x_tr_n.T @ x_tr_n + 1.5 * np.eye(x_tr_n.shape[1])
                 coef = np.linalg.solve(gram, x_tr_n.T @ (y_tr - y_mean))
-                seasonal_anchor = np.array(
-                    [
-                        y_tr[-min(len(y_tr), max(1, min(7, len(y_tr)))) + (i % min(7, len(y_tr)))]
-                        for i in range(eff_h)
-                    ],
-                    dtype=float,
-                )
                 pred = 0.55 * (y_mean + x_val_n @ coef) + 0.45 * seasonal_anchor
 
             series_losses.append(_series_wape(y_val, pred))
@@ -160,8 +161,15 @@ def score_features_ridge(
         )
         if len(y_tr) == 0:
             continue
+        n_tr = len(y_tr)
+        y_mean = float(np.mean(y_tr))
+        period = min(7, max(1, n_tr))
+        seasonal_anchor = np.array(
+            [y_tr[n_tr - period + (i % period)] for i in range(eff_h)],
+            dtype=float,
+        )
         if not evolved_cols:
-            pred = np.full(eff_h, float(np.mean(y_tr[-min(len(y_tr), 5) :])), dtype=float)
+            pred = 0.55 * y_mean + 0.45 * seasonal_anchor
         else:
             x_all = (
                 grp_s[evolved_cols]
@@ -175,16 +183,8 @@ def score_features_ridge(
             x_std = np.where(np.std(x_tr, axis=0) > 1e-8, np.std(x_tr, axis=0), 1.0)
             x_tr_n = (x_tr - x_mean) / x_std
             x_val_n = (x_val - x_mean) / x_std
-            y_mean = float(np.mean(y_tr))
             gram = x_tr_n.T @ x_tr_n + 1.5 * np.eye(x_tr_n.shape[1])
             coef = np.linalg.solve(gram, x_tr_n.T @ (y_tr - y_mean))
-            seasonal_anchor = np.array(
-                [
-                    y_tr[-min(len(y_tr), max(1, min(7, len(y_tr)))) + (i % min(7, len(y_tr)))]
-                    for i in range(eff_h)
-                ],
-                dtype=float,
-            )
             pred = 0.55 * (y_mean + x_val_n @ coef) + 0.45 * seasonal_anchor
 
         series_losses.append(_series_wape(y_lock, pred))
@@ -600,7 +600,7 @@ def score_similarity_kernel(
     cont_mat = np.vstack(cont_rows)
 
     if kernel_fn is None and candidate_code is None:
-        sim_mat = np.ones((n_series, n_series), dtype=float) / max(1, n_series)
+        sim_mat = np.ones((n_series, n_series), dtype=float)
     else:
         if candidate_code is not None and entrypoint is not None:
             raw_sim = execute_in_sandbox(
@@ -622,28 +622,25 @@ def score_similarity_kernel(
             )
         if not np.all(np.isfinite(sim_arr)):
             raise ValueError("compute_evolved_similarity_kernel returned non-finite values.")
-        sim_mat = np.clip(sim_arr, 0.0, 1.0)
+        sim_mat = np.clip(sim_arr, 0.0, 1.0).copy()
+
+    # Zero the self-similarity diagonal so cross-series pooling measures peer analogs fairly
+    # and apply the identical pooling formula to both baseline and candidate kernels (P1-G1-09).
+    if n_series > 1:
+        np.fill_diagonal(sim_mat, 0.0)
 
     series_losses: list[float] = []
     point_losses: list[float] = []
-    is_candidate_kernel = kernel_fn is not None or candidate_code is not None
     for idx_i, (_, y_val) in enumerate(series_records):
         eff_h = len(y_val)
-        if not is_candidate_kernel:
-            w_row = sim_mat[idx_i]
-            w_sum = max(1e-9, float(np.sum(w_row)))
-            z_pool = (w_row / w_sum) @ cont_mat[:, :eff_h]
-            pred_pool = means[idx_i] + stds[idx_i] * z_pool
-            pred = 0.50 * pred_pool + 0.50 * last_vals[idx_i]
-        else:
-            w_row = np.power(np.maximum(0.0, sim_mat[idx_i]), 3.0)
-            w_sum = float(np.sum(w_row))
-            if w_sum <= 1e-9:
-                w_row = np.zeros(n_series, dtype=float)
-                w_row[idx_i] = 1.0
-                w_sum = 1.0
-            z_pool = (w_row / w_sum) @ cont_mat[:, :eff_h]
-            pred = means[idx_i] + stds[idx_i] * z_pool
+        w_row = np.power(np.maximum(0.0, sim_mat[idx_i]), 3.0)
+        w_sum = float(np.sum(w_row))
+        if w_sum <= 1e-9:
+            w_row = np.zeros(n_series, dtype=float)
+            w_row[idx_i] = 1.0
+            w_sum = 1.0
+        z_pool = (w_row / w_sum) @ cont_mat[:, :eff_h]
+        pred = means[idx_i] + stds[idx_i] * z_pool
 
         series_losses.append(_series_wape(y_val, pred))
         denom_pt = max(1e-6, float(np.mean(np.abs(y_val))))

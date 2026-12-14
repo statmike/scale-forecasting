@@ -70,10 +70,17 @@ def _pivot_oof(oof_df: pd.DataFrame, models: list[str]) -> tuple[np.ndarray, np.
         values="yhat",
         aggfunc="first",
     )
+    present = [m for m in models if m in wide.columns]
+    if not present:
+        raise ConfigError(f"OOF is missing all base models {models}; cannot fit learned ensemble")
     missing = [m for m in models if m not in wide.columns]
     if missing:
-        raise ConfigError(f"OOF is missing base models {missing}; cannot fit learned ensemble")
-    wide = wide[models].dropna()
+        _log.warning(
+            "OOF is missing failed base models %s; fitting learned ensemble on %s",
+            missing,
+            present,
+        )
+    wide = wide[present].dropna()
 
     truth = oof_df.drop_duplicates(keys).set_index(keys)["y_true"].reindex(wide.index)
     X_arr = wide.to_numpy(dtype=float)
@@ -159,28 +166,41 @@ def fit_learned(
 
     models = filter_variants_for_ensemble(list(cfg.models), cfg, oof_df=oof_df)
     inner, basis = inner_fold_mask(oof_df, cfg)
-    X, y = _pivot_oof(oof_df[inner], models) if basis == "holdout" else (_EMPTY_X, _EMPTY_Y)
+    active_models: list[str]
+    if basis == "holdout":
+        inner_df = oof_df[inner]
+        inner_avail = set(inner_df["model_type"].unique()) if not inner_df.empty else set()
+        active_models = [m for m in models if m in inner_avail]
+        X, y = _pivot_oof(inner_df, active_models) if active_models else (_EMPTY_X, _EMPTY_Y)
+    else:
+        active_models = []
+        X, y = _EMPTY_X, _EMPTY_Y
     if X.shape[0] == 0:
-        # The inner folds exist but no *complete* row survives across every base model there --
-        # one model only forecast the newest window, say. Refusing would cost the run its whole
-        # learned ensemble over a fold-coverage gap; fitting on everything and saying so does not.
+        # The inner folds exist but no *complete* row survives across surviving base models there —
+        # fall back to all OOF rows and record scoring_basis="in_sample".
         basis = "in_sample"
-        X, y = _pivot_oof(oof_df, models)
+        all_avail = set(oof_df["model_type"].unique())
+        active_models = [m for m in models if m in all_avail]
+        if not active_models:
+            raise ConfigError(
+                f"OOF is missing all base models {models}; cannot fit learned ensemble"
+            )
+        X, y = _pivot_oof(oof_df, active_models)
     if X.shape[0] == 0:
-        raise ConfigError("no complete OOF rows across all base models to train on")
+        raise ConfigError("no complete OOF rows across surviving base models to train on")
 
     weights: dict[str, dict[str, float]] = {}
     artifacts: dict[str, bytes] = {}
     for strategy in learned:
         if strategy == "nnls":
             w = _fit_nnls(X, y)
-            payload: object = {"strategy": strategy, "models": models, "weights": w.tolist()}
+            payload: object = {"strategy": strategy, "models": active_models, "weights": w.tolist()}
         elif strategy == "ridge":
             w = _fit_ridge(X, y)
-            payload = {"strategy": strategy, "models": models, "weights": w.tolist()}
+            payload = {"strategy": strategy, "models": active_models, "weights": w.tolist()}
         else:  # xgb
             w, payload = _fit_xgb(X, y, seed=0)
-        weights[strategy] = {m: float(wi) for m, wi in zip(models, w, strict=True)}
+        weights[strategy] = {m: float(wi) for m, wi in zip(active_models, w, strict=True)}
         artifacts[strategy] = pickle.dumps(payload)
         _log.info("fit %s ensemble on %d %s OOF rows", strategy, X.shape[0], basis)
 
@@ -221,7 +241,15 @@ def _pruned_models(
             return True
         return not (loss_of(metric, float(mean)) > threshold)
 
-    return [m for m in models if keep(m)]
+    kept = [m for m in models if keep(m)]
+    if kept or not models:
+        return kept
+    # Never prune down to an empty pool: retain the single lowest-loss model.
+    best_model = min(
+        models,
+        key=lambda name: loss_of(metric, float(mean_by_model.get(name, float("nan")))),
+    )
+    return [best_model]
 
 
 def _calc_blend(strategy: str, vals: np.ndarray, weights: np.ndarray | None) -> np.ndarray:

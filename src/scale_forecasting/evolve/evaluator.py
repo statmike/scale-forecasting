@@ -239,8 +239,8 @@ class EvolutionEvaluator:
                     cached_session = run_auto_session(
                         self.inner_df,
                         future_df=fut_exog_arg,
-                        tier="wide_field",
-                        where="local",
+                        tier=self.tier,
+                        where=self.where,
                         models=fast_models,
                         baselines=["naive_seasonal"],
                         hpo=False,
@@ -846,6 +846,7 @@ class EvolutionEvaluator:
             self.point_losses_base,
             significance_alpha=self.significance_alpha,
             worst_decile_floor=self.worst_decile_floor,
+            horizon=self.horizon,
         )
         status = (
             "passed_inner_gates"
@@ -886,6 +887,8 @@ class EvolutionEvaluator:
         cand_eval: CandidateEvaluation,
     ) -> CandidateEvaluation:
         """Evaluate the winning inner-CV candidate **once** on the Held-Out Lockdown Fold."""
+        if not cand_eval.ast_valid or not cand_eval.causal_valid:
+            return cand_eval
         t0 = time.monotonic()
         spec = get_target_seed(self.target)
         try:

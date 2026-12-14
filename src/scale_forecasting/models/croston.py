@@ -16,6 +16,7 @@ plain exponential smoother of the level.
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -74,29 +75,33 @@ class Croston(BaseModel):
         return level, fitted
 
     def _estimate_tsb(self, vals: np.ndarray) -> tuple[float, np.ndarray]:
-        """Teunter-Syntetos-Babai: smooth the demand *probability* ``p`` every period and the
-        demand *size* ``z`` on demand periods; the level is ``p * z``."""
+        """Teunter-Syntetos-Babai: causally smooth demand probability ``p`` and size ``z``."""
         alpha = self._alpha
         n = len(vals)
         fitted = np.zeros(n)
-        nz = vals[vals > 0]
-        z = float(nz[0]) if nz.size else 0.0
-        p = float(np.mean(vals > 0))
+        z: float | None = float(vals[0]) if vals[0] > 0 else None
+        p = 1.0 if vals[0] > 0 else 0.0
         for t in range(n):
-            fitted[t] = p * z
+            fitted[t] = p * z if z is not None else 0.0
             d = vals[t]
             if d > 0:
-                z += alpha * (d - z)
+                z = float(d) if z is None else (z + alpha * (d - z))
                 p += alpha * (1.0 - p)
             else:
                 p += alpha * (0.0 - p)
-        return p * z, fitted
+        level = p * z if z is not None else 0.0
+        return level, fitted
 
     def fit(self, y: pd.Series, X: pd.DataFrame | None = None) -> None:
         vals = y.astype(float).to_numpy()
         if len(vals) < 1:
             raise ModelError("croston requires at least 1 observation")
-        self._alpha = float(self.params.get("alpha", 0.1))
+        raw_alpha = self.params.get("alpha", 0.1)
+        if isinstance(raw_alpha, bool):
+            raise ModelError(f"croston alpha must be a float in (0, 1], got {raw_alpha!r}")
+        self._alpha = float(raw_alpha)
+        if not math.isfinite(self._alpha) or not (0.0 < self._alpha <= 1.0):
+            raise ModelError(f"croston alpha must be in (0, 1], got {self._alpha!r}")
         self._variant = str(self.params.get("variant", "classic"))
         if self._variant not in _VARIANTS:
             raise ModelError(f"croston variant must be one of {_VARIANTS}, got '{self._variant}'")

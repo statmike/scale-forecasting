@@ -156,12 +156,12 @@ def test_tune_model_honors_n_trials() -> None:
     assert set(out) == {"deseasonalize"}
 
 
-def test_tune_model_all_series_too_short_scores_inf_but_still_returns_a_point() -> None:
-    # every series is too short for the fold geometry → each trial scores +inf, yet the study still
-    # returns *a* point from the space (it never crashes; the objective is fault-tolerant).
+def test_tune_model_all_series_too_short_scores_inf_and_returns_empty_defaults() -> None:
+    # every series is too short for the fold geometry → each trial scores +inf; rather than
+    # returning arbitrary unverified trial params, tune_model falls back to authored defaults ({}).
     short = [_series("x", n=40)]  # < min_train + horizon + step
     out = tune_model("theta", short, _cfg(models=["theta"]))
-    assert set(out) == {"deseasonalize"}
+    assert out == {}
 
 
 # --- resolve_fleetwide: one winner per tunable model ---------------------------

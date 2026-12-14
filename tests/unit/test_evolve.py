@@ -222,10 +222,28 @@ def test_forecaster_evolve_all_four_targets_end_to_end_mock(
     target: str,
     tmp_path: Path,
 ) -> None:
-    """All 4 targets (`features`, `ensemble`, `model`, `policy`) evolve and promote on `mock`."""
+    """All targets evolve and promote on `mock` under honest symmetric evaluation."""
     out_mod = tmp_path / f"champion_{target}.py"
+    if target == "similarity_kernel":
+        # Similarity kernels need multi-regime heterogeneity to beat uniform peer pooling.
+        rng = np.random.default_rng(42)
+        dates = pd.date_range("2025-01-01", periods=35, freq="D")
+        sim_rows: list[dict[str, Any]] = []
+        for s_idx in range(6):
+            sign = 1.0 if s_idx < 3 else -1.0
+            for t_idx, ds in enumerate(dates):
+                seasonal = sign * (
+                    8.0 * np.sin(2.0 * np.pi * t_idx / 7.0)
+                    + 3.0 * np.cos(2.0 * np.pi * t_idx / 7.0)
+                )
+                y = 80.0 + sign * 0.4 * t_idx + seasonal + float(rng.normal(0.0, 0.35))
+                sim_rows.append({"ts_id": f"series_{s_idx}", "ds": ds, "y": y})
+        panel_for_target = pd.DataFrame(sim_rows)
+    else:
+        panel_for_target = sample_panel_df
+
     res = Forecaster.evolve(
-        sample_panel_df,
+        panel_for_target,
         target=target,
         backend="mock",
         max_evaluations=2,

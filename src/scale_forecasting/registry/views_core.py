@@ -29,7 +29,7 @@ launch_jobs AS (
     TIMESTAMP_DIFF(j.ended_at, j.started_at, MILLISECOND) / 1000 AS job_seconds
   FROM current_jobs AS j
   JOIN header AS h USING (run_id)
-  WHERE j.created_at >= h.created_at
+  WHERE j.created_at >= TIMESTAMP_SUB(h.created_at, INTERVAL 60 SECOND)
     AND NOT ENDS_WITH(j.family, '{repair_suffix}')
 ),
 ledger AS (
@@ -38,7 +38,11 @@ ledger AS (
     COUNT(*) AS n_jobs,
     MAX(job_seconds) AS longest_job_seconds,
     SUM(job_seconds) AS jobs_seconds,
-    TIMESTAMP_DIFF(MAX(ended_at), MIN(started_at), MILLISECOND) / 1000 AS jobs_span_seconds
+    IF(
+      COUNTIF(ended_at IS NULL) = 0,
+      TIMESTAMP_DIFF(MAX(ended_at), MIN(started_at), MILLISECOND) / 1000,
+      NULL
+    ) AS jobs_span_seconds
   FROM launch_jobs
   GROUP BY run_id
 )
@@ -106,36 +110,64 @@ WITH deduped AS (
     PARTITION BY run_id, ts_id, model_type, fold_id, ensemble_id
     ORDER BY created_at DESC NULLS LAST
   ) = 1
+),
+full_fit AS (
+  SELECT *
+  FROM deduped
+  WHERE fold_id IS NULL
+),
+agg AS (
+  SELECT
+    run_id,
+    model_type,
+    ensemble_id,
+    ANY_VALUE(
+      IF(
+        fit_diagnostics IS NOT NULL AND TO_JSON_STRING(fit_diagnostics) != '{}',
+        fit_diagnostics,
+        NULL
+      )
+    ) AS sample_diag,
+    COUNTIF(JSON_VALUE(fit_diagnostics, '$.borrowed_from_run_id') IS NOT NULL) AS n_borrowed,
+    ANY_VALUE(compute_engine) AS compute_engine,
+    COUNT(*) AS n_cells,
+    COUNTIF(model_artifact IS NULL) AS n_no_artifact,
+    SAFE_DIVIDE(COUNTIF(model_artifact IS NULL), COUNT(*)) AS no_artifact_rate,
+    APPROX_QUANTILES(fit_seconds, 2)[OFFSET(1)] AS median_fit_seconds,
+    AVG(wape) AS mean_wape,
+    AVG(mae) AS mean_mae,
+    AVG(staleness_gap) AS mean_staleness_gap,
+    STRING_AGG(DISTINCT backtest_refit ORDER BY backtest_refit) AS refit_modes
+  FROM full_fit
+  GROUP BY run_id, model_type, ensemble_id
 )
 SELECT
   run_id,
   model_type,
   ensemble_id,
   COALESCE(
-    JSON_VALUE(ANY_VALUE(fit_diagnostics), '$.base_model'),
+    JSON_VALUE(sample_diag, '$.base_model'),
     SPLIT(model_type, '@')[SAFE_OFFSET(0)]
   ) AS base_model,
-  JSON_VALUE(ANY_VALUE(fit_diagnostics), '$.scope_capability') AS scope_capability,
-  JSON_VALUE(ANY_VALUE(fit_diagnostics), '$.training_mode') AS training_mode,
-  JSON_VALUE(ANY_VALUE(fit_diagnostics), '$.cov_profile') AS cov_profile,
-  CAST(JSON_VALUE(ANY_VALUE(fit_diagnostics), '$.is_univariate') AS BOOL) AS is_univariate,
-  ARRAY_TO_STRING(JSON_VALUE_ARRAY(ANY_VALUE(fit_diagnostics), '$.covariates_used'), ',')
+  JSON_VALUE(sample_diag, '$.scope_capability') AS scope_capability,
+  JSON_VALUE(sample_diag, '$.training_mode') AS training_mode,
+  JSON_VALUE(sample_diag, '$.cov_profile') AS cov_profile,
+  CAST(JSON_VALUE(sample_diag, '$.is_univariate') AS BOOL) AS is_univariate,
+  ARRAY_TO_STRING(JSON_VALUE_ARRAY(sample_diag, '$.covariates_used'), ',')
     AS covariates_used,
-  JSON_VALUE(ANY_VALUE(fit_diagnostics), '$.model_spec_hash') AS model_spec_hash,
-  JSON_VALUE(ANY_VALUE(fit_diagnostics), '$.borrowed_from_run_id') AS borrowed_from_run_id,
-  COUNTIF(JSON_VALUE(fit_diagnostics, '$.borrowed_from_run_id') IS NOT NULL) AS n_borrowed,
-  ANY_VALUE(compute_engine) AS compute_engine,
-  COUNT(*) AS n_cells,
-  COUNTIF(model_artifact IS NULL) AS n_no_artifact,
-  SAFE_DIVIDE(COUNTIF(model_artifact IS NULL), COUNT(*)) AS no_artifact_rate,
-  APPROX_QUANTILES(fit_seconds, 2)[OFFSET(1)] AS median_fit_seconds,
-  AVG(wape) AS mean_wape,
-  AVG(mae) AS mean_mae,
-  AVG(staleness_gap) AS mean_staleness_gap,
-  STRING_AGG(DISTINCT backtest_refit ORDER BY backtest_refit) AS refit_modes
-FROM deduped
-WHERE fold_id IS NULL
-GROUP BY run_id, model_type, ensemble_id""",
+  JSON_VALUE(sample_diag, '$.model_spec_hash') AS model_spec_hash,
+  JSON_VALUE(sample_diag, '$.borrowed_from_run_id') AS borrowed_from_run_id,
+  n_borrowed,
+  compute_engine,
+  n_cells,
+  n_no_artifact,
+  no_artifact_rate,
+  median_fit_seconds,
+  mean_wape,
+  mean_mae,
+  mean_staleness_gap,
+  refit_modes
+FROM agg""",
         "v_backtest_coverage": """\
 CREATE OR REPLACE VIEW `{d}.v_backtest_coverage` AS
 WITH deduped AS (
@@ -175,16 +207,25 @@ WITH deduped AS (
 holdout AS (
   SELECT *
   FROM deduped
+  WHERE y_true IS NOT NULL AND yhat IS NOT NULL
   QUALIFY fold_id = MAX(fold_id) OVER (PARTITION BY run_id)
 ),
 refit AS (
+  WITH meta_deduped AS (
+    SELECT run_id, ts_id, model_type, fold_id, ensemble_id, backtest_refit
+    FROM `{d}.forecast_metadata`
+    WHERE fold_id IS NULL
+    QUALIFY ROW_NUMBER() OVER (
+      PARTITION BY run_id, ts_id, model_type, fold_id, ensemble_id
+      ORDER BY created_at DESC NULLS LAST
+    ) = 1
+  )
   SELECT
     run_id,
     model_type,
     ensemble_id,
     STRING_AGG(DISTINCT backtest_refit ORDER BY backtest_refit) AS refit_modes
-  FROM `{d}.forecast_metadata`
-  WHERE fold_id IS NULL
+  FROM meta_deduped
   GROUP BY run_id, model_type, ensemble_id
 )
 SELECT

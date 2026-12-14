@@ -145,6 +145,7 @@ def _compute_ratchet_stats(
     *,
     significance_alpha: float,
     worst_decile_floor: float,
+    horizon: int = 1,
 ) -> dict[str, Any]:
     """Compute inner CV score, FVA %, Diebold-Mariano p-value, worst-decile FVA, and Gates 1-2."""
     sc_arr = np.asarray(series_losses_cand, dtype=float)
@@ -178,21 +179,17 @@ def _compute_ratchet_stats(
     fva_per_series = (sb - sc) / np.maximum(1e-9, sb)
     worst_decile_fva_pct = float(np.percentile(fva_per_series, 10))
 
-    # Diebold-Mariano test across paired point-level and series-level errors
-    dm_stat_s, dm_p_s = diebold_mariano_test(sc, sb, h=1)
-    dm_stat_p, dm_p_p = diebold_mariano_test(point_losses_cand, point_losses_base, h=1)
-
-    if math.isfinite(dm_p_p) and dm_stat_p < 0:
-        dm_stat = dm_stat_p
-        dm_pvalue = dm_p_p
-        if math.isfinite(dm_p_s) and dm_stat_s < 0:
-            dm_pvalue = min(dm_p_p, dm_p_s)
-    elif math.isfinite(dm_p_s):
-        dm_stat = dm_stat_s
-        dm_pvalue = dm_p_s
+    # Single primary Diebold-Mariano test at the configured forecast horizon (no min-p hacking
+    # and no fabricated p=0.05 fallback when variance/sample size renders the test indeterminate).
+    eff_h = max(1, int(horizon))
+    if len(point_losses_cand) == len(point_losses_base) and len(point_losses_cand) >= 2:
+        dm_stat, dm_pvalue = diebold_mariano_test(point_losses_cand, point_losses_base, h=eff_h)
     else:
-        dm_stat = -1.0 if inner_cv_score < baseline_score else 1.0
-        dm_pvalue = 0.05 if inner_cv_score < baseline_score else 1.0
+        dm_stat, dm_pvalue = diebold_mariano_test(sc, sb, h=1)
+
+    if not math.isfinite(dm_pvalue):
+        dm_stat = float("nan")
+        dm_pvalue = float("nan")
 
     gate1_passed = bool(inner_cv_score < baseline_score - 1e-9)
     if not gate1_passed:

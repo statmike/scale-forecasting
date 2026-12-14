@@ -10,7 +10,7 @@ import pandas as pd
 
 from ..backtest import holdout_fold_id
 from ..errors import ConfigError
-from ..metrics import loss_of
+from ..metrics import compute_metrics, loss_of
 from ..models import base_model_name
 
 
@@ -84,7 +84,17 @@ _STATISTICAL_MODELS: frozenset[str] = frozenset(
         "arima_plus",
     }
 )
-_ML_MODELS: frozenset[str] = frozenset({"ridge_lags", "xgboost", "lightgbm", "catboost", "prophet"})
+_ML_MODELS: frozenset[str] = frozenset(
+    {
+        "ridge_lags",
+        "regression_lags",
+        "random_forest",
+        "xgboost",
+        "lightgbm",
+        "catboost",
+        "prophet",
+    }
+)
 
 
 def _model_simplicity_rank(model_name: str, order_idx: int) -> tuple[int, int]:
@@ -134,6 +144,11 @@ def filter_variants_for_ensemble(
     # policy == "best_per_base_model"
     losses: dict[str, float] = {}
     metric = cfg.backtest.decision_metric
+    metric_fallback = (
+        metric_df.groupby("model_type")[metric].mean()
+        if metric_df is not None and not metric_df.empty and metric in metric_df.columns
+        else None
+    )
     if (
         oof_df is not None
         and not oof_df.empty
@@ -141,24 +156,39 @@ def filter_variants_for_ensemble(
     ):
         inner, _ = inner_fold_mask(oof_df, cfg)
         ref_oof = oof_df[inner] if inner.any() else oof_df
+        has_bounds = {"yhat_lower", "yhat_upper"}.issubset(ref_oof.columns)
         for m in models:
             sub = ref_oof[ref_oof["model_type"] == m]
             if sub.empty:
                 losses[m] = float("nan")
                 continue
-            yt = sub["y_true"].to_numpy(dtype=float)
-            yh = sub["yhat"].to_numpy(dtype=float)
+            yt = pd.to_numeric(sub["y_true"], errors="coerce").to_numpy(dtype=float)
+            yh = pd.to_numeric(sub["yhat"], errors="coerce").to_numpy(dtype=float)
             valid = np.isfinite(yt) & np.isfinite(yh)
             if not valid.any():
                 losses[m] = float("nan")
                 continue
-            denom = float(np.sum(np.abs(yt[valid])))
-            err = float(np.sum(np.abs(yh[valid] - yt[valid])))
-            losses[m] = err / denom if denom > 0.0 else err
-    elif metric_df is not None and not metric_df.empty and metric in metric_df.columns:
-        mean_by_model = metric_df.groupby("model_type")[metric].mean()
+            lo = (
+                pd.to_numeric(sub["yhat_lower"], errors="coerce").to_numpy(dtype=float)[valid]
+                if has_bounds
+                else None
+            )
+            up = (
+                pd.to_numeric(sub["yhat_upper"], errors="coerce").to_numpy(dtype=float)[valid]
+                if has_bounds
+                else None
+            )
+            panel_scores = compute_metrics(yt[valid], yh[valid], lower=lo, upper=up)
+            raw_val = float(panel_scores.get(metric, float("nan")))
+            if not np.isfinite(raw_val) and metric_fallback is not None:
+                raw_val = float(metric_fallback.get(m, float("nan")))
+            if np.isfinite(raw_val):
+                losses[m] = loss_of(metric, raw_val)
+            else:
+                losses[m] = loss_of("wape", float(panel_scores.get("wape", float("nan"))))
+    elif metric_fallback is not None:
         for m in models:
-            val = float(mean_by_model.get(m, float("nan")))
+            val = float(metric_fallback.get(m, float("nan")))
             losses[m] = loss_of(metric, val)
 
     order_map = {m: idx for idx, m in enumerate(models)}
@@ -411,7 +441,9 @@ def _resolve_ensemble_similarity_matrix(
     ):
         dcol = "forecast_date" if "forecast_date" in oof_df.columns else "ds"
         if dcol in oof_df.columns:
-            dedup = oof_df[["ts_id", dcol, "y_true"]].drop_duplicates(subset=["ts_id", dcol])
+            inner, _ = inner_fold_mask(oof_df, cfg)
+            ref_oof = oof_df[inner] if inner.any() else oof_df
+            dedup = ref_oof[["ts_id", dcol, "y_true"]].drop_duplicates(subset=["ts_id", dcol])
             return compute_similarity_matrix(
                 dedup,
                 method="hybrid",

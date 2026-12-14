@@ -429,6 +429,7 @@ def plan_automl_model(
     service_account: str | None = None,
     subnetwork_uri: str | None = None,
     prior_tuning_uri: str | None = None,
+    root_subdir: str | None = None,
 ) -> AutoMLModelPlan:
     """Resolve the complete execution plan for one ``automl`` model (pure)."""
     fc = cfg.resolve_family_compute("automl")
@@ -580,7 +581,9 @@ def plan_automl_model(
 
     clean_root = artifact_root.rstrip("/")
     safe_model = model_type.replace("@", "__")
-    root_dir = f"{clean_root}/{run_id}/tabular_workflow/{safe_model}"
+    base_root_dir = f"{clean_root}/{run_id}/tabular_workflow/{safe_model}"
+    sub = root_subdir.strip("/") if root_subdir else ""
+    root_dir = f"{base_root_dir}/{sub}" if sub else base_root_dir
 
     return AutoMLModelPlan(
         model_type=model_type,
