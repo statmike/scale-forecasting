@@ -9,14 +9,113 @@ bounds serialized output rows).
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from ..errors import ConfigError
 from .validation import resolve_safe_read_path
 
 _MAX_SIMILARITY_OUTPUT_ROWS = 500
+_MAX_BQ_SIMILARITY_ROWS = 100_000
+_LOCAL_FILE_SUFFIXES: frozenset[str] = frozenset(
+    {".csv", ".parquet", ".json", ".tsv", ".txt", ".xlsx", ".feather"}
+)
+_BQ_TABLE_REF_RE = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)?$")
+_BQ_COL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,299}$")
+_PLAYGROUND_PRESETS: Mapping[str, Mapping[str, Any]] = MappingProxyType(
+    {
+        "retail_daily": MappingProxyType(
+            {"freq": "D", "history": 365, "with_exog": True, "with_hierarchy": True}
+        ),
+        "retail_weekly": MappingProxyType(
+            {"freq": "W", "history": 156, "with_exog": True, "with_hierarchy": True}
+        ),
+        "energy_hourly": MappingProxyType(
+            {"freq": "H", "history": 336, "with_exog": True, "with_hierarchy": False}
+        ),
+        "hourly": MappingProxyType(
+            {"freq": "H", "history": 336, "with_exog": True, "with_hierarchy": False}
+        ),
+        "finance_monthly": MappingProxyType(
+            {"freq": "MS", "history": 60, "with_exog": True, "with_hierarchy": False}
+        ),
+        "monthly": MappingProxyType(
+            {"freq": "MS", "history": 60, "with_exog": True, "with_hierarchy": False}
+        ),
+        "supply_chain": MappingProxyType(
+            {"freq": "D", "history": 365, "with_exog": True, "with_hierarchy": True}
+        ),
+    }
+)
+
+
+def _looks_like_bq_table_ref(src: str, repo_root: Path | None) -> bool:
+    """Return True when ``src`` is a 2- or 3-part BigQuery table ref rather than a local path."""
+    if "/" in src or "\\" in src or ".." in src or src.startswith((".", "~")):
+        return False
+    suffix = Path(src).suffix.lower()
+    if suffix in _LOCAL_FILE_SUFFIXES:
+        return False
+    if Path(src).exists() or (repo_root is not None and (repo_root / src).exists()):
+        return False
+    return bool(_BQ_TABLE_REF_RE.fullmatch(src))
+
+
+def _load_bigquery_similarity_panel(
+    table_ref: str,
+    *,
+    project_id: str | None,
+    ts_id_col: str,
+    date_col: str,
+    target_col: str,
+    extra_cols: Sequence[str],
+) -> Any:
+    """Load a bounded panel DataFrame from BigQuery with validated backtick-quoted identifiers."""
+    from ..registry.tables import bigquery_client
+    from ..settings import Settings
+
+    parts = table_ref.split(".")
+    eff_project: str | None
+    if len(parts) == 3:
+        eff_project = project_id or parts[0]
+        full_table = table_ref
+    elif len(parts) == 2:
+        eff_project = project_id
+        if not eff_project:
+            try:
+                eff_project = Settings.resolve().project_id
+            except ConfigError:
+                eff_project = None
+        if not eff_project:
+            raise ConfigError(
+                "BigQuery table reference requires a 3-part 'project.dataset.table' name or "
+                "explicit 'project_id'."
+            )
+        full_table = f"{eff_project}.{table_ref}"
+    else:
+        raise ConfigError(f"Invalid BigQuery table reference: {table_ref!r}")
+
+    select_cols: list[str] = []
+    for col in (ts_id_col, date_col, target_col, *extra_cols):
+        if col and col not in select_cols:
+            if not _BQ_COL_RE.fullmatch(col):
+                raise ConfigError(f"Invalid BigQuery column identifier: {col!r}")
+            select_cols.append(col)
+
+    q_cols = ", ".join(f"`{col}`" for col in select_cols)
+    sql = (
+        f"SELECT {q_cols} FROM `{full_table}` "
+        f"ORDER BY `{ts_id_col}`, `{date_col}` "
+        f"LIMIT {_MAX_BQ_SIMILARITY_ROWS}"
+    )
+    client = bigquery_client(
+        eff_project,
+        purpose="compute_time_series_similarity BigQuery table read",
+    )
+    return client.query(sql).to_dataframe()
 
 
 def compute_time_series_similarity(
@@ -60,7 +159,16 @@ def compute_time_series_similarity(
         recommend_substitutes_df,
     )
 
-    _ = (preset, project_id)
+    extra_cols: list[str] = []
+    if isinstance(text_cols, str):
+        extra_cols.append(text_cols)
+    elif text_cols:
+        extra_cols.extend(str(c) for c in text_cols)
+    if attribute_cols:
+        extra_cols.extend(str(c) for c in attribute_cols)
+    if hierarchy_cols:
+        extra_cols.extend(str(c) for c in hierarchy_cols)
+
     if isinstance(records, list) and records:
         panel_df = pd.DataFrame.from_records(records)
     elif source_path_or_table and str(source_path_or_table).strip().lower() not in (
@@ -71,8 +179,21 @@ def compute_time_series_similarity(
         src_str = str(source_path_or_table).strip()
         if src_str in BENCHMARK_NAMES:
             panel_df = load_benchmark(src_str).df.copy()
+        elif _looks_like_bq_table_ref(src_str, repo_root):
+            panel_df = _load_bigquery_similarity_panel(
+                src_str,
+                project_id=project_id,
+                ts_id_col=ts_id_col,
+                date_col=date_col,
+                target_col=target_col,
+                extra_cols=extra_cols,
+            )
         else:
-            safe_path = resolve_safe_read_path(src_str, repo_root=repo_root)
+            safe_path = resolve_safe_read_path(
+                src_str,
+                repo_root=repo_root,
+                allowed_suffixes=frozenset({".csv", ".parquet", ".json"}),
+            )
             suffix = safe_path.suffix.lower()
             if suffix == ".parquet":
                 panel_df = pd.read_parquet(safe_path)
@@ -81,7 +202,24 @@ def compute_time_series_similarity(
             else:
                 panel_df = pd.read_csv(safe_path)
     else:
-        panel_df = sample_data(n_series=max(2, int(n_series)), freq=freq)
+        preset_key = str(preset or "retail_daily").strip()
+        if preset_key in BENCHMARK_NAMES:
+            panel_df = load_benchmark(preset_key, n_series=max(2, int(n_series))).df.copy()
+        elif preset_key in _PLAYGROUND_PRESETS:
+            preset_cfg = _PLAYGROUND_PRESETS[preset_key]
+            eff_freq = freq if freq != "D" else str(preset_cfg["freq"])
+            panel_df = sample_data(
+                n_series=max(2, int(n_series)),
+                history=int(preset_cfg["history"]),
+                freq=eff_freq,
+                with_exog=bool(preset_cfg["with_exog"]),
+                with_hierarchy=bool(preset_cfg["with_hierarchy"]),
+            )
+        else:
+            raise ConfigError(
+                f"Unknown playground preset {preset_key!r}. Supported presets: "
+                f"{sorted(_PLAYGROUND_PRESETS)} or a benchmark name in BENCHMARK_NAMES."
+            )
 
     if panel_df.empty:
         raise ConfigError("Input panel for compute_time_series_similarity is empty.")

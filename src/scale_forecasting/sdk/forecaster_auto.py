@@ -272,7 +272,7 @@ class ForecasterAutoMixin:
         from_runs: Sequence[Any] | None = None,
         from_run_ids: Sequence[str] | None = None,
         dataset_id: str = "scale_forecasting",
-        target: str = "features",
+        target: str | None = None,
         backend: str = "alphaevolve",
         tier: str = "deep_sky",
         where: str = "local",
@@ -299,6 +299,7 @@ class ForecasterAutoMixin:
         from ..evolve import EvolveConfig, run_evolution
 
         is_instance = not isinstance(cls_or_self, type)
+        eff_target = target
         if is_instance:
             if isinstance(data, str) and data in (
                 "features",
@@ -307,14 +308,14 @@ class ForecasterAutoMixin:
                 "policy",
                 "similarity_kernel",
             ):
-                target = data
+                eff_target = data
                 data = cls_or_self
             elif data is None:
                 data = cls_or_self
             if from_runs is None and from_run_ids is None:
                 from_runs = [cls_or_self]
-                if target == "features" and getattr(cls_or_self, "_auto_session", None) is None:
-                    target = "ensemble"
+                if eff_target is None and getattr(cls_or_self, "_auto_session", None) is None:
+                    eff_target = "ensemble"
             inst_settings = getattr(cls_or_self, "_settings", None)
             if project_id is None and inst_settings is not None:
                 project_id = inst_settings.project_id
@@ -324,6 +325,9 @@ class ForecasterAutoMixin:
                 and inst_settings.dataset_id
             ):
                 dataset_id = inst_settings.dataset_id
+
+        if eff_target is None:
+            eff_target = "features"
 
         cls_target = type(cls_or_self) if is_instance else cls_or_self
         if config is not None:
@@ -337,7 +341,7 @@ class ForecasterAutoMixin:
             )
         else:
             evolve_cfg = EvolveConfig(
-                target=target,
+                target=eff_target,
                 backend=backend,
                 tier=tier,
                 where=where,
@@ -613,12 +617,20 @@ class ForecasterAutoMixin:
             return self._auto_session.practitioner_assessment_df()
         return pd.DataFrame()
 
-    def assess(self) -> str:
+    def assess(self) -> pd.DataFrame:
+        """Return the 7-Question Practitioner Assessment ``DataFrame`` with ``.report_text``."""
+        import pandas as pd
+
+        if self._auto_session is not None:
+            return self._auto_session.assess()
+        return pd.DataFrame()
+
+    def assess_text(self) -> str:
         """Return a formatted text report combining the Step 0 Data Profile and the 7-Question
         Practitioner Trust & Evidence Assessment.
         """
         if self._auto_session is not None:
-            return self._auto_session.assess()
+            return self._auto_session.assess_text()
         return ""
 
     def preview_next_loop(self) -> Any:

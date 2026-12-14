@@ -39,6 +39,7 @@ from ..metrics import METRIC_NAMES
 from ..models import base_model_name, get_model
 from ..models.base_model import BaseModel
 from ..registry.ids import make_model_hash, make_run_id
+from ..seasonality import seasonal_period
 from .cell_context import (
     backtest_outcome as _backtest_outcome,
 )
@@ -126,7 +127,6 @@ def run_panel(
     """
     from ..backtest import OOF_COLUMNS, make_folds
     from ..metrics import compute_metrics
-    from ..seasonality import seasonal_period
 
     id_col = cfg.data.ts_id_col
     date_col = cfg.data.date_col
@@ -543,7 +543,16 @@ def run_panel(
         for idx, uid in enumerate(uids):
             uid_model = models_by_uid.get(uid, model)
             oof = oof_by_uid[uid]
-            arm, arm_decision = resolve_arm(cfg.output.point_forecast, oof, metric, corrected)
+            uid_y_train = _target(series_frames[uid], model_cfg).dropna().to_numpy(dtype=float)
+            uid_seas_p = seasonal_period(model_cfg.data.freq)
+            arm, arm_decision = resolve_arm(
+                cfg.output.point_forecast,
+                oof,
+                metric,
+                corrected,
+                y_train=uid_y_train,
+                seasonal_period=uid_seas_p,
+            )
             cal = (
                 calibrate_from_oof(
                     oof,
@@ -603,13 +612,23 @@ def run_panel(
                 arm_decision = "configured"
             if has_output_constraints(cfg.output):
                 fut_df = full_futr_map.get(uid)
-                bounds_src = (
-                    fut_df if fut_df is not None and not fut_df.empty else series_frames[uid]
-                )
                 predictions = apply_output_constraints(
-                    predictions, cfg.output, bounds_df=bounds_src
+                    predictions,
+                    cfg.output,
+                    bounds_df=(fut_df, series_frames[uid]),
+                    date_col=cfg.data.date_col,
                 )
-            arm_comparison = compare_arms(oof, metric, corrected) if oof is not None else {}
+            arm_comparison = (
+                compare_arms(
+                    oof,
+                    metric,
+                    corrected,
+                    y_train=uid_y_train,
+                    seasonal_period=uid_seas_p,
+                )
+                if oof is not None
+                else {}
+            )
 
             artifact_bytes: bytes | None = None
             if cfg.compute.persist_models and idx == 0:

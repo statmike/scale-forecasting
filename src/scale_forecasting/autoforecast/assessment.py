@@ -15,9 +15,7 @@ _log = get_logger(__name__)
 
 
 class PractitionerAssessmentFrame(pd.DataFrame):
-    """DataFrame subclass for the 7-Question Practitioner Assessment that also supports substring
-    checks against its formatted report text.
-    """
+    """Standard ``pd.DataFrame`` carrying the 7-Question Assessment and ``.report_text``."""
 
     _metadata: tuple[str, ...] = ("_report_text",)
     _report_text: str = ""
@@ -26,15 +24,10 @@ class PractitionerAssessmentFrame(pd.DataFrame):
     def _constructor(self) -> type[PractitionerAssessmentFrame]:
         return PractitionerAssessmentFrame
 
-    def __contains__(self, key: Any) -> bool:  # type: ignore[misc]
-        if super().__contains__(key):
-            return True
-        report = getattr(self, "_report_text", "")
-        return isinstance(key, str) and bool(report) and (key in report)
-
-    def __str__(self) -> str:
-        report = getattr(self, "_report_text", "")
-        return report if report else super().__str__()
+    @property
+    def report_text(self) -> str:
+        """Formatted narrative text combining Step 0 Data Profile and 7-Question Assessment."""
+        return str(self._report_text or self.attrs.get("report_text", ""))
 
 
 def build_baseline_value_df(session: Any) -> pd.DataFrame:
@@ -946,10 +939,8 @@ def build_practitioner_assessment_df(session: Any) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=cols)
 
 
-def render_assessment_report(session: Any) -> pd.DataFrame:
-    """Return a 7-Question Practitioner Assessment DataFrame with full text report
-    representation.
-    """
+def render_assessment_text(session: Any) -> str:
+    """Render the formatted Step 0 Data Profile + 7-Question Practitioner Assessment text."""
     prof_str = session.profile.explain()
     assess_df = session.practitioner_assessment_df()
     champ = session.champion_record()
@@ -958,7 +949,14 @@ def render_assessment_report(session: Any) -> pd.DataFrame:
         f"Champion='{champ.champion_model if champ else 'n/a'}' "
         f"({session.decision_metric}={champ.champion_score if champ else float('nan'):.4f})"
     )
-    report_text = f"{prof_str}\n\n{head}\n\n{assess_df.to_string(index=False)}"
+    return f"{prof_str}\n\n{head}\n\n{assess_df.to_string(index=False)}"
+
+
+def render_assessment_report(session: Any) -> pd.DataFrame:
+    """Return a 7-Question Practitioner Assessment DataFrame with explicit ``.report_text``."""
+    assess_df = session.practitioner_assessment_df()
+    report_text = render_assessment_text(session)
     frame = PractitionerAssessmentFrame(assess_df)
     frame._report_text = report_text
+    frame.attrs["report_text"] = report_text
     return frame

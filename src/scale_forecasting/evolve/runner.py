@@ -36,7 +36,7 @@ import pandas as pd
 from ..errors import ConfigError, get_logger
 from .client import DEFAULT_GEMINI_MODEL, create_evolution_client, probe_alphaevolve_access
 from .evaluator import CandidateEvaluation, EvolutionEvaluator
-from .sandbox import compile_candidate_symbol, validate_candidate_ast, verify_no_future_leakage
+from .sandbox import execute_in_sandbox, validate_candidate_ast, verify_candidate_in_sandbox
 from .targets import EVOLVE_TARGETS, get_target_seed
 
 _log = get_logger(__name__)
@@ -433,12 +433,17 @@ def run_evolution(
                 "promo": [float(i % 2) for i in range(16)],
             }
         )
-        if cfg.target in ("features", "model"):
-            seed_symbol = compile_candidate_symbol(spec.seed_code, spec.entrypoint)
-            causal_check = verify_no_future_leakage(seed_symbol, sample_df, horizon=4)
-        else:
-            compile_candidate_symbol(spec.seed_code, spec.entrypoint)
-            causal_check = True
+        status, payload = verify_candidate_in_sandbox(
+            spec.seed_code,
+            spec.entrypoint,
+            cfg.target,
+            sample_df,
+            horizon=4,
+            timeout_seconds=cfg.timeout_seconds,
+        )
+        if status != "OK":
+            raise ConfigError(f"Seed failed dry-run sandbox verification: {payload}")
+        causal_check = bool(payload) if cfg.target in ("features", "model") else True
         dry_lb = pd.DataFrame(
             [
                 {
@@ -748,8 +753,13 @@ def run_evolution(
     if cfg.target == "ensemble":
         try:
             if final_eval.promoted:
-                champ_fn = compile_candidate_symbol(champion_code, spec.entrypoint)
-                champ_weights = champ_fn(evaluator.oof_df.copy(), evaluator.profile_dict)
+                champ_weights = execute_in_sandbox(
+                    champion_code,
+                    spec.entrypoint,
+                    evaluator.oof_df.copy(),
+                    evaluator.profile_dict,
+                    timeout_seconds=cfg.timeout_seconds,
+                )
                 materialized_preds_df = evaluator.materialize_ensemble_predictions(
                     champ_weights, model_label="ensemble_evolved"
                 )

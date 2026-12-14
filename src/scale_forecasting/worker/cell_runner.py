@@ -40,6 +40,7 @@ from ..metrics import METRIC_NAMES
 from ..models import base_model_name, get_model
 from ..models.base_model import ModelContext
 from ..registry.ids import make_model_hash, make_run_id
+from ..seasonality import seasonal_period
 from .cell_context import (
     backtest_outcome as _backtest_outcome,
 )
@@ -339,7 +340,9 @@ def run_cell(
                     peak_gpu_fn=_peak_gpu_fn,
                     visible_device_fn=_visible_device_fn,
                 )
-                resolved = _resolve_params(series, fit_model_name, model_cfg, ctx, params, hpo_fits)
+                resolved = _resolve_params(
+                    raw_input_series, fit_model_name, model_cfg, ctx, params, hpo_fits
+                )
 
                 if model_cfg.backtest.enabled:
                     try:
@@ -347,7 +350,7 @@ def run_cell(
                             _backtest_cell_fn if _backtest_cell_fn is not None else backtest_cell
                         )
                         oof, fold_metrics, bt = bt_fn(
-                            series,
+                            raw_input_series,
                             lambda: model_cls(resolved, ctx),
                             model_cfg,
                             lam,
@@ -392,7 +395,16 @@ def run_cell(
                 explanations = _collect_explanations(
                     model, model_cfg.data.horizon, future_exog, ts_id, model_name
                 )
-                arm, arm_decision = resolve_arm(cfg.output.point_forecast, oof, metric, corrected)
+                y_train_arr = raw_target_series.dropna().to_numpy(dtype=float)
+                seas_p = seasonal_period(model_cfg.data.freq)
+                arm, arm_decision = resolve_arm(
+                    cfg.output.point_forecast,
+                    oof,
+                    metric,
+                    corrected,
+                    y_train=y_train_arr,
+                    seasonal_period=seas_p,
+                )
                 cal = (
                     calibrate_from_oof(
                         oof,
@@ -404,7 +416,17 @@ def run_cell(
                     else None
                 )
                 predictions, interval_calibration = apply_calibration(predictions, cal, arm)
-                arm_comparison = compare_arms(oof, metric, corrected) if oof is not None else {}
+                arm_comparison = (
+                    compare_arms(
+                        oof,
+                        metric,
+                        corrected,
+                        y_train=y_train_arr,
+                        seasonal_period=seas_p,
+                    )
+                    if oof is not None
+                    else {}
+                )
                 if cfg.compute.persist_models:
                     try:
                         artifact_bytes = model.serialize()
@@ -472,10 +494,12 @@ def run_cell(
             arm = arm_override
             arm_decision = "configured"
         if has_output_constraints(cfg.output):
-            bounds_src = (
-                future_exog if future_exog is not None and not future_exog.empty else series
+            predictions = apply_output_constraints(
+                predictions,
+                cfg.output,
+                bounds_df=(future_df, future_exog, series),
+                date_col=cfg.data.date_col,
             )
-            predictions = apply_output_constraints(predictions, cfg.output, bounds_df=bounds_src)
 
         if should_stamp_variant_diagnostics(model_name, cfg):
             diag.update(variant_diagnostics_for(model_name, cfg, model_cls=model_cls))

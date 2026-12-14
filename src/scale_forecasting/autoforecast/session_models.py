@@ -283,10 +283,16 @@ class AutoForecastSession:
         return build_practitioner_assessment_df(self)
 
     def assess(self) -> pd.DataFrame:
-        """Return a formatted narrative report of the 7-Question Practitioner Assessment."""
+        """Return the 7-Question Practitioner Assessment DataFrame with ``.report_text``."""
         from .assessment import render_assessment_report
 
         return render_assessment_report(self)
+
+    def assess_text(self) -> str:
+        """Return a formatted narrative text report of the 7-Question Practitioner Assessment."""
+        from .assessment import render_assessment_text
+
+        return render_assessment_text(self)
 
     def hierarchy_value_df(self) -> pd.DataFrame:
         """Return per-level accuracy and reconciliation lift across the hierarchy tree."""

@@ -48,7 +48,10 @@ class FftModel(BaseModel):
         if degree < 0 or degree >= n:
             degree = min(max(degree, 0), n - 1)
 
-        y_arr = y.to_numpy(dtype=float)
+        y_raw = pd.to_numeric(y, errors="coerce").replace([np.inf, -np.inf], np.nan)
+        if not y_raw.notna().any():
+            raise ModelError("fft requires at least one finite observation")
+        y_arr = y_raw.interpolate(method="linear").ffill().bfill().to_numpy(dtype=float)
         t_idx = np.arange(n, dtype=float)
         self._n = n
         self._last_date = y.index[-1]

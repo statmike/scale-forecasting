@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -49,8 +50,11 @@ class SafeArrayDict(dict[Any, Any]):
     """Dictionary subclass comparing NumPy array and nested mapping values via `np.array_equal`."""
 
     def __deepcopy__(self, memo: Any) -> SafeArrayDict:
-        _ = memo
-        return self
+        copied = SafeArrayDict()
+        memo[id(self)] = copied
+        for key, value in self.items():
+            copied[copy.deepcopy(key, memo)] = copy.deepcopy(value, memo)
+        return copied
 
     def __eq__(self, other: object) -> bool:
         if self is other:

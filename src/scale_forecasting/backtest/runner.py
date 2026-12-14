@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import math
 from collections.abc import Callable, Sequence
@@ -114,6 +115,28 @@ def _forecast_validation(
     return frame.iloc[gap:] if gap else frame
 
 
+def _apply_fold_lambda(est: BaseModel, fold_lam: float | None) -> None:
+    """Update a fold model's ``ModelContext.transform_lambda`` when Box-Cox is fit per fold."""
+    from ..models.base_model import ModelContext
+
+    ctx = getattr(est, "ctx", None)
+    if isinstance(ctx, ModelContext) and ctx.transform_lambda != fold_lam:
+        est.ctx = dataclasses.replace(ctx, transform_lambda=fold_lam)
+
+
+def _needs_fold_hygiene(cfg: RunConfig | None) -> bool:
+    """Return True when any target transform, feature, or grid fill must be fit per fold."""
+    if cfg is None:
+        return False
+    return bool(
+        cfg.features.censored_col
+        or cfg.features.outlier_policy != "none"
+        or cfg.features.transform == "boxcox"
+        or cfg.features.level_shift
+        or cfg.data.grid_policy != "strict"
+    )
+
+
 def _fold_hygiene_inputs(
     y: pd.Series,
     X: pd.DataFrame | None,
@@ -121,33 +144,63 @@ def _fold_hygiene_inputs(
     series: pd.DataFrame | None = None,
     cfg: RunConfig | None = None,
     lam: float | None = None,
-) -> tuple[pd.Series, pd.DataFrame | None]:
-    """Build fold-safe ``(y_fold, X_fold)`` cleaned on ``fold.train_start : fold.train_end``."""
-    if (
-        series is None
-        or cfg is None
-        or (not cfg.features.censored_col and cfg.features.outlier_policy == "none")
-    ):
-        return y, X
-    from ..features import apply_transform, clean_training_target
+    *,
+    fixed_lam: float | None = None,
+    use_fixed_lam: bool = False,
+) -> tuple[pd.Series, pd.DataFrame | None, float | None, np.ndarray | None]:
+    """Build fold-safe ``(y_fold, X_fold, fold_lam, y_train_orig)`` on ``train_start:train_end``.
+
+    Fits ``grid_policy`` target filling, stockout/outlier hygiene, Box-Cox ``lambda``, and
+    ``level_shift_step`` strictly on ``fold.train_start : fold.train_end`` so future validation
+    observations can never leak into earlier folds (P0-43).
+    """
+    if series is None or cfg is None or not _needs_fold_hygiene(cfg):
+        return y, X, (fixed_lam if use_fixed_lam else lam), None
+
+    from ..features.feature_engineering import level_shift_step
+    from ..features.target_hygiene import clean_training_target, fill_target_series
+    from ..transforms import apply_transform, fit_transform_lambda
 
     sub_train = series.iloc[fold.train_start : fold.train_end]
     raw_train = pd.Series(
-        pd.to_numeric(sub_train[cfg.data.target_col], errors="coerce").to_numpy(dtype=float),
+        pd.to_numeric(sub_train[cfg.data.target_col], errors="coerce")
+        .replace([np.inf, -np.inf], np.nan)
+        .to_numpy(dtype=float),
         index=y.index[fold.train_start : fold.train_end],
         name=cfg.data.target_col,
     )
-    cleaned_train, out_flag = clean_training_target(raw_train, sub_train, cfg)
-    y_train_trans = apply_transform(cleaned_train, cfg.features.transform, lam)
+    filled_train = fill_target_series(raw_train, cfg.data.grid_policy)
+    cleaned_train, out_flag = clean_training_target(filled_train, sub_train, cfg)
+    if use_fixed_lam:
+        fold_lam = fixed_lam
+    elif cfg.features.transform == "boxcox":
+        fold_lam = fit_transform_lambda(
+            cleaned_train,
+            cfg.features.transform,
+            simplex_sum=cfg.features.simplex_sum,
+        )
+    else:
+        fold_lam = lam
+
+    y_train_trans = apply_transform(cleaned_train, cfg.features.transform, fold_lam)
     y_fold = y.copy()
     y_fold.iloc[fold.train_start : fold.train_end] = y_train_trans
+
     X_fold = X
-    if X is not None and "is_outlier" in X.columns:
+    needs_outlier = X is not None and "is_outlier" in X.columns
+    needs_level_shift = X is not None and cfg.features.level_shift and "level_shift" in X.columns
+    if X is not None and (needs_outlier or needs_level_shift):
         X_fold = X.copy()
-        X_fold["is_outlier"] = 0.0
-        if out_flag is not None:
-            X_fold.loc[X_fold.index[fold.train_start : fold.train_end], "is_outlier"] = out_flag
-    return y_fold, X_fold
+        if needs_outlier:
+            X_fold["is_outlier"] = 0.0
+            if out_flag is not None:
+                X_fold.loc[X_fold.index[fold.train_start : fold.train_end], "is_outlier"] = out_flag
+        if needs_level_shift:
+            step_train = level_shift_step(y_train_trans)
+            X_fold.loc[X_fold.index[fold.train_start : fold.train_end], "level_shift"] = step_train
+            carry_val = float(step_train[-1]) if len(step_train) else 0.0
+            X_fold.loc[X_fold.index[fold.train_end : fold.val_end], "level_shift"] = carry_val
+    return y_fold, X_fold, fold_lam, cleaned_train.to_numpy(dtype=float)
 
 
 def _fit_one(
@@ -159,19 +212,15 @@ def _fit_one(
     series: pd.DataFrame | None = None,
     cfg: RunConfig | None = None,
     lam: float | None = None,
-) -> BaseModel:
-    """Fit ``est`` on ``fold``'s training window and count it (pure but for the fit itself).
-
-    Every ``.fit()`` in this module goes through here, which is the point: `_walk_folds` has six
-    branches and each fits a different number of times, so a tally maintained per branch would be
-    the kind of arithmetic that goes quietly wrong the next time a branch is added.
-    """
-    y_fold, X_fold = _fold_hygiene_inputs(y, X, fold, series, cfg, lam)
+) -> tuple[BaseModel, pd.Series, pd.DataFrame | None, float | None]:
+    """Fit ``est`` on ``fold``'s training window and count it (pure but for the fit itself)."""
+    y_fold, X_fold, fold_lam, _ = _fold_hygiene_inputs(y, X, fold, series, cfg, lam)
+    _apply_fold_lambda(est, fold_lam)
     window = y_fold.iloc[fold.train_start : fold.train_end]
     est.fit(window, _cut(X_fold, fold.train_start, fold.train_end))
     if tally is not None:
         tally.record(len(window))
-    return est
+    return est, y_fold, X_fold, fold_lam
 
 
 def _fit_predict(
@@ -186,8 +235,7 @@ def _fit_predict(
     lam: float | None = None,
 ) -> pd.DataFrame:
     """A fresh model fit on this fold's training window and asked for its validation window."""
-    y_fold, X_fold = _fold_hygiene_inputs(y, X, fold, series, cfg, lam)
-    est = _fit_one(model_factory(), y_fold, X_fold, fold, tally)
+    est, y_fold, X_fold, _fold_lam = _fit_one(model_factory(), y, X, fold, tally, series, cfg, lam)
     return _forecast_validation(est, X_fold, fold, gap, y_fold, cfg)
 
 
@@ -266,8 +314,8 @@ def _walk_folds(
         control = model_factory()
         if not control.supports_extrapolate:
             return [(p, None) for p in primaries], "per_fold"
-        _fit_one(control, y, X, base, tally, series, cfg, lam)
-        control_blind = [_predict_blind(control, X, base, f, gap, y, cfg) for f in folds]
+        control, y_base, X_base, _base_lam = _fit_one(control, y, X, base, tally, series, cfg, lam)
+        control_blind = [_predict_blind(control, X_base, base, f, gap, y_base, cfg) for f in folds]
         return list(zip(primaries, control_blind, strict=True)), "per_fold"
 
     base = folds[0]
@@ -280,14 +328,14 @@ def _walk_folds(
             (_fit_predict(model_factory, y, X, f, gap, tally, cfg, series, lam), None)
             for f in folds
         ], "unsupported"
-    _fit_one(blind, y, X, base, tally, series, cfg, lam)
+    blind, y_base, X_base, _base_lam = _fit_one(blind, y, X, base, tally, series, cfg, lam)
 
     if scheme == "expanding_stale":
         # The primary arm *is* the blind arm here, so there is no second arm and ``yhat_stale``
         # stays NULL. That is the whole point of the scheme: one identical question, asked across
         # all registered models, with nothing varying between them but the model.
         return [
-            (_predict_blind(blind, X, base, f, gap, y, cfg), None) for f in folds
+            (_predict_blind(blind, X_base, base, f, gap, y_base, cfg), None) for f in folds
         ], "extrapolate"
 
     if not blind.supports_recondition:
@@ -297,37 +345,46 @@ def _walk_folds(
         return [
             (
                 _fit_predict(model_factory, y, X, f, gap, tally, cfg, series, lam),
-                _predict_blind(blind, X, base, f, gap, y, cfg),
+                _predict_blind(blind, X_base, base, f, gap, y_base, cfg),
             )
             for f in folds
         ], "unsupported"
 
     # The frozen arm proper: a second fit on the same window, then walked forward on the real
     # observations between origins with its parameters held fixed.
-    frozen = _fit_one(model_factory(), y, X, base, tally, series, cfg, lam)
+    frozen, _y_f0, X_f0, frozen_lam = _fit_one(model_factory(), y, X, base, tally, series, cfg, lam)
 
     arms: list[tuple[pd.DataFrame, pd.DataFrame | None]] = []
     mode, cursor = "recondition", base.train_end
     for fold in folds:
+        X_cur = X_f0
+        y_cur = y_base
         if mode == "recondition" and fold.train_end > cursor:
             try:
-                y_recond = y.iloc[cursor : fold.train_end]
-                if series is not None and (
-                    cfg.features.outlier_policy != "none" or cfg.features.censored_col is not None
-                ):
-                    y_fold_clean, _ = _fold_hygiene_inputs(y, X, fold, series, cfg, lam)
-                    y_recond = y_fold_clean.iloc[cursor - fold.train_start :]
-                frozen.recondition(y_recond, _cut(X, cursor, fold.train_end))
+                y_fold_clean, X_fold_clean, _fl, _ = _fold_hygiene_inputs(
+                    y,
+                    X,
+                    fold,
+                    series,
+                    cfg,
+                    lam,
+                    fixed_lam=frozen_lam,
+                    use_fixed_lam=True,
+                )
+                y_recond = y_fold_clean.iloc[cursor : fold.train_end]
+                frozen.recondition(y_recond, _cut(X_fold_clean, cursor, fold.train_end))
+                X_cur = X_fold_clean
+                y_cur = y_fold_clean
                 cursor = fold.train_end
             except Exception as exc:  # noqa: BLE001 - fall back cleanly, never fail the cell
                 _log.debug("Frozen model recondition unsupported/failed; falling back: %s", exc)
                 mode = "unsupported"
         primary = (
-            _forecast_validation(frozen, X, fold, gap, y, cfg)
+            _forecast_validation(frozen, X_cur, fold, gap, y_cur, cfg)
             if mode == "recondition"
             else _fit_predict(model_factory, y, X, fold, gap, tally, cfg, series, lam)
         )
-        arms.append((primary, _predict_blind(blind, X, base, fold, gap, y, cfg)))
+        arms.append((primary, _predict_blind(blind, X_base, base, fold, gap, y_base, cfg)))
     return arms, mode
 
 
@@ -386,9 +443,16 @@ def backtest_cell(
         summarised once as ``outcome.staleness_gap``.
     """
     from ..features import fit_transform_lambda, regularize_series_grid
+    from ..features.target_hygiene import fill_target_series
 
-    reg_series = regularize_series_grid(series, cfg)
+    raw_grid = regularize_series_grid(series, cfg, fill_target=False)
+    reg_series = regularize_series_grid(series, cfg, fill_target=True)
     if cfg.data.date_col in reg_series.columns:
+        raw_grid = (
+            raw_grid.sort_values(cfg.data.date_col)
+            .drop_duplicates(subset=[cfg.data.date_col], keep="last")
+            .reset_index(drop=True)
+        )
         reg_series = (
             reg_series.sort_values(cfg.data.date_col)
             .drop_duplicates(subset=[cfg.data.date_col], keep="last")
@@ -408,10 +472,18 @@ def backtest_cell(
     if len(y) < len(reg_series):
         head_dropped = len(reg_series) - len(y)
         reg_series = reg_series.iloc[head_dropped:].reset_index(drop=True)
+        raw_grid = raw_grid.iloc[head_dropped:].reset_index(drop=True)
     raw_target_orig = (
         pd.to_numeric(reg_series[cfg.data.target_col], errors="coerce").to_numpy(dtype=float)
         if cfg.data.target_col in reg_series.columns and len(reg_series) == len(y)
         else invert_transform(y.to_numpy(), cfg.features.transform, lam)
+    )
+    unfilled_target_orig = (
+        pd.to_numeric(raw_grid[cfg.data.target_col], errors="coerce")
+        .replace([np.inf, -np.inf], np.nan)
+        .to_numpy(dtype=float)
+        if cfg.data.target_col in raw_grid.columns and len(raw_grid) == len(y)
+        else raw_target_orig
     )
     cens_full: np.ndarray | None = None
     if (
@@ -429,7 +501,7 @@ def backtest_cell(
     n = len(y)
     folds = make_folds(n, cfg)
     arms, refit_mode = (
-        _walk_folds(folds, y, X, model_factory, cfg, tally, reg_series, lam)
+        _walk_folds(folds, y, X, model_factory, cfg, tally, raw_grid, lam)
         if folds
         else ([], NOMINAL_MODE[cfg.backtest.scheme])
     )
@@ -464,7 +536,8 @@ def backtest_cell(
         lower = pred["yhat_lower"].to_numpy()[: fold.val_size]
         upper = pred["yhat_upper"].to_numpy()[: fold.val_size]
         y_true = raw_target_orig[fold.val_start : fold.val_end].copy()
-        y_train_orig = raw_target_orig[fold.train_start : fold.train_end].copy()
+        y_train_slice = pd.Series(unfilled_target_orig[fold.train_start : fold.train_end])
+        y_train_orig = fill_target_series(y_train_slice, cfg.data.grid_policy).to_numpy(dtype=float)
         val_dates = y_val.index
         # The control arm, selected by the same rule as the primary one so the two are comparable:
         # a gap between a raw forecast and a bias-corrected one would be measuring the correction.
@@ -514,7 +587,12 @@ def backtest_cell(
 
         if has_output_constraints(cfg.output):
             val_bounds = reg_series.iloc[fold.val_start : fold.val_end]
-            fold_oof = apply_output_constraints(fold_oof, cfg.output, bounds_df=val_bounds)
+            fold_oof = apply_output_constraints(
+                fold_oof,
+                cfg.output,
+                bounds_df=val_bounds,
+                date_col=cfg.data.date_col,
+            )
             yhat = fold_oof["yhat"].to_numpy(dtype=float)
             lower = fold_oof["yhat_lower"].to_numpy(dtype=float)
             upper = fold_oof["yhat_upper"].to_numpy(dtype=float)

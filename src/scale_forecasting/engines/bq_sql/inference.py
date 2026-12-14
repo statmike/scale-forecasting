@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from ..bigquery_names import model_ref, registry_of, source_ref
 from .identifiers import CONFIDENCE_LEVEL as _CONFIDENCE_LEVEL
 from .identifiers import MODEL_TYPE as _MODEL_TYPE
+from .identifiers import quote_bq_ident, quote_sql_string
 from .identifiers import series_filter as _series_filter
 from .identifiers import snapshot_clause as _snapshot_clause
 from .training import future_xreg_select as _future_xreg_select
@@ -22,10 +23,11 @@ if TYPE_CHECKING:
 
 def _timesfm_numeric_expr(col: str) -> str:
     """Render a BOOL/INT64/FLOAT64-safe numeric coercion expression for ``AI.FORECAST``."""
+    q_col = quote_bq_ident(col)
     return (
-        f"IF({col} IS NULL, CAST(NULL AS FLOAT64), "
-        f"COALESCE(SAFE_CAST(CAST({col} AS STRING) AS FLOAT64), "
-        f"IF(LOWER(CAST({col} AS STRING)) = 'true', 1.0, 0.0))) AS {col}"
+        f"IF({q_col} IS NULL, CAST(NULL AS FLOAT64), "
+        f"COALESCE(SAFE_CAST(CAST({q_col} AS STRING) AS FLOAT64), "
+        f"IF(LOWER(CAST({q_col} AS STRING)) = 'true', 1.0, 0.0))) AS {q_col}"
     )
 
 
@@ -41,6 +43,11 @@ def _timesfm_covariate_input_select(
 ) -> str:
     """Render the historical + future covariate input table expression for ``AI.FORECAST``."""
     idc, datec, targetc = cfg.data.ts_id_col, cfg.data.date_col, cfg.data.target_col
+    q_idc, q_datec, q_targetc = (
+        quote_bq_ident(idc),
+        quote_bq_ident(datec),
+        quote_bq_ident(targetc),
+    )
     where = _train_window_where(cfg, source, back_steps, snapshot_millis=snapshot_millis)
     sfilter = _series_filter(cfg, source, idc, snapshot_millis=snapshot_millis)
     if sfilter:
@@ -50,7 +57,7 @@ def _timesfm_covariate_input_select(
     all_covs = [*fut_cols, *past_cols]
     hist_cov_exprs = ", ".join(_timesfm_numeric_expr(c) for c in all_covs)
     hist_select = (
-        f"SELECT {idc}, {datec}, CAST({targetc} AS FLOAT64) AS {targetc}, {hist_cov_exprs} "
+        f"SELECT {q_idc}, {q_datec}, CAST({q_targetc} AS FLOAT64) AS {q_targetc}, {hist_cov_exprs} "
         f"FROM `{source}`{snap}{clause}"
     )
     if not fut_cols:
@@ -65,10 +72,10 @@ def _timesfm_covariate_input_select(
     )
     fut_cov_exprs = [
         *(_timesfm_numeric_expr(c) for c in fut_cols),
-        *(f"CAST(NULL AS FLOAT64) AS {c}" for c in past_cols),
+        *(f"CAST(NULL AS FLOAT64) AS {quote_bq_ident(c)}" for c in past_cols),
     ]
     fut_select = (
-        f"SELECT {idc}, {datec}, CAST(NULL AS FLOAT64) AS {targetc}, "
+        f"SELECT {q_idc}, {q_datec}, CAST(NULL AS FLOAT64) AS {q_targetc}, "
         f"{', '.join(fut_cov_exprs)} FROM ({fut_inner})"
     )
     return f"{hist_select}\n    UNION ALL\n    {fut_select}"
@@ -104,6 +111,11 @@ def _forecast_source(
 
     source = source_ref(cfg, dataset)
     idc, datec, targetc = cfg.data.ts_id_col, cfg.data.date_col, cfg.data.target_col
+    q_idc, q_datec, q_targetc = (
+        quote_bq_ident(idc),
+        quote_bq_ident(datec),
+        quote_bq_ident(targetc),
+    )
     # The same function the CREATE MODEL reads, so a model is never asked for more than it was
     # trained to emit. Two expressions that happened to agree is how they came to disagree.
     h = horizon if horizon is not None else trained_horizon(cfg, fold=back_steps is not None)
@@ -127,29 +139,29 @@ def _forecast_source(
             )
             cov_args = ""
             if past_cols:
-                past_list = ", ".join(f"'{c}'" for c in past_cols)
+                past_list = ", ".join(quote_sql_string(c) for c in past_cols)
                 cov_args += f"\n    past_covariate_cols => [{past_list}],"
             if fut_cols:
-                fut_list = ", ".join(f"'{c}'" for c in fut_cols)
+                fut_list = ", ".join(quote_sql_string(c) for c in fut_cols)
                 cov_args += f"\n    future_covariate_cols => [{fut_list}],"
             eff_tf_model = tf_model or "TimesFM 3.0"
             ctx_arg = f",\n    context_window => {tf_ctx}" if tf_ctx is not None else ""
             return (
                 "(\n"
                 f"  SELECT\n"
-                f"    {idc},\n"
-                f"    TIMESTAMP({datec}) AS forecast_timestamp,\n"
-                f"    {targetc}.value AS forecast_value,\n"
-                f"    {targetc}.prediction_interval_lower_bound AS "
+                f"    {q_idc},\n"
+                f"    TIMESTAMP({q_datec}) AS forecast_timestamp,\n"
+                f"    {q_targetc}.value AS forecast_value,\n"
+                f"    {q_targetc}.prediction_interval_lower_bound AS "
                 f"prediction_interval_lower_bound,\n"
-                f"    {targetc}.prediction_interval_upper_bound AS "
+                f"    {q_targetc}.prediction_interval_upper_bound AS "
                 f"prediction_interval_upper_bound\n"
                 f"  FROM AI.FORECAST(\n"
                 f"    ({cov_input}),\n"
-                f"    target_cols => ['{targetc}'],\n"
-                f"    timestamp_col => '{datec}',\n"
-                f"    id_cols => ['{idc}'],{cov_args}\n"
-                f"    model => '{eff_tf_model}',\n"
+                f"    target_cols => [{quote_sql_string(targetc)}],\n"
+                f"    timestamp_col => {quote_sql_string(datec)},\n"
+                f"    id_cols => [{quote_sql_string(idc)}],{cov_args}\n"
+                f"    model => {quote_sql_string(eff_tf_model)},\n"
                 f"    horizon => {h},\n"
                 f"    confidence_level => {_CONFIDENCE_LEVEL}{ctx_arg})\n"
                 ")"
@@ -161,18 +173,18 @@ def _forecast_source(
             where.append(sfilter)
         clause = f" WHERE {' AND '.join(where)}" if where else ""
         snap = _snapshot_clause(snapshot_millis)
-        inner = f"SELECT {idc}, {datec}, {targetc} FROM `{source}`{snap}{clause}"
+        inner = f"SELECT {q_idc}, {q_datec}, {q_targetc} FROM `{source}`{snap}{clause}"
         extra = ""
         if tf_model is not None:
-            extra += f",\n    model => '{tf_model}'"
+            extra += f",\n    model => {quote_sql_string(tf_model)}"
         if tf_ctx is not None:
             extra += f",\n    context_window => {tf_ctx}"
         return (
             "AI.FORECAST(\n"
             f"    ({inner}),\n"
-            f"    data_col => '{targetc}',\n"
-            f"    timestamp_col => '{datec}',\n"
-            f"    id_cols => ['{idc}'],\n"
+            f"    data_col => {quote_sql_string(targetc)},\n"
+            f"    timestamp_col => {quote_sql_string(datec)},\n"
+            f"    id_cols => [{quote_sql_string(idc)}],\n"
             f"    horizon => {h},\n"
             f"    confidence_level => {_CONFIDENCE_LEVEL}{extra})"
         )
@@ -210,7 +222,9 @@ def _explain_json_expr(xreg_cols: Sequence[str], alias: str = "_ex") -> str:
         f"ROUND(COALESCE({p}holiday_effect, 0.0), 6) AS holiday_effect",
     ]
     for col in xreg_cols:
-        attr_fields.append(f"ROUND(COALESCE({p}attribution_{col}, 0.0), 6) AS {col}")
+        q_col = quote_bq_ident(col)
+        q_attr = quote_bq_ident(f"attribution_{col}")
+        attr_fields.append(f"ROUND(COALESCE({p}{q_attr}, 0.0), 6) AS {q_col}")
     return (
         f"TO_JSON(STRUCT({baseline} AS baseline_score, "
         f"STRUCT({', '.join(attr_fields)}) AS attributions))"
@@ -253,12 +267,12 @@ def build_explain_forecast_query(
         call = f"ML.EXPLAIN_FORECAST(MODEL {ref}, {struct}, ({future_xreg}))"
     else:
         call = f"ML.EXPLAIN_FORECAST(MODEL {ref}, {struct})"
-    idc = cfg.data.ts_id_col
+    q_idc = quote_bq_ident(cfg.data.ts_id_col)
     return (
         f"SELECT *\n"
         f"FROM {call}\n"
         f"WHERE time_series_type = 'forecast'\n"
-        f"ORDER BY {idc}, time_series_timestamp;"
+        f"ORDER BY {q_idc}, time_series_timestamp;"
     )
 
 
@@ -317,7 +331,7 @@ def build_forecast_insert_sql(
     ``forecast_value``.
     """
     dataset_q = f"`{registry_of(dataset, registry_dataset)}.forecast_predictions`"
-    idc = cfg.data.ts_id_col
+    q_idc = quote_bq_ident(cfg.data.ts_id_col)
     xreg_cols = _xreg_cols(cfg, model_name)
     if xreg_cols:
         ref = model_ref(cfg, model_name, registry_of(dataset, registry_dataset))
@@ -336,7 +350,7 @@ def build_forecast_insert_sql(
         forecast = (
             f"(\n"
             f"  SELECT\n"
-            f"    _f.{idc}, _f.forecast_timestamp, _f.forecast_value,\n"
+            f"    _f.{q_idc}, _f.forecast_timestamp, _f.forecast_value,\n"
             f"    _f.prediction_interval_lower_bound, _f.prediction_interval_upper_bound,\n"
             f"    {explain_json} AS _explanations\n"
             f"  FROM ML.FORECAST(MODEL {ref}, {struct}, ({future_xreg})) _f\n"
@@ -344,7 +358,7 @@ def build_forecast_insert_sql(
             f"    SELECT * FROM ML.EXPLAIN_FORECAST(MODEL {ref}, {struct}, ({future_xreg}))\n"
             f"    WHERE time_series_type = 'forecast'\n"
             f"  ) _ex\n"
-            f"  ON _ex.{idc} = _f.{idc} AND _ex.time_series_timestamp = _f.forecast_timestamp\n"
+            f"  ON _ex.{q_idc} = _f.{q_idc} AND _ex.time_series_timestamp = _f.forecast_timestamp\n"
             f")"
         )
     else:
@@ -366,7 +380,7 @@ def build_forecast_insert_sql(
             f"INSERT INTO {dataset_q}\n"
             f"  ({pred_cols})\n"
             f"SELECT\n"
-            f"  @run_id, {idc}, '{model_name}', 'bigquery',\n"
+            f"  @run_id, {q_idc}, {quote_sql_string(model_name)}, 'bigquery',\n"
             f"  DATE(forecast_timestamp), forecast_value, forecast_value, forecast_value,\n"
             f"  prediction_interval_lower_bound, prediction_interval_upper_bound,"
             f" NULL,{expl_select}\n"
@@ -384,8 +398,8 @@ def build_forecast_insert_sql(
         yhat_r, lo_r, hi_r = f"{fn}(_val_c)", f"{fn}(_lo_c)", f"{fn}(_hi_c)"
     else:
         yhat_r = _sql_clamp_expr(
-            f"ROUND(SUM(_val_c) OVER (PARTITION BY {idc} ORDER BY forecast_timestamp)) "
-            f"- COALESCE(ROUND(SUM(_val_c) OVER (PARTITION BY {idc} ORDER BY forecast_timestamp "
+            f"ROUND(SUM(_val_c) OVER (PARTITION BY {q_idc} ORDER BY forecast_timestamp)) "
+            f"- COALESCE(ROUND(SUM(_val_c) OVER (PARTITION BY {q_idc} ORDER BY forecast_timestamp "
             f"ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)), 0.0)",
             fl,
             cp,
@@ -396,19 +410,19 @@ def build_forecast_insert_sql(
         f"INSERT INTO {dataset_q}\n"
         f"  ({pred_cols})\n"
         f"SELECT\n"
-        f"  @run_id, {idc}, '{model_name}', 'bigquery',\n"
+        f"  @run_id, {q_idc}, {quote_sql_string(model_name)}, 'bigquery',\n"
         f"  DATE(forecast_timestamp), _yhat_r, forecast_value, _yhat_r,\n"
         f"  LEAST(_lo_r, _yhat_r), GREATEST(_hi_r, _yhat_r), NULL,{expl_select}\n"
         f"  CURRENT_TIMESTAMP()\n"
         f"FROM (\n"
         f"  SELECT\n"
-        f"    {idc}, forecast_timestamp, forecast_value{expl_inner},\n"
+        f"    {q_idc}, forecast_timestamp, forecast_value{expl_inner},\n"
         f"    {yhat_r} AS _yhat_r,\n"
         f"    {lo_r} AS _lo_r,\n"
         f"    {hi_r} AS _hi_r\n"
         f"  FROM (\n"
         f"    SELECT\n"
-        f"      {idc}, forecast_timestamp, forecast_value{expl_inner},\n"
+        f"      {q_idc}, forecast_timestamp, forecast_value{expl_inner},\n"
         f"      {val_c} AS _val_c,\n"
         f"      {lo_c} AS _lo_c,\n"
         f"      {hi_c} AS _hi_c\n"

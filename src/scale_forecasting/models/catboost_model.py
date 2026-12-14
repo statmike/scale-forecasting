@@ -158,8 +158,12 @@ class CatboostModel(BaseModel):
         )[-horizon:]
 
     def recondition(self, y_new: pd.Series, X_new: pd.DataFrame | None = None) -> None:
+        if len(y_new) == 0:
+            return
         self._history = pd.concat([self._history, y_new.astype(float)])
         self._last_date = y_new.index[-1]
+        self._origin_offset = 0
+        self._gap_exog = None
 
     @classmethod
     def search_space(cls, trial: optuna.Trial) -> dict[str, Any]:

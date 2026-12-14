@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..monotonicity import audit_scenario_monotonicity
 from .shocks import apply_learned_ensemble_rows as _apply_learned_ensemble_rows
 from .shocks import apply_scenario_shocks
 from .shocks import build_baseline_future_frame as _build_baseline_future_frame
@@ -22,6 +23,7 @@ __all__ = [
     "_parse_single_shock",
     "_resolve_unit_cost_array",
     "apply_scenario_shocks",
+    "audit_scenario_monotonicity",
     "compare_scenario_margin_curves",
     "plot_scenarios",
     "simulate_scenarios",

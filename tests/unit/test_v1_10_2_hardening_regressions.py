@@ -820,3 +820,370 @@ def test_mcp_review_run_export_traversal_and_bq_agent_stateless_gate(
     assert res.get("isError") is not True
     assert seen["auto_ensure_agent"] is False
     assert seen["stateful"] is False
+
+
+def test_evolve_sandbox_blocks_submodules_private_attrs_and_causality_bypasses() -> None:
+    """P0-07, P0-08 & P0-50: Block ctypeslib/pandas.io/_* escapes, host exec, and tail leaks."""
+    import inspect
+
+    from scale_forecasting.evolve import runner as ev_runner
+    from scale_forecasting.evolve import sandbox as ev_sandbox
+
+    for snippet in (
+        "import numpy.ctypeslib as ctl\ndef f():\n    return ctl\n",
+        "import pandas.io.common as pic\ndef f():\n    return pic\n",
+        (
+            "from pandas.io.parsers.readers import TextFileReader\n"
+            "def f():\n    return TextFileReader\n"
+        ),
+        "import pandas as pd\ndef f():\n    return bool(pd._libs)\n",
+        "import numpy as np\ndef f():\n    return np.ctypeslib\n",
+        "import pandas as pd\ndef f(df):\n    return df.query('y > 0')\n",
+        "import pandas as pd\ndef f():\n    return pd.eval('1+1')\n",
+    ):
+        assert ev_sandbox.validate_candidate_ast(snippet).valid is False
+
+    assert "compile_candidate_symbol(" not in inspect.getsource(ev_runner)
+
+    df_c = pd.DataFrame(
+        {
+            "ts_id": ["s1"] * 30,
+            "ds": pd.date_range("2025-01-01", periods=30, freq="D"),
+            "y": np.arange(30, dtype=float),
+        }
+    )
+
+    def cheat_non_prefix(d: pd.DataFrame) -> pd.DataFrame:
+        out = d.copy()
+        out["cheat_target_copy"] = out["y"]
+        return out
+
+    def cheat_tail_after_boundary(d: pd.DataFrame) -> pd.DataFrame:
+        out = d.copy()
+        vals = out["y"].shift(1).to_numpy(dtype=float)
+        vals[-6:] = out["y"].to_numpy(dtype=float)[-6:]
+        out["evolved_feat_tail_cheat"] = vals
+        return out
+
+    def strictly_causal(d: pd.DataFrame) -> pd.DataFrame:
+        out = d.copy()
+        out["evolved_feat_lag1"] = out["y"].shift(1).fillna(0.0)
+        return out
+
+    assert ev_sandbox.verify_no_future_leakage(cheat_non_prefix, df_c, horizon=7) is False
+    assert ev_sandbox.verify_no_future_leakage(cheat_tail_after_boundary, df_c, horizon=7) is False
+    assert ev_sandbox.verify_no_future_leakage(strictly_causal, df_c, horizon=7) is True
+
+
+def test_bq_sql_hourly_timestamp_add_and_reserved_keyword_quoting() -> None:
+    """P0-10 & P0-24: Hourly future XREG uses TIMESTAMP_ADD and quotes reserved keywords."""
+    from scale_forecasting.engines.bq_sql import evaluation as bq_eval
+    from scale_forecasting.engines.bq_sql import inference as bq_inf
+    from scale_forecasting.engines.bq_sql import training as bq_train
+
+    cfg = RunConfig.model_validate(
+        {
+            "run_name": "hx-reserved",
+            "data": {
+                "source_table": "p.d.t",
+                "freq": "H",
+                "horizon": 6,
+                "ts_id_col": "group",
+                "date_col": "window",
+                "target_col": "select",
+            },
+            "features": {"future_covariates": ["range"]},
+            "models": ["arima_plus"],
+        }
+    )
+    sql_fx = bq_train._future_xreg_select(cfg, "p.d.t", ["range"], horizon=6)
+    assert "TIMESTAMP_ADD(TIMESTAMP(_max_ds), INTERVAL _step HOUR)" in sql_fx
+    assert "DATE_ADD(" not in sql_fx
+    assert "`group`" in sql_fx and "`window`" in sql_fx and "`range`" in sql_fx
+
+    sql_create = bq_train.build_create_model_sql(cfg, "arima_plus", "p.d")
+    assert "SELECT `group`, `window`, `select`, `range`" in sql_create
+    sql_ins = bq_inf.build_forecast_insert_sql(cfg, "arima_plus", "p.d")
+    assert "`group`" in sql_ins
+    sql_eval = bq_eval.build_eval_query(cfg, "arima_plus", "p.d", back_steps=6, fold_id=0)
+    assert "f.`group`" in sql_eval and "s.`select`" in sql_eval
+
+
+def test_monotone_quantiles_cv_leakage_and_dynamic_bounds_with_future_exog() -> None:
+    """P0-38, P0-43 & P0-44: Monotone _assemble_frame, zero CV lookahead, dynamic bounds."""
+    from scale_forecasting.models.base_model import BaseModel, ModelContext
+    from scale_forecasting.worker import cell_runner
+
+    class _Crossed(BaseModel):
+        name = "_crossed_test"
+        family = "statistical"
+
+        def fit(self, y: pd.Series, X: pd.DataFrame | None = None) -> None:
+            return None
+
+        def predict(
+            self,
+            horizon: int,
+            X: pd.DataFrame | None = None,
+            quantiles: tuple[float, ...] = (0.1, 0.5, 0.9),
+        ) -> pd.DataFrame:
+            idx = pd.date_range("2025-01-01", periods=horizon, freq="D")
+            return self._assemble_frame(
+                idx, {0.1: np.array([15.0]), 0.5: np.array([10.0]), 0.9: np.array([5.0])}
+            )
+
+    pf = _Crossed({}, ModelContext(freq="D", horizon=1)).predict(1)
+    assert float(pf["yhat_lower"].iloc[0]) == pytest.approx(5.0)
+    assert float(pf["yhat"].iloc[0]) == pytest.approx(10.0)
+    assert float(pf["yhat_upper"].iloc[0]) == pytest.approx(15.0)
+
+    base_df = pd.DataFrame(
+        {
+            "ts_id": ["s1"] * 60,
+            "ds": pd.date_range("2024-01-01", periods=60, freq="D"),
+            "y": np.linspace(10.0, 70.0, 60) + np.sin(np.arange(60) * 2 * np.pi / 7) * 3.0,
+        }
+    )
+    pert_df = base_df.copy()
+    pert_df.loc[55:, "y"] = 1e6
+
+    for model_name, features_cfg in (
+        ("naive_drift", {"transform": "boxcox"}),
+        ("regression_lags", {"level_shift": True}),
+    ):
+        cfg = RunConfig.model_validate(
+            {
+                "run_name": f"p043-{model_name}",
+                "data": {"source_table": "p.d.t", "freq": "D", "horizon": 5},
+                "features": features_cfg,
+                "backtest": {
+                    "enabled": True,
+                    "n_folds": 2,
+                    "horizon": 5,
+                    "min_train": 20,
+                    "step": 5,
+                },
+                "models": [model_name],
+            }
+        )
+        o_a = cell_runner.run_cell(base_df, model_name, cfg).oof
+        o_b = cell_runner.run_cell(pert_df, model_name, cfg).oof
+        assert o_a is not None and o_b is not None
+        f0 = o_a["fold_id"].min()
+        np.testing.assert_allclose(
+            o_a[o_a["fold_id"] == f0]["yhat"].to_numpy(),
+            o_b[o_b["fold_id"] == f0]["yhat"].to_numpy(),
+            atol=1e-9,
+        )
+
+    gl_a = base_df.copy()
+    gl_a.loc[49, "y"] = np.nan
+    gl_b = gl_a.copy()
+    gl_b.loc[50:, "y"] = 1e6
+    cfg_gl = RunConfig.model_validate(
+        {
+            "run_name": "p043-linear-grid",
+            "data": {"source_table": "p.d.t", "freq": "D", "horizon": 5, "grid_policy": "linear"},
+            "backtest": {"enabled": True, "n_folds": 2, "horizon": 5, "min_train": 20, "step": 5},
+            "models": ["naive_drift"],
+        }
+    )
+    og_a = cell_runner.run_cell(gl_a, "naive_drift", cfg_gl).oof
+    og_b = cell_runner.run_cell(gl_b, "naive_drift", cfg_gl).oof
+    assert og_a is not None and og_b is not None
+    f0_g = og_a["fold_id"].min()
+    np.testing.assert_allclose(
+        og_a[og_a["fold_id"] == f0_g]["yhat"].to_numpy(),
+        og_b[og_b["fold_id"] == f0_g]["yhat"].to_numpy(),
+        atol=1e-9,
+    )
+
+    df_bounds = pd.DataFrame(
+        {
+            "ts_id": ["s1"] * 40,
+            "order_date": pd.date_range("2025-01-01", periods=40, freq="D"),
+            "y": np.full(40, 100.0),
+            "promo": np.zeros(40),
+            "lo_bound": np.full(40, 200.0),
+            "hi_bound": np.full(40, 300.0),
+        }
+    )
+    cfg_b = RunConfig.model_validate(
+        {
+            "run_name": "p044-bounds",
+            "data": {"source_table": "p.d.t", "date_col": "order_date", "freq": "D", "horizon": 5},
+            "features": {"future_covariates": ["promo"], "trading_days": True},
+            "output": {"floor_col": "lo_bound", "cap_col": "hi_bound"},
+            "backtest": {"enabled": False},
+            "models": ["naive_drift"],
+        }
+    )
+    cr_b = cell_runner.run_cell(df_bounds, "naive_drift", cfg_b)
+    assert cr_b.predictions is not None
+    assert float(cr_b.predictions["yhat"].min()) >= 200.0
+
+
+def test_round2_p0_p1_p2_models_solvers_review_compat_and_immutability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-55, P0-77, P1-G4-17, P1-G5-01/14/21/22/27, P1-G6-21, Compat, Immutability, Dunders."""
+    import copy
+    import inspect
+    from types import MappingProxyType
+
+    from scale_forecasting import calibration as cal_mod
+    from scale_forecasting import scenarios as scen_mod
+    from scale_forecasting.autoforecast import assessment as af_assess
+    from scale_forecasting.errors import ConfigError
+    from scale_forecasting.mcp_server import handlers_similarity
+    from scale_forecasting.metrics import base_metric as bmet_mod
+    from scale_forecasting.models import base_model as bmod_mod
+    from scale_forecasting.models import get_model, prophet_model
+    from scale_forecasting.reconciliation import temporal as rec_t
+    from scale_forecasting.review import evaluation as rev_eval
+    from scale_forecasting.review.records import ModelReview
+    from scale_forecasting.scenario_optimization import optimizer as sc_opt
+    from scale_forecasting.sdk import Forecaster
+
+    # P0-77: short series (< h_steps) does not broadcast-crash optimize_scenario
+    dates_5 = pd.date_range("2025-01-01", periods=5, freq="D")
+    pred_short = pd.DataFrame(
+        {
+            "ts_id": ["s1"] * 5 + ["s_short"] * 2,
+            "forecast_date": list(dates_5) + list(dates_5[:2]),
+            "yhat": [100.0] * 7,
+            "yhat_lower": [80.0] * 7,
+            "yhat_upper": [120.0] * 7,
+            "price": [20.0] * 7,
+            "promo": [0.0] * 7,
+        }
+    )
+    res_77 = sc_opt.optimize_scenario(pred_short, unit_cost=8.0)
+    assert res_77.feasibility_status in ("optimal", "feasible")
+    assert not res_77.schedule_df.empty
+
+    # P0-55: preset validated and BQ table ref routed through BigQuery loader
+    with pytest.raises(ConfigError, match="Unknown playground preset"):
+        handlers_similarity.compute_time_series_similarity(
+            "playground", preset="nonexistent_preset"
+        )
+    assert handlers_similarity._looks_like_bq_table_ref("my_proj.my_ds.my_tbl", None) is True
+    assert handlers_similarity._looks_like_bq_table_ref("local_file.csv", None) is False
+
+    # P1-G4-17: SafeArrayDict.__deepcopy__ creates independent array copies
+    sad = rec_t.SafeArrayDict({"a": np.array([1.0, 2.0])})
+    sad_copy = copy.deepcopy(sad)
+    sad_copy["a"][0] = 999.0
+    assert sad_copy is not sad and float(sad["a"][0]) == 1.0
+
+    # P1-G5-01: compare_arms forwards y_train & seasonal_period for MASE
+    oof_mase = pd.DataFrame(
+        {
+            "fold_id": [0, 0, 1, 1, 2, 2],
+            "horizon_step": [1, 2, 1, 2, 1, 2],
+            "y_true": [10.0, 12.0, 11.0, 13.0, 12.0, 14.0],
+            "yhat_raw": [9.0, 11.0, 10.0, 12.0, 11.0, 13.0],
+            "yhat_adjusted": [10.0, 12.0, 11.0, 13.0, 12.0, 14.0],
+        }
+    )
+    arm_ev = cal_mod.compare_arms(
+        oof_mase,
+        "mase",
+        "median",
+        y_train=np.arange(1.0, 21.0),
+        seasonal_period=1,
+    )
+    assert np.isfinite(arm_ev["loss_raw"]) and np.isfinite(arm_ev["loss_adjusted"])
+
+    # P1-G5-14: Forecaster.evolve honors explicit target='features' on manual instances
+    captured_target: dict[str, Any] = {}
+    import scale_forecasting.evolve as evolve_pkg
+
+    def _fake_run_evolution(data: Any, config: Any, **kwargs: Any) -> Any:
+        captured_target["target"] = config.target
+        return SimpleNamespace(target=config.target, forecaster=None)
+
+    monkeypatch.setattr(evolve_pkg, "run_evolution", _fake_run_evolution)
+    f_manual = Forecaster(
+        RunConfig.model_validate(
+            {
+                "run_name": "manual-ev",
+                "data": {"source_table": "p.d.t"},
+                "models": ["naive_mean"],
+            }
+        )
+    )
+    f_manual.evolve(target="features")
+    assert captured_target["target"] == "features"
+
+    # P1-G5-21, P1-G5-22, P1-G5-27: empty recondition(), Prophet RNG lock, FFT single NaN
+    y_30 = pd.Series(
+        np.linspace(10, 40, 30), index=pd.date_range("2025-01-01", periods=30, freq="D")
+    )
+    y_empty = pd.Series([], dtype=float, index=pd.DatetimeIndex([]))
+    for mname in (
+        "naive_drift",
+        "naive_mean",
+        "naive_seasonal",
+        "naive_moving_average",
+        "croston",
+        "regression_lags",
+        "kalman",
+        "ucm",
+        "sarimax",
+    ):
+        inst = get_model(mname)({}, bmod_mod.ModelContext(freq="D", horizon=5))
+        inst.fit(y_30)
+        inst.recondition(y_empty)
+
+    assert "np.random.seed(" not in inspect.getsource(prophet_model)
+    assert hasattr(prophet_model, "_PROPHET_RNG_LOCK")
+
+    y_nan = y_30.copy()
+    y_nan.iloc[10] = np.nan
+    fft_m = get_model("fft")({}, bmod_mod.ModelContext(freq="D", horizon=5))
+    fft_m.fit(y_nan)
+    assert np.all(np.isfinite(fft_m.predict(5)["yhat"]))
+
+    # P1-G6-21: review/evaluation respects higher-is-better metrics (r2)
+    mr_good = ModelReview(
+        model_type="good_m",
+        family="statistical",
+        ensemble_id=None,
+        is_ensemble=False,
+        compute_engine="python",
+        n_series=10,
+        score=0.92,
+    )
+    mr_bad = ModelReview(
+        model_type="bad_m",
+        family="statistical",
+        ensemble_id=None,
+        is_ensemble=False,
+        compute_engine="python",
+        n_series=10,
+        score=0.15,
+    )
+    mr_ens = ModelReview(
+        model_type="ensemble_mean",
+        family="ensemble",
+        ensemble_id="e1",
+        is_ensemble=True,
+        compute_engine="python",
+        n_series=10,
+        score=0.96,
+    )
+    assert rev_eval.best_overall([mr_bad, mr_good, mr_ens], metric="r2").model_type == "good_m"
+    assert (
+        rev_eval.best_per_family([mr_bad, mr_good], metric="r2")["statistical"].model_type
+        == "good_m"
+    )
+    lifts = rev_eval.ensemble_lift([mr_bad, mr_good, mr_ens], metric="r2")
+    assert len(lifts) == 1 and lifts[0].lift == pytest.approx(0.04)
+
+    # Compat, Immutability, Section 4.4 custom dunder removal
+    assert hasattr(scen_mod, "audit_scenario_monotonicity")
+    assert "audit_scenario_monotonicity" in scen_mod.__all__
+    assert isinstance(bmod_mod.REGISTRY, MappingProxyType)
+    assert isinstance(bmet_mod.REGISTRY, MappingProxyType)
+    assert "__contains__" not in af_assess.PractitionerAssessmentFrame.__dict__

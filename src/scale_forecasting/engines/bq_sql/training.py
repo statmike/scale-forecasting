@@ -13,7 +13,7 @@ from .identifiers import POSTHOLIDAY_DAYS as _POSTHOLIDAY_DAYS
 from .identifiers import PREHOLIDAY_DAYS as _PREHOLIDAY_DAYS
 from .identifiers import cutoff_expr as _cutoff_expr
 from .identifiers import freq_for as _freq
-from .identifiers import quote_sql_string
+from .identifiers import quote_bq_ident, quote_sql_string
 from .identifiers import series_filter as _series_filter
 from .identifiers import snapshot_clause as _snapshot_clause
 
@@ -203,13 +203,15 @@ def _train_window_where(
     """
     if back_steps is None:
         return []
-    datec = cfg.data.date_col
-    conds = [f"{datec} <= {_cutoff_expr(cfg, source, back_steps, snapshot_millis=snapshot_millis)}"]
+    q_datec = quote_bq_ident(cfg.data.date_col)
+    conds = [
+        f"{q_datec} <= {_cutoff_expr(cfg, source, back_steps, snapshot_millis=snapshot_millis)}"
+    ]
     if cfg.backtest.scheme == "sliding":
         lower = _cutoff_expr(
             cfg, source, back_steps + training_width(cfg), snapshot_millis=snapshot_millis
         )
-        conds.append(f"{datec} > {lower}")
+        conds.append(f"{q_datec} > {lower}")
     return conds
 
 
@@ -226,7 +228,10 @@ def _training_select(
     ``back_steps=None`` trains on **all** history (the final true-future fit); an int restricts to a
     backtest fold's window (see `_train_window_where`).
     """
-    cols = [cfg.data.ts_id_col, cfg.data.date_col, cfg.data.target_col, *xreg_cols]
+    cols = [
+        quote_bq_ident(col)
+        for col in (cfg.data.ts_id_col, cfg.data.date_col, cfg.data.target_col, *xreg_cols)
+    ]
     where = _train_window_where(cfg, source, back_steps, snapshot_millis=snapshot_millis)
     sfilter = _series_filter(cfg, source, cfg.data.ts_id_col, snapshot_millis=snapshot_millis)
     if sfilter:
@@ -254,30 +259,36 @@ def _future_xreg_select(
       order (repeating the earliest row when a series is shorter than ``horizon``), matching the
       Python worker's recency-window future exogenous stand-in.
     """
-    idc, datec = cfg.data.ts_id_col, cfg.data.date_col
+    q_idc = quote_bq_ident(cfg.data.ts_id_col)
+    q_datec = quote_bq_ident(cfg.data.date_col)
+    q_xreg = [quote_bq_ident(col) for col in xreg_cols]
     snap = _snapshot_clause(snapshot_millis)
-    sfilter = _series_filter(cfg, source, idc, snapshot_millis=snapshot_millis)
+    sfilter = _series_filter(cfg, source, cfg.data.ts_id_col, snapshot_millis=snapshot_millis)
     if back_steps is not None:
-        cols = [idc, datec, *xreg_cols]
+        cols = [q_idc, q_datec, *q_xreg]
         cutoff = _cutoff_expr(cfg, source, back_steps, snapshot_millis=snapshot_millis)
-        where = [f"{datec} > {cutoff}"]
+        where = [f"{q_datec} > {cutoff}"]
         if back_steps > horizon:
             upper = _cutoff_expr(cfg, source, back_steps - horizon, snapshot_millis=snapshot_millis)
-            where.append(f"{datec} <= {upper}")
+            where.append(f"{q_datec} <= {upper}")
         if sfilter:
             where.append(sfilter)
         return f"SELECT {', '.join(cols)} FROM `{source}`{snap} WHERE {' AND '.join(where)}"
 
     _, unit = _freq(cfg)
     where_clause = f" WHERE {sfilter}" if sfilter else ""
-    xreg_list = ", ".join(xreg_cols)
+    xreg_list = ", ".join(q_xreg)
+    if unit == "HOUR":
+        step_date_expr = "TIMESTAMP_ADD(TIMESTAMP(_max_ds), INTERVAL _step HOUR)"
+    else:
+        step_date_expr = f"DATE_ADD(_max_ds, INTERVAL _step {unit})"
     return (
-        f"SELECT {idc}, DATE_ADD(_max_ds, INTERVAL _step {unit}) AS {datec}, {xreg_list} "
+        f"SELECT {q_idc}, {step_date_expr} AS {q_datec}, {xreg_list} "
         f"FROM ("
-        f"SELECT {idc}, {xreg_list}, "
-        f"MAX({datec}) OVER (PARTITION BY {idc}) AS _max_ds, "
-        f"ROW_NUMBER() OVER (PARTITION BY {idc} ORDER BY {datec} DESC) AS _rev_rn, "
-        f"COUNT(*) OVER (PARTITION BY {idc}) AS _n_rows "
+        f"SELECT {q_idc}, {xreg_list}, "
+        f"MAX({q_datec}) OVER (PARTITION BY {q_idc}) AS _max_ds, "
+        f"ROW_NUMBER() OVER (PARTITION BY {q_idc} ORDER BY {q_datec} DESC) AS _rev_rn, "
+        f"COUNT(*) OVER (PARTITION BY {q_idc}) AS _n_rows "
         f"FROM `{source}`{snap}{where_clause}"
         f") CROSS JOIN UNNEST(GENERATE_ARRAY(1, {horizon})) AS _step "
         f"WHERE _rev_rn = LEAST({horizon} - _step + 1, _n_rows)"

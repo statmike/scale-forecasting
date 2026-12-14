@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from ..config_schema import RunConfig
+from ..metrics import is_higher_better
 from ..registry.rows import METRIC_COLUMNS
 from .progress import STATUS_FIELDS as _STATUS_FIELDS
 from .progress import family_of
@@ -19,9 +21,6 @@ from .records import (
 from .records import (
     num as _num,
 )
-from .records import (
-    sort_key as _sort_key,
-)
 
 if TYPE_CHECKING:
     from ..settings import Settings
@@ -29,49 +28,75 @@ if TYPE_CHECKING:
 _log = logging.getLogger(__name__)
 
 
-def best_overall(models: list[ModelReview] | tuple[ModelReview, ...]) -> ModelReview | None:
-    """The single best base model (lowest ``score``); ``None`` if no base model was scored."""
+def _metric_sort_key(score: float | None, *, higher_is_better: bool) -> float:
+    """Order an optional metric score best-first with unknown/non-finite scores last."""
+    if score is None or not math.isfinite(score):
+        return math.inf
+    return -score if higher_is_better else score
+
+
+def best_overall(
+    models: list[ModelReview] | tuple[ModelReview, ...],
+    metric: str = "wape",
+) -> ModelReview | None:
+    """The single best base model under ``metric``; ``None`` if no base model was scored."""
+    higher = is_higher_better(metric)
     scored = [m for m in models if not m.is_ensemble and m.score is not None]
-    return min(scored, key=lambda m: _sort_key(m.score)) if scored else None
+    if not scored:
+        return None
+    return min(scored, key=lambda m: _metric_sort_key(m.score, higher_is_better=higher))
 
 
 def best_per_family(
     models: list[ModelReview] | tuple[ModelReview, ...],
+    metric: str = "wape",
 ) -> dict[str, ModelReview]:
-    """Map each base family to its champion (lowest-``score`` scored model in that family)."""
+    """Map each base family to its champion under ``metric``."""
+    higher = is_higher_better(metric)
     best: dict[str, ModelReview] = {}
     for m in models:
         if m.is_ensemble or m.score is None:
             continue
         cur = best.get(m.family)
-        if cur is None or cur.score is None or m.score < cur.score:
+        is_better = (
+            cur is None
+            or cur.score is None
+            or ((m.score > cur.score) if higher else (m.score < cur.score))
+        )
+        if is_better:
             best[m.family] = m
     return best
 
 
 def ensemble_lift(
     models: list[ModelReview] | tuple[ModelReview, ...],
+    metric: str = "wape",
 ) -> list[EnsembleLift]:
     """Score each ensemble's improvement over the best base model, best lift first.
 
     Empty when there is no scored base model to compare against, or no scored ensemble.
     """
-    champ = best_overall(models)
+    higher = is_higher_better(metric)
+    champ = best_overall(models, metric=metric)
     if champ is None or champ.score is None:
         return []
     champ_score = champ.score
-    lifts = [
-        EnsembleLift(
-            model_type=m.model_type,
-            score=m.score,
-            best_base_model=champ.model_type,
-            best_base_score=champ_score,
-            lift=champ_score - m.score,
-            lift_pct=((champ_score - m.score) / champ_score if champ_score else None),
+    lifts: list[EnsembleLift] = []
+    for m in models:
+        if not m.is_ensemble or m.score is None:
+            continue
+        lift = (m.score - champ_score) if higher else (champ_score - m.score)
+        denom = abs(champ_score)
+        lifts.append(
+            EnsembleLift(
+                model_type=m.model_type,
+                score=m.score,
+                best_base_model=champ.model_type,
+                best_base_score=champ_score,
+                lift=lift,
+                lift_pct=(lift / denom) if denom else None,
+            )
         )
-        for m in models
-        if m.is_ensemble and m.score is not None
-    ]
     return sorted(lifts, key=lambda x: x.lift, reverse=True)
 
 
@@ -262,18 +287,24 @@ def _assemble_review(
     else:
         models = [_model_review_from_leaderboard(r, prediction_counts) for r in leaderboard_rows]
     models = _attach_cohorts(models, coverage_rows or [], comparable_rows or [])
-    # best-first: scored models by ascending error, unscored last (stable within group).
-    models.sort(key=lambda m: (m.score is None, m.score if m.score is not None else 0.0))
+    # best-first: scored models by metric direction, unscored last (stable within group).
+    higher = is_higher_better(decision_metric)
+    models.sort(
+        key=lambda m: (
+            m.score is None,
+            _metric_sort_key(m.score, higher_is_better=higher),
+        )
+    )
     return RunReview(
         run_id=run_id,
         status=(summary or {}).get("status"),
         decision_metric=decision_metric,
         n_series=n_series,
         models=tuple(models),
-        best_per_family=best_per_family(models),
-        best_overall=best_overall(models),
+        best_per_family=best_per_family(models, metric=decision_metric),
+        best_overall=best_overall(models, metric=decision_metric),
         ensembles=tuple(m for m in models if m.is_ensemble),
-        ensemble_lift=tuple(ensemble_lift(models)),
+        ensemble_lift=tuple(ensemble_lift(models, metric=decision_metric)),
     )
 
 

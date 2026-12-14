@@ -84,6 +84,16 @@ def snapshot_clause(snapshot_millis: int | None) -> str:
 _snapshot_clause = snapshot_clause
 
 
+def _quote_ident_expr(expr: str) -> str:
+    """Quote a bare or ``alias.col`` SQL column expression safely with backticks."""
+    if "`" in expr:
+        return expr
+    if "." in expr:
+        alias, col = expr.split(".", 1)
+        return f"{validate_bq_ident(alias)}.{quote_bq_ident(col)}"
+    return quote_bq_ident(expr)
+
+
 def series_filter(
     cfg: RunConfig, source: str, id_expr: str, *, snapshot_millis: int | None = None
 ) -> str:
@@ -96,11 +106,12 @@ def series_filter(
     limit = cfg.data.series_limit
     if limit is None:
         return ""
-    idc = cfg.data.ts_id_col
+    q_idc = quote_bq_ident(cfg.data.ts_id_col)
+    q_id_expr = _quote_ident_expr(id_expr)
     snap = _snapshot_clause(snapshot_millis)
     return (
-        f"{id_expr} IN (SELECT {idc} FROM `{source}`{snap} "
-        f"GROUP BY {idc} ORDER BY {idc} LIMIT {limit})"
+        f"{q_id_expr} IN (SELECT {q_idc} FROM `{source}`{snap} "
+        f"GROUP BY {q_idc} ORDER BY {q_idc} LIMIT {limit})"
     )
 
 
@@ -118,16 +129,14 @@ def _cutoff_expr(
     one date span, so this is exact; note it if your series end on different dates.
     """
     _, unit = _freq(cfg)
+    q_datec = quote_bq_ident(cfg.data.date_col)
     snap = _snapshot_clause(snapshot_millis)
     if unit == "HOUR":
         return (
-            f"(SELECT TIMESTAMP_SUB(TIMESTAMP(MAX({cfg.data.date_col})), "
+            f"(SELECT TIMESTAMP_SUB(TIMESTAMP(MAX({q_datec})), "
             f"INTERVAL {back_steps} HOUR) FROM `{source}`{snap})"
         )
-    return (
-        f"(SELECT DATE_SUB(MAX({cfg.data.date_col}), INTERVAL {back_steps} {unit}) "
-        f"FROM `{source}`{snap})"
-    )
+    return f"(SELECT DATE_SUB(MAX({q_datec}), INTERVAL {back_steps} {unit}) FROM `{source}`{snap})"
 
 
 def fold_plan(cfg: RunConfig) -> list[tuple[int, int]]:

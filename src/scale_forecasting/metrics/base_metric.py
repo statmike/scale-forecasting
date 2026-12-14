@@ -28,7 +28,9 @@ Public surface: ``BaseMetric``, ``MetricContext``, ``MetricDirection``, ``regist
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Literal
 
 import numpy as np
@@ -224,4 +226,4 @@ def register(metric_cls: type[BaseMetric]) -> type[BaseMetric]:
     return metric_cls
 
 
-REGISTRY = _REGISTRY
+REGISTRY: Mapping[str, type[BaseMetric]] = MappingProxyType(_REGISTRY)

@@ -109,10 +109,16 @@ class AutoArima(BaseModel):
         return self._assemble_frame(ds, qmap, raw=invert_transform(mean, t, lam))
 
     def recondition(self, y_new: pd.Series, X_new: pd.DataFrame | None = None) -> None:
-        self._y_history = pd.concat([self._y_history, y_new.astype(float)])
-        if self._x_history is not None and X_new is not None:
+        if len(y_new) == 0:
+            return
+        if self._x_history is not None:
+            if X_new is None or len(X_new) != len(y_new):
+                raise ModelError("auto_arima.recondition requires X_new matching len(y_new)")
             self._x_history = pd.concat([self._x_history, X_new.astype(float)])
+        self._y_history = pd.concat([self._y_history, y_new.astype(float)])
         self._last_date = y_new.index[-1]
+        self._origin_offset = 0
+        self._gap_exog = None
         self._reconditioned = True
 
     def diagnostics(self) -> dict[str, Any]:

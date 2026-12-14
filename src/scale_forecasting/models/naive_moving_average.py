@@ -74,11 +74,15 @@ class NaiveMovingAverage(BaseModel):
         return self._assemble_frame(ds, qmap, raw=invert_transform(mean, t, lam))
 
     def recondition(self, y_new: pd.Series, X_new: pd.DataFrame | None = None) -> None:
+        if len(y_new) == 0:
+            return
         vals = np.concatenate([self._history, y_new.astype(float).to_numpy()])
         self._history = vals
         window = self._window
         self._level = float(np.mean(vals[-window:]))
         self._last_date = y_new.index[-1]
+        self._origin_offset = 0
+        self._gap_exog = None
         if len(vals) > window:
             prefix = np.concatenate([[0.0], np.cumsum(vals)])
             t = np.arange(window, len(vals))

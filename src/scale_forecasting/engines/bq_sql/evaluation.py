@@ -8,6 +8,7 @@ from ..bigquery_names import model_ref, registry_of, source_ref
 from .identifiers import MODEL_TYPE as _MODEL_TYPE
 from .identifiers import cutoff_expr as _cutoff_expr
 from .identifiers import freq_for as _freq
+from .identifiers import quote_bq_ident, quote_sql_string
 from .identifiers import series_filter as _series_filter
 from .identifiers import snapshot_clause as _snapshot_clause
 from .inference import build_forecast_insert_sql
@@ -54,7 +55,9 @@ def build_eval_query(
     over the other. The absolute distance is not lost either way; ``cutoff_date`` is on every row.
     """
     source = source_ref(cfg, dataset)
-    idc, datec, targetc = cfg.data.ts_id_col, cfg.data.date_col, cfg.data.target_col
+    q_idc = quote_bq_ident(cfg.data.ts_id_col)
+    q_datec = quote_bq_ident(cfg.data.date_col)
+    q_targetc = quote_bq_ident(cfg.data.target_col)
     forecast = _forecast_source(
         cfg,
         model_name,
@@ -73,27 +76,27 @@ def build_eval_query(
     is_subdaily = unit == "HOUR"
     if is_subdaily:
         f_date_expr = "TIMESTAMP(f.forecast_timestamp)"
-        s_date_expr = f"TIMESTAMP(s.{datec})"
+        s_date_expr = f"TIMESTAMP(s.{q_datec})"
         step_expr = (
             f"TIMESTAMP_DIFF(TIMESTAMP(f.forecast_timestamp), TIMESTAMP(c.cutoff_date), {unit})"
         )
     else:
         f_date_expr = "DATE(f.forecast_timestamp)"
-        s_date_expr = f"s.{datec}"
+        s_date_expr = f"s.{q_datec}"
         step_expr = f"DATE_DIFF(DATE(f.forecast_timestamp), c.cutoff_date, {unit})"
     embargo = f"\nWHERE {step_expr} > {gap}" if gap else ""
     offset = f" - {gap}" if gap else ""
     return (
         f"SELECT\n"
-        f"  f.{idc} AS ts_id, {f_date_expr} AS forecast_date,\n"
-        f"  s.{targetc} AS y_true, f.forecast_value AS yhat,\n"
+        f"  f.{q_idc} AS ts_id, {f_date_expr} AS forecast_date,\n"
+        f"  s.{q_targetc} AS y_true, f.forecast_value AS yhat,\n"
         f"  f.prediction_interval_lower_bound AS yhat_lower,\n"
         f"  f.prediction_interval_upper_bound AS yhat_upper,\n"
         f"  c.cutoff_date AS cutoff_date,\n"
         f"  {step_expr}{offset} AS horizon_step\n"
         f"FROM {forecast} f\n"
         f"JOIN `{source}`{snap} s\n"
-        f"  ON s.{idc} = f.{idc} AND {s_date_expr} = {f_date_expr}\n"
+        f"  ON s.{q_idc} = f.{q_idc} AND {s_date_expr} = {f_date_expr}\n"
         f"CROSS JOIN (SELECT {cutoff} AS cutoff_date) c{embargo}\n"
         f"ORDER BY ts_id, forecast_date;"
     )
@@ -111,6 +114,11 @@ def build_history_query(
     """
     source = source_ref(cfg, dataset)
     idc, datec, targetc = cfg.data.ts_id_col, cfg.data.date_col, cfg.data.target_col
+    q_idc, q_datec, q_targetc = (
+        quote_bq_ident(idc),
+        quote_bq_ident(datec),
+        quote_bq_ident(targetc),
+    )
     sfilter = _series_filter(cfg, source, idc, snapshot_millis=snapshot_millis)
     clause = f"\nWHERE {sfilter}" if sfilter else ""
     snap = _snapshot_clause(snapshot_millis)
@@ -121,9 +129,9 @@ def build_history_query(
             - {idc, datec, targetc, "ts_id", "ds", "y"}
         )
         if hier_cols:
-            extra_cols = ", " + ", ".join(hier_cols)
+            extra_cols = ", " + ", ".join(quote_bq_ident(col) for col in hier_cols)
     return (
-        f"SELECT {idc} AS ts_id, {datec} AS ds, {targetc} AS y{extra_cols}\n"
+        f"SELECT {q_idc} AS ts_id, {q_datec} AS ds, {q_targetc} AS y{extra_cols}\n"
         f"FROM `{source}`{snap}{clause}\n"
         f"ORDER BY ts_id, ds;"
     )
@@ -140,10 +148,11 @@ def build_series_ids_query(
     """
     source = source_ref(cfg, dataset)
     idc = cfg.data.ts_id_col
+    q_idc = quote_bq_ident(idc)
     sfilter = _series_filter(cfg, source, idc, snapshot_millis=snapshot_millis)
     clause = f"\nWHERE {sfilter}" if sfilter else ""
     snap = _snapshot_clause(snapshot_millis)
-    return f"SELECT DISTINCT {idc} AS ts_id\nFROM `{source}`{snap}{clause}\nORDER BY ts_id;"
+    return f"SELECT DISTINCT {q_idc} AS ts_id\nFROM `{source}`{snap}{clause}\nORDER BY ts_id;"
 
 
 def build_series_count_query(
@@ -161,10 +170,11 @@ def build_series_count_query(
     """
     source = source_ref(cfg, dataset)
     idc = cfg.data.ts_id_col
+    q_idc = quote_bq_ident(idc)
     sfilter = _series_filter(cfg, source, idc, snapshot_millis=snapshot_millis)
     clause = f"\nWHERE {sfilter}" if sfilter else ""
     snap = _snapshot_clause(snapshot_millis)
-    return f"SELECT COUNT(DISTINCT {idc}) AS n_series\nFROM `{source}`{snap}{clause};"
+    return f"SELECT COUNT(DISTINCT {q_idc}) AS n_series\nFROM `{source}`{snap}{clause};"
 
 
 def build_setup_statements(
@@ -301,11 +311,11 @@ def build_arima_evaluate_query(
     if base_model_name(model_name) not in _MODEL_TYPE:
         return None
     ref = model_ref(cfg, model_name, registry_of(dataset, registry_dataset))
-    idc = cfg.data.ts_id_col
+    q_idc = quote_bq_ident(cfg.data.ts_id_col)
     return (
         f"SELECT *\n"
         f"FROM ML.ARIMA_EVALUATE(MODEL {ref}, STRUCT(FALSE AS show_all_candidate_models))\n"
-        f"ORDER BY {idc};"
+        f"ORDER BY {q_idc};"
     )
 
 
@@ -325,8 +335,8 @@ def build_arima_coefficients_query(
     if base_model_name(model_name) not in _MODEL_TYPE:
         return None
     ref = model_ref(cfg, model_name, registry_of(dataset, registry_dataset))
-    idc = cfg.data.ts_id_col
-    return f"SELECT *\nFROM ML.ARIMA_COEFFICIENTS(MODEL {ref})\nORDER BY {idc};"
+    q_idc = quote_bq_ident(cfg.data.ts_id_col)
+    return f"SELECT *\nFROM ML.ARIMA_COEFFICIENTS(MODEL {ref})\nORDER BY {q_idc};"
 
 
 def build_detect_anomalies_query(
@@ -354,6 +364,11 @@ def build_detect_anomalies_query(
         )
     prob = float(anomaly_prob_threshold)
     idc, datec, targetc = cfg.data.ts_id_col, cfg.data.date_col, cfg.data.target_col
+    q_idc, q_datec, q_targetc = (
+        quote_bq_ident(idc),
+        quote_bq_ident(datec),
+        quote_bq_ident(targetc),
+    )
     _, unit = _freq(cfg)
     ds_cast = "TIMESTAMP" if unit == "HOUR" else "DATE"
     base_name = base_model_name(model_name)
@@ -364,22 +379,22 @@ def build_detect_anomalies_query(
         back_steps = cutoff_back_steps if cutoff_back_steps is not None else cfg.data.horizon
         cutoff = _cutoff_expr(cfg, source, back_steps, snapshot_millis=snapshot_millis)
         sfilter = _series_filter(cfg, source, idc, snapshot_millis=snapshot_millis)
-        hist_where = [f"{datec} <= {cutoff}"]
-        target_where = [f"{datec} > {cutoff}"]
+        hist_where = [f"{q_datec} <= {cutoff}"]
+        target_where = [f"{q_datec} > {cutoff}"]
         if sfilter:
             hist_where.append(sfilter)
             target_where.append(sfilter)
         hist_sql = (
-            f"SELECT {idc}, {datec}, {targetc} FROM `{source}`{snap} "
+            f"SELECT {q_idc}, {q_datec}, {q_targetc} FROM `{source}`{snap} "
             f"WHERE {' AND '.join(hist_where)}"
         )
         target_sql = (
-            f"SELECT {idc}, {datec}, {targetc} FROM `{source}`{snap} "
+            f"SELECT {q_idc}, {q_datec}, {q_targetc} FROM `{source}`{snap} "
             f"WHERE {' AND '.join(target_where)}"
         )
         return (
             f"SELECT\n"
-            f"  {idc} AS ts_id,\n"
+            f"  {q_idc} AS ts_id,\n"
             f"  {ds_cast}(time_series_timestamp) AS ds,\n"
             f"  CAST(time_series_data AS FLOAT64) AS y,\n"
             f"  is_anomaly,\n"
@@ -389,9 +404,9 @@ def build_detect_anomalies_query(
             f"FROM AI.DETECT_ANOMALIES(\n"
             f"  ({hist_sql}),\n"
             f"  ({target_sql}),\n"
-            f"  data_col => '{targetc}',\n"
-            f"  timestamp_col => '{datec}',\n"
-            f"  id_cols => ['{idc}'],\n"
+            f"  data_col => {quote_sql_string(targetc)},\n"
+            f"  timestamp_col => {quote_sql_string(datec)},\n"
+            f"  id_cols => [{quote_sql_string(idc)}],\n"
             f"  anomaly_prob_threshold => {prob})\n"
             f"ORDER BY ts_id, ds;"
         )
@@ -404,9 +419,9 @@ def build_detect_anomalies_query(
     ref = model_ref(cfg, model_name, registry_of(dataset, registry_dataset), run_id=run_id)
     return (
         f"SELECT\n"
-        f"  {idc} AS ts_id,\n"
-        f"  {ds_cast}({datec}) AS ds,\n"
-        f"  CAST({targetc} AS FLOAT64) AS y,\n"
+        f"  {q_idc} AS ts_id,\n"
+        f"  {ds_cast}({q_datec}) AS ds,\n"
+        f"  CAST({q_targetc} AS FLOAT64) AS y,\n"
         f"  is_anomaly,\n"
         f"  anomaly_probability,\n"
         f"  lower_bound,\n"
@@ -444,30 +459,36 @@ def build_detect_change_points_query(
 
     source = source_ref(cfg, dataset)
     idc, datec, targetc = cfg.data.ts_id_col, cfg.data.date_col, cfg.data.target_col
+    q_idc, q_datec, q_targetc = (
+        quote_bq_ident(idc),
+        quote_bq_ident(datec),
+        quote_bq_ident(targetc),
+    )
     _, unit = _freq(cfg)
     ts_cast = "TIMESTAMP" if unit == "HOUR" else "DATE"
     diff_fn = "TIMESTAMP_DIFF" if unit == "HOUR" else "DATE_DIFF"
     snap = _snapshot_clause(snapshot_millis)
     sfilter = _series_filter(cfg, source, idc, snapshot_millis=snapshot_millis)
     where_clause = f" WHERE {sfilter}" if sfilter else ""
-    source_sql = f"SELECT {idc}, {datec}, {targetc} FROM `{source}`{snap}{where_clause}"
+    source_sql = f"SELECT {q_idc}, {q_datec}, {q_targetc} FROM `{source}`{snap}{where_clause}"
     gap_filter = "\nWHERE is_gap_edge = FALSE" if exclude_gap_edges else ""
     return (
         f"WITH _gaps AS (\n"
         f"  SELECT\n"
-        f"    {idc} AS ts_id,\n"
-        f"    {ts_cast}(LAG({datec}) OVER (PARTITION BY {idc} ORDER BY {datec})) AS last_before,\n"
-        f"    {ts_cast}({datec}) AS first_after,\n"
+        f"    {q_idc} AS ts_id,\n"
+        f"    {ts_cast}(LAG({q_datec}) OVER (PARTITION BY {q_idc} "
+        f"ORDER BY {q_datec})) AS last_before,\n"
+        f"    {ts_cast}({q_datec}) AS first_after,\n"
         f"    {diff_fn}(\n"
-        f"      {ts_cast}({datec}),\n"
-        f"      {ts_cast}(LAG({datec}) OVER (PARTITION BY {idc} ORDER BY {datec})),\n"
+        f"      {ts_cast}({q_datec}),\n"
+        f"      {ts_cast}(LAG({q_datec}) OVER (PARTITION BY {q_idc} ORDER BY {q_datec})),\n"
         f"      {unit}\n"
         f"    ) - 1 AS missing_steps\n"
         f"  FROM `{source}`{snap}{where_clause}\n"
         f"),\n"
         f"_cp AS (\n"
         f"  SELECT\n"
-        f"    {idc} AS ts_id,\n"
+        f"    {q_idc} AS ts_id,\n"
         f"    {ts_cast}(begin_timestamp) AS begin_date,\n"
         f"    {ts_cast}(end_timestamp) AS end_date,\n"
         f"    metrics.count AS window_count,\n"
@@ -478,9 +499,9 @@ def build_detect_change_points_query(
         f"    status\n"
         f"  FROM ML.DETECT_CHANGE_POINTS(\n"
         f"    ({source_sql}),\n"
-        f"    timestamp_col => '{datec}',\n"
-        f"    data_col => '{targetc}',\n"
-        f"    id_cols => ['{idc}'])\n"
+        f"    timestamp_col => {quote_sql_string(datec)},\n"
+        f"    data_col => {quote_sql_string(targetc)},\n"
+        f"    id_cols => [{quote_sql_string(idc)}])\n"
         f"  WHERE begin_timestamp IS NOT NULL\n"
         f"),\n"
         f"_tagged AS (\n"

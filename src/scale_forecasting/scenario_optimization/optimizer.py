@@ -360,16 +360,20 @@ def optimize_scenario(
         base_yhat[i, :] = yh_b
 
         if "yhat_lower" in grp_b.columns:
-            yl_raw = pd.to_numeric(grp_b["yhat_lower"], errors="coerce").to_numpy(dtype=float)[
-                :h_steps
-            ]
+            yl_raw = pd.to_numeric(grp_b["yhat_lower"], errors="coerce").to_numpy(dtype=float)
+            if yl_raw.size == 0:
+                yl_raw = np.full(h_steps, np.nan, dtype=float)
+            else:
+                yl_raw = np.resize(yl_raw, h_steps) if len(yl_raw) < h_steps else yl_raw[:h_steps]
             yl_b = np.where(np.isfinite(yl_raw), yl_raw, 0.8 * yh_b)
         else:
             yl_b = np.maximum(0.0, 0.85 * yh_b)
         if "yhat_upper" in grp_b.columns:
-            yu_raw = pd.to_numeric(grp_b["yhat_upper"], errors="coerce").to_numpy(dtype=float)[
-                :h_steps
-            ]
+            yu_raw = pd.to_numeric(grp_b["yhat_upper"], errors="coerce").to_numpy(dtype=float)
+            if yu_raw.size == 0:
+                yu_raw = np.full(h_steps, np.nan, dtype=float)
+            else:
+                yu_raw = np.resize(yu_raw, h_steps) if len(yu_raw) < h_steps else yu_raw[:h_steps]
             yu_b = np.where(np.isfinite(yu_raw), yu_raw, 1.2 * yh_b)
         else:
             yu_b = 1.15 * yh_b

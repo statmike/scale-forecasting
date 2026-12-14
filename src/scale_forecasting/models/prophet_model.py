@@ -11,6 +11,7 @@ frame when present.
 
 from __future__ import annotations
 
+import threading
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -33,6 +34,7 @@ _INTERVAL_WIDTH = 0.8  # ~10/90 band; sigma is backed out from it for arbitrary 
 # draw is seeded, and the process-wide RNG state is put back exactly as it was found: seeding
 # globally on a worker that fits thousands of cells would reach well past this model.
 _UNCERTAINTY_SEED = 0
+_PROPHET_RNG_LOCK = threading.Lock()
 
 
 class ProphetModel(BaseModel):
@@ -105,12 +107,14 @@ class ProphetModel(BaseModel):
 
         from scipy.stats import norm  # lazy: keep scipy off the module top (lean launch point)
 
-        rng_state = np.random.get_state()
-        np.random.seed(_UNCERTAINTY_SEED)
-        try:
-            fc = self._model.predict(future)
-        finally:
-            np.random.set_state(rng_state)
+        local_rng = np.random.RandomState(_UNCERTAINTY_SEED)
+        with _PROPHET_RNG_LOCK:
+            rng_state = np.random.get_state()
+            try:
+                np.random.set_state(local_rng.get_state())
+                fc = self._model.predict(future)
+            finally:
+                np.random.set_state(rng_state)
 
         mean = fc["yhat"].to_numpy(dtype=float)
         # Back out sigma from Prophet's symmetric interval, then place any quantile.

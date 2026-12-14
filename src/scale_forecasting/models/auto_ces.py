@@ -91,8 +91,12 @@ class AutoCes(BaseModel):
         return self._assemble_frame(ds, qmap, raw=invert_transform(mean, t, lam))
 
     def recondition(self, y_new: pd.Series, X_new: pd.DataFrame | None = None) -> None:
+        if len(y_new) == 0:
+            return
         self._y_history = pd.concat([self._y_history, y_new.astype(float)])
         self._last_date = y_new.index[-1]
+        self._origin_offset = 0
+        self._gap_exog = None
         self._reconditioned = True
 
     @classmethod

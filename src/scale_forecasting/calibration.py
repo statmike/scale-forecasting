@@ -471,12 +471,27 @@ def _cumulative_round(arr: np.ndarray) -> np.ndarray:
     return out
 
 
+def _select_bounds_frame(
+    bounds_df: pd.DataFrame | Sequence[pd.DataFrame | None] | None,
+    col_name: str,
+) -> pd.DataFrame | None:
+    """Return the first non-empty candidate DataFrame containing ``col_name``."""
+    if bounds_df is None:
+        return None
+    if isinstance(bounds_df, pd.DataFrame):
+        return bounds_df if (not bounds_df.empty and col_name in bounds_df.columns) else None
+    for cand in bounds_df:
+        if cand is not None and not cand.empty and col_name in cand.columns:
+            return cand
+    return None
+
+
 def _resolve_bound_array(
     n: int,
     scalar_bound: float | None,
     col_name: str | None,
     df: pd.DataFrame,
-    bounds_df: pd.DataFrame | None,
+    bounds_df: pd.DataFrame | Sequence[pd.DataFrame | None] | None,
     *,
     default: float,
     combine_fn: Any,
@@ -488,21 +503,22 @@ def _resolve_bound_array(
         return bound
 
     col_vals: np.ndarray | None = None
+    active_bounds = _select_bounds_frame(bounds_df, col_name)
     if col_name in df.columns:
         col_vals = pd.to_numeric(df[col_name], errors="coerce").to_numpy(dtype=float)
-    elif bounds_df is not None and not bounds_df.empty and col_name in bounds_df.columns:
+    elif active_bounds is not None:
         df_date_col = next(
             (c for c in (date_col, "ds", "forecast_date") if c and c in df.columns),
             None,
         )
         b_date_col = next(
-            (c for c in (date_col, "ds", "forecast_date") if c and c in bounds_df.columns),
+            (c for c in (date_col, "ds", "forecast_date") if c and c in active_bounds.columns),
             None,
         )
         if df_date_col is not None and b_date_col is not None:
             b_map = (
-                bounds_df[[b_date_col, col_name]]
-                .assign(_dt=pd.to_datetime(bounds_df[b_date_col]))
+                active_bounds[[b_date_col, col_name]]
+                .assign(_dt=pd.to_datetime(active_bounds[b_date_col]))
                 .drop_duplicates(subset=["_dt"], keep="last")
                 .set_index("_dt")[col_name]
             )
@@ -510,20 +526,22 @@ def _resolve_bound_array(
                 pd.to_datetime(df[df_date_col]).map(b_map), errors="coerce"
             ).to_numpy(dtype=float)
             if np.isfinite(aligned).any():
-                raw_b = pd.to_numeric(bounds_df[col_name], errors="coerce").dropna()
+                raw_b = pd.to_numeric(active_bounds[col_name], errors="coerce").dropna()
                 fallback_val = float(raw_b.iloc[-1]) if not raw_b.empty else np.nan
                 col_vals = np.where(np.isfinite(aligned), aligned, fallback_val)
-        elif df_date_col is not None and isinstance(bounds_df.index, pd.DatetimeIndex):
-            b_map = bounds_df[col_name]
+        elif df_date_col is not None and isinstance(active_bounds.index, pd.DatetimeIndex):
+            b_map = active_bounds[col_name]
             aligned = pd.to_numeric(
                 pd.to_datetime(df[df_date_col]).map(b_map), errors="coerce"
             ).to_numpy(dtype=float)
             if np.isfinite(aligned).any():
-                raw_b = pd.to_numeric(bounds_df[col_name], errors="coerce").dropna()
+                raw_b = pd.to_numeric(active_bounds[col_name], errors="coerce").dropna()
                 fallback_val = float(raw_b.iloc[-1]) if not raw_b.empty else np.nan
                 col_vals = np.where(np.isfinite(aligned), aligned, fallback_val)
         if col_vals is None:
-            raw_b_arr = pd.to_numeric(bounds_df[col_name], errors="coerce").to_numpy(dtype=float)
+            raw_b_arr = pd.to_numeric(active_bounds[col_name], errors="coerce").to_numpy(
+                dtype=float
+            )
             if len(raw_b_arr) == n:
                 col_vals = raw_b_arr
             else:
@@ -552,10 +570,10 @@ def _round_array(arr: np.ndarray, mode: str) -> np.ndarray:
 def apply_output_constraints(
     df: pd.DataFrame,
     output_cfg: OutputConfig | None,
-    bounds_df: pd.DataFrame | None = None,
+    bounds_df: pd.DataFrame | Sequence[pd.DataFrame | None] | None = None,
     *,
     date_col: str | None = None,
-    bounds_source: pd.DataFrame | None = None,
+    bounds_source: pd.DataFrame | Sequence[pd.DataFrame | None] | None = None,
 ) -> pd.DataFrame:
     """Apply physical bounds (``floor``, ``cap``, ``floor_col``, ``cap_col``) and discrete
     ``integer_rounding`` post-calibration (pure).
@@ -715,7 +733,14 @@ def _leave_one_fold_out(oof: pd.DataFrame, quantiles: Sequence[float], arm: str)
     return out
 
 
-def compare_arms(oof: pd.DataFrame, metric: str, arm: str = "median") -> dict[str, Any]:
+def compare_arms(
+    oof: pd.DataFrame,
+    metric: str,
+    arm: str = "median",
+    *,
+    y_train: Sequence[float] | np.ndarray | None = None,
+    seasonal_period: int = 1,
+) -> dict[str, Any]:
     """Score `raw` against the corrected arm on held-out folds — the diagnostic, not a by-product.
 
     Two corrections could be graded here and only one is the one we ship. The `yhat_adjusted` column
@@ -762,8 +787,20 @@ def compare_arms(oof: pd.DataFrame, metric: str, arm: str = "median") -> dict[st
     if not keep.any():
         return {**blank, "basis": basis}
 
+    y_train_arr = (
+        np.asarray(y_train, dtype=float) if y_train is not None and len(y_train) > 0 else None
+    )
+
     def _loss(y_arr: np.ndarray, pred: np.ndarray) -> float:
-        return loss_of(metric, compute_metrics(y_arr, pred).get(metric, float("nan")))
+        return loss_of(
+            metric,
+            compute_metrics(
+                y_arr,
+                pred,
+                y_train=y_train_arr,
+                seasonal_period=seasonal_period,
+            ).get(metric, float("nan")),
+        )
 
     raw_loss, adj_loss = _loss(y[keep], raw[keep]), _loss(y[keep], adjusted[keep])
     # Relative improvement of the adjusted arm over raw. Positive means the correction helped.
@@ -796,7 +833,14 @@ def compare_arms(oof: pd.DataFrame, metric: str, arm: str = "median") -> dict[st
     }
 
 
-def select_arm(oof: pd.DataFrame | None, metric: str, fallback: str) -> tuple[str, str]:
+def select_arm(
+    oof: pd.DataFrame | None,
+    metric: str,
+    fallback: str,
+    *,
+    y_train: Sequence[float] | np.ndarray | None = None,
+    seasonal_period: int = 1,
+) -> tuple[str, str]:
     """Choose this cell's point-forecast arm from its own held-out folds. Returns (arm, decision).
 
     `fallback` is the fleetwide arm the run would have used — `config.corrected_arm_for(metric)`,
@@ -837,7 +881,13 @@ def select_arm(oof: pd.DataFrame | None, metric: str, fallback: str) -> tuple[st
     if oof is None or oof.empty:
         return fallback, "auto-no-backtest"
 
-    ev = compare_arms(oof, metric, fallback)
+    ev = compare_arms(
+        oof,
+        metric,
+        fallback,
+        y_train=y_train,
+        seasonal_period=seasonal_period,
+    )
     win_rate = ev.get("fold_win_rate", float("nan"))
     enough = (
         ev.get("basis") == "leave-one-fold-out"
@@ -854,7 +904,13 @@ def select_arm(oof: pd.DataFrame | None, metric: str, fallback: str) -> tuple[st
 
 
 def resolve_arm(
-    point_forecast: str | None, oof: pd.DataFrame | None, metric: str, fallback: str
+    point_forecast: str | None,
+    oof: pd.DataFrame | None,
+    metric: str,
+    fallback: str,
+    *,
+    y_train: Sequence[float] | np.ndarray | None = None,
+    seasonal_period: int = 1,
 ) -> tuple[str, str]:
     """The arm a cell forecasts with, and why: ``(arm, decision)``.
 
@@ -866,5 +922,11 @@ def resolve_arm(
     asks this one question, so it lives here rather than in each of them.
     """
     if point_forecast == "auto":
-        return select_arm(oof, metric, fallback)
+        return select_arm(
+            oof,
+            metric,
+            fallback,
+            y_train=y_train,
+            seasonal_period=seasonal_period,
+        )
     return point_forecast or "median", "configured"

@@ -680,9 +680,10 @@ def test_auto_forecaster_all_run_paths_cli_airflow_sdk_mcp(tmp_path) -> None:
         "horizon_stability",
         "forecast_trust",
     ]
-    assess_str = f_auto.assess()
+    assess_str = f_auto.assess_text()
     assert "Practitioner Trust & Evidence Assessment" in assess_str
     assert "Step 0 Data Profile" in assess_str
+    assert f_auto.assess().report_text == assess_str
 
     cmp_df = f_auto.compare_models()
     assert not cmp_df.empty

@@ -357,7 +357,20 @@ def execute_automl_model_cells(
             )
 
         oof = oof_by_uid[uid]
-        arm, arm_decision = resolve_arm(cfg.output.point_forecast, oof, metric, corrected)
+        uid_y_train = (
+            pd.to_numeric(s_df[target_col], errors="coerce").dropna().to_numpy(dtype=float)
+            if target_col in s_df.columns
+            else None
+        )
+        uid_seas_p = seasonal_period(cfg.data.freq)
+        arm, arm_decision = resolve_arm(
+            cfg.output.point_forecast,
+            oof,
+            metric,
+            corrected,
+            y_train=uid_y_train,
+            seasonal_period=uid_seas_p,
+        )
         cal = (
             calibrate_from_oof(
                 oof,
@@ -369,7 +382,17 @@ def execute_automl_model_cells(
             else None
         )
         calibrated, interval_calibration = apply_calibration(raw_pred, cal, arm)
-        arm_comparison = compare_arms(oof, metric, corrected) if oof is not None else {}
+        arm_comparison = (
+            compare_arms(
+                oof,
+                metric,
+                corrected,
+                y_train=uid_y_train,
+                seasonal_period=uid_seas_p,
+            )
+            if oof is not None
+            else {}
+        )
 
         diag: dict[str, Any] = {
             "automl_mode": plan.automl_mode,

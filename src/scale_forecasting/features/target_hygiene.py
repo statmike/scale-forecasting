@@ -40,9 +40,31 @@ def _with_inferred_freq(index: pd.Index) -> pd.Index:
     return with_freq
 
 
-def regularize_series_grid(series: pd.DataFrame, cfg: RunConfig) -> pd.DataFrame:
+def fill_target_series(t_series: pd.Series, grid_policy: str) -> pd.Series:
+    """Fill missing target values on a single contiguous slice per ``grid_policy`` (pure)."""
+    clean = pd.to_numeric(t_series, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    if grid_policy in ("fill_zero", "zero_fill"):
+        return clean.fillna(0.0)
+    if grid_policy == "ffill":
+        return clean.ffill().bfill().fillna(0.0)
+    if grid_policy == "linear":
+        return clean.interpolate(method="linear").ffill().bfill().fillna(0.0)
+    return clean
+
+
+def regularize_series_grid(
+    series: pd.DataFrame,
+    cfg: RunConfig,
+    *,
+    fill_target: bool = True,
+) -> pd.DataFrame:
     """Regularize missing calendar timestamps (`grid_policy`) and trim pre-launch leading zeros
     (`trim_leading_zeros`) for one series (pure).
+
+    When ``fill_target=False``, missing calendar dates are inserted and static/known-future
+    columns are aligned without interpolating or back-filling the target across future fold
+    boundaries; callers in CV then call :func:`fill_target_series` strictly inside each fold's
+    training window.
     """
     d, f = cfg.data, cfg.features
     if d.grid_policy == "strict" and not d.trim_leading_zeros:
@@ -72,21 +94,19 @@ def regularize_series_grid(series: pd.DataFrame, cfg: RunConfig) -> pd.DataFrame
         t_series = pd.to_numeric(indexed[d.target_col], errors="coerce").replace(
             [np.inf, -np.inf], np.nan
         )
-        if d.grid_policy in ("fill_zero", "zero_fill"):
-            indexed[d.target_col] = t_series.fillna(0.0)
-        elif d.grid_policy == "ffill":
-            indexed[d.target_col] = t_series.ffill().bfill().fillna(0.0)
-        elif d.grid_policy == "linear":
-            indexed[d.target_col] = (
-                t_series.interpolate(method="linear").ffill().bfill().fillna(0.0)
-            )
+        indexed[d.target_col] = (
+            fill_target_series(t_series, d.grid_policy) if fill_target else t_series
+        )
 
         # Fill dynamic covariates and censored_col on inserted calendar rows.
+        past_set = set(f.past_covariates)
         for ccol in f.dynamic_covariates:
             if ccol in indexed.columns:
-                indexed[ccol] = (
-                    pd.to_numeric(indexed[ccol], errors="coerce").ffill().bfill().fillna(0.0)
-                )
+                c_num = pd.to_numeric(indexed[ccol], errors="coerce")
+                if not fill_target and ccol in past_set:
+                    indexed[ccol] = c_num.ffill().fillna(0.0)
+                else:
+                    indexed[ccol] = c_num.ffill().bfill().fillna(0.0)
         if f.censored_col and f.censored_col in indexed.columns:
             indexed[f.censored_col] = pd.to_numeric(
                 indexed[f.censored_col], errors="coerce"
