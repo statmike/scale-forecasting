@@ -13,6 +13,7 @@ from types import MappingProxyType
 __all__ = [
     "ALLOWED_BASEMODEL_PROTECTED_ATTRS",
     "ALLOWED_DUNDER_ATTRS",
+    "ALLOWED_DUNDER_DEFS",
     "ALLOWED_EXACT_MODULES",
     "ALLOWED_MODULES",
     "ALLOWED_SF_SYMBOLS",
@@ -99,6 +100,7 @@ PROHIBITED_MODULES: frozenset[str] = frozenset(
         "asyncio",
         "select",
         "selectors",
+        "patsy",
     }
 )
 
@@ -431,6 +433,15 @@ PROHIBITED_IO_METHODS: frozenset[str] = frozenset(
         "ndpointer",
         "get_handle",
         "TextFileReader",
+        "DataSource",
+        "open_memmap",
+        "from_formula",
+        "dmatrices",
+        "dmatrix",
+        "build_design_matrices",
+        "get_rdataset",
+        "show_versions",
+        "webdoc",
         "safe_eval",
         "eval",
         "query",
@@ -446,6 +457,9 @@ PROHIBITED_SUBMODULE_ATTRS: frozenset[str] = frozenset(
         "io",
         "iolib",
         "datasets",
+        "formula",
+        "patsy",
+        "webdoc",
         "externals",
         "compat",
         "lib",
@@ -532,6 +546,20 @@ PROHIBITED_IDENTIFIERS: frozenset[str] = frozenset(
 )
 
 ALLOWED_DUNDER_ATTRS: frozenset[str] = frozenset({"__init__"})
+ALLOWED_DUNDER_DEFS: frozenset[str] = frozenset(
+    {
+        "__init__",
+        "__repr__",
+        "__str__",
+        "__len__",
+        "__call__",
+        "__eq__",
+        "__lt__",
+        "__le__",
+        "__gt__",
+        "__ge__",
+    }
+)
 MAX_AST_NODES: int = 2500
 
 BLOCKED_MODULE_ATTRS: frozenset[str] = (

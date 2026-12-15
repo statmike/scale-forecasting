@@ -21,6 +21,7 @@ from .duration_priors import (
     EMPIRICAL_PROVISIONING_PRIORS,
 )
 
+_PROVISIONING_PRIOR_STRENGTH: float = 10.0
 _MODEL_FIT_PRIOR_STRENGTH: float = 20.0
 
 
@@ -96,11 +97,17 @@ def calibrate_duration_from_frames(
                 rt_vals = pd.to_numeric(grp["runtime_seconds"], errors="coerce").dropna()
                 vals = rt_vals[np.isfinite(rt_vals) & (rt_vals > 0)] * 0.25
             if len(vals) >= 1:
-                pair = (
+                emp_pair = (
                     float(np.percentile(vals, 50)),
                     float(np.percentile(vals, 90)),
                 )
-                prov[(str(rt), str(mode_val), str(hw))] = pair
+                prov_key = (str(rt), str(mode_val), str(hw))
+                prov[prov_key] = _shrink_pair_toward_prior(
+                    emp_pair,
+                    prov.get(prov_key),
+                    len(vals),
+                    _PROVISIONING_PRIOR_STRENGTH,
+                )
 
     n_cells = 0
     if (

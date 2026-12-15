@@ -656,9 +656,18 @@ def _select_stratified_lodo_donors(
     cap = max(2, int(max_lodo_donors))
     if len(eligible) <= cap:
         return eligible
-    # Sort deterministically by (mean_level, cv, ts_id) and take evenly spaced quantile indices
-    # so all scale/volatility strata remain represented while bounding O(N^2) LODO-CV cost.
-    ordered = sorted(eligible, key=lambda d: (float(d.mean_level), float(d.cv), str(d.ts_id)))
+
+    # Sort deterministically by (mean_level, cv, ts_id) with NaN-safe total ordering and take
+    # evenly spaced quantile indices so all scale/volatility strata remain represented while
+    # bounding O(N^2) LODO-CV cost regardless of input permutation.
+    def _sort_key(d: DonorProfile) -> tuple[int, float, int, float, str]:
+        ml = float(d.mean_level)
+        cv = float(d.cv)
+        ml_nan = 1 if math.isnan(ml) else 0
+        cv_nan = 1 if math.isnan(cv) else 0
+        return (ml_nan, 0.0 if ml_nan else ml, cv_nan, 0.0 if cv_nan else cv, str(d.ts_id))
+
+    ordered = sorted(eligible, key=_sort_key)
     idxs = np.unique(np.linspace(0, len(ordered) - 1, cap, dtype=int))
     return [ordered[int(i)] for i in idxs]
 

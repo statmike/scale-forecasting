@@ -65,7 +65,7 @@ class ForecasterResultsMixin:
             import numpy as np
             import pandas as pd
 
-            from ..errors import ConfigError
+            from ..errors import ConfigError, ModelError
             from ..models import get_model
 
             _, loc_oof, _ = self._resolve_track_k_frames()
@@ -78,7 +78,7 @@ class ForecasterResultsMixin:
                     else:
                         try:
                             fam_name = get_model(mtype_str).family
-                        except ConfigError:
+                        except (ConfigError, ModelError):
                             fam_name = "unknown"
                     yt = pd.to_numeric(grp["y_true"], errors="coerce").to_numpy(dtype=np.float64)
                     yh = pd.to_numeric(grp["yhat"], errors="coerce").to_numpy(dtype=np.float64)

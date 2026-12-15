@@ -28,6 +28,7 @@ import statistics
 import subprocess
 import sys
 import threading
+import types
 from typing import Any, NoReturn
 
 import numpy as np
@@ -37,6 +38,7 @@ from scipy import stats as scipy_stats
 
 from ..errors import ConfigError, get_logger
 from ..models.base_model import DEFAULT_QUANTILES, BaseModel, ModelContext
+from ._sandbox_wire import dumps_safe_wire, loads_safe_wire
 from .policy_weights import AutoPolicyWeights
 from .sandbox_ast import (
     ALLOWED_MODULES,
@@ -89,7 +91,7 @@ _FORKSERVER_PRELOAD: tuple[str, ...] = (
 )
 _BLOCKED_AUDIT_PREFIXES: tuple[str, ...] = (
     "pickle.find_class",
-    "builtins.eval",
+    "code.__new__",
     "ctypes.",
     "subprocess.",
     "socket.",
@@ -156,11 +158,13 @@ _forkserver_lock = threading.Lock()
 _forkserver_ctx: Any = None
 _child_audit_armed: bool = False
 _child_compile_locked: bool = False
+_child_exec_locked: bool = False
+_allowed_exec_code: Any = None
 
 
 def compile_candidate_symbol(code: str, entrypoint: str) -> Any:
     """Validate ``code`` with :func:`validate_candidate_ast` and return ``entrypoint``."""
-    global _child_compile_locked
+    global _allowed_exec_code, _child_compile_locked, _child_exec_locked
     validation = validate_candidate_ast(code)
     if not validation.valid:
         raise ConfigError(f"Candidate failed AST security sandbox: {validation.reason}")
@@ -185,7 +189,13 @@ def compile_candidate_symbol(code: str, entrypoint: str) -> Any:
     compiled = compile(code, filename="<evolve_candidate>", mode="exec")
     if _child_audit_armed:
         _child_compile_locked = True
-    exec(compiled, env)
+        _allowed_exec_code = compiled
+    try:
+        exec(compiled, env)
+    finally:
+        if _child_audit_armed:
+            _allowed_exec_code = None
+            _child_exec_locked = True
     if entrypoint not in env:
         raise ConfigError(f"Candidate code did not define required entrypoint '{entrypoint}'.")
     return env[entrypoint]
@@ -256,6 +266,40 @@ def _install_child_audit_hook() -> None:
     stdlib_prefixes = tuple(
         os.path.realpath(p) for p in (sys.prefix, sys.base_prefix, sys.exec_prefix) if p
     )
+    safe_pkg_roots: list[str] = []
+    for _pkg in (np, pd, scipy):
+        _pkg_file = getattr(_pkg, "__file__", None)
+        if isinstance(_pkg_file, str):
+            safe_pkg_roots.append(os.path.realpath(os.path.dirname(_pkg_file)) + os.sep)
+    for _pkg_name in ("sklearn", "statsmodels"):
+        _pkg_mod = sys.modules.get(_pkg_name)
+        _pkg_file = getattr(_pkg_mod, "__file__", None) if _pkg_mod is not None else None
+        if isinstance(_pkg_file, str):
+            safe_pkg_roots.append(os.path.realpath(os.path.dirname(_pkg_file)) + os.sep)
+    safe_pkg_roots_tuple = tuple(dict.fromkeys(safe_pkg_roots))
+    disallowed_lazy_segments = (
+        f"{os.sep}formula{os.sep}",
+        f"{os.sep}patsy{os.sep}",
+        f"{os.sep}testing{os.sep}",
+        f"{os.sep}io{os.sep}",
+        f"{os.sep}datasets{os.sep}",
+    )
+
+    def _is_allowed_lazy_module_exec(args: tuple[Any, ...]) -> bool:
+        if not args or not isinstance(args[0], types.CodeType):
+            return False
+        code_obj = args[0]
+        filename = getattr(code_obj, "co_filename", None)
+        if (
+            code_obj.co_name != "<module>"
+            or not isinstance(filename, str)
+            or not filename.endswith(".py")
+        ):
+            return False
+        norm_path = os.path.normpath(os.path.abspath(filename))
+        if any(seg in norm_path for seg in disallowed_lazy_segments):
+            return False
+        return any(norm_path.startswith(root) for root in safe_pkg_roots_tuple)
 
     def _is_allowed_path(path_arg: Any) -> bool:
         if not isinstance(path_arg, (str, bytes, os.PathLike)):
@@ -292,6 +336,19 @@ def _install_child_audit_hook() -> None:
             raise PermissionError(f"Sandbox audit hook blocked '{event}'.")
         if event == "compile" and _child_compile_locked:
             raise PermissionError("Sandbox audit hook blocked 'compile' after candidate setup.")
+        if event == "exec":
+            if _child_exec_locked:
+                if not _is_allowed_lazy_module_exec(args):
+                    raise PermissionError(
+                        "Sandbox audit hook blocked 'exec' after candidate setup."
+                    )
+            elif _allowed_exec_code is not None and (
+                not args
+                or (args[0] is not _allowed_exec_code and not _is_allowed_lazy_module_exec(args))
+            ):
+                raise PermissionError(
+                    "Sandbox audit hook blocked unexpected 'exec' during candidate setup."
+                )
         if event == "import" and args and _is_blocked_import(args[0]):
             raise PermissionError(f"Sandbox audit hook blocked import of '{args[0]}'.")
         if event == "sys._getframe" and not _is_safe_stdlib_getframe(args):
@@ -376,9 +433,20 @@ def _extract_payload_code(action: str, payload: Any) -> str | None:
     return None
 
 
+def _pack_child_response(status: str, result: Any) -> bytes:
+    """Encode a child response into passive wire bytes, rejecting disallowed return types."""
+    try:
+        return dumps_safe_wire((status, result))
+    except BaseException as exc:  # noqa: BLE001 - reject disallowed objects cleanly inside child
+        _log.debug(
+            "Sandbox child wire serialization rejected result: %s: %s", type(exc).__name__, exc
+        )
+        return dumps_safe_wire(("ERR", (type(exc).__name__, str(exc))))
+
+
 def _sandbox_dispatch_worker(conn: Any, cpu_limit_s: int) -> None:
     """Child entrypoint for multiprocessing-isolated candidate execution."""
-    conn.send(("READY", None))
+    conn.send_bytes(b"READY")
     if not conn.poll(_CHILD_STARTUP_TIMEOUT_S):
         return
     action, payload = conn.recv()
@@ -390,7 +458,7 @@ def _sandbox_dispatch_worker(conn: Any, cpu_limit_s: int) -> None:
     _install_child_audit_hook()
     with contextlib.redirect_stdout(io.StringIO()):
         status, result = _execute_sandbox_action(action, payload)
-    conn.send((status, result))
+    conn.send_bytes(_pack_child_response(status, result))
 
 
 def _run_stdio_worker() -> None:
@@ -405,7 +473,7 @@ def _run_stdio_worker() -> None:
     _install_child_audit_hook()
     with contextlib.redirect_stdout(io.StringIO()):
         status, result = _execute_sandbox_action(action, payload)
-    out_stream.write(pickle.dumps((status, result), protocol=pickle.HIGHEST_PROTOCOL))
+    out_stream.write(_pack_child_response(status, result))
     out_stream.flush()
 
 
@@ -467,7 +535,7 @@ def _run_in_subprocess_fallback(
         raise TimeoutError(
             f"Candidate '{entrypoint}' terminated in sandbox (exitcode={proc.returncode})."
         )
-    status, res_payload = pickle.loads(stdout_bytes)
+    status, res_payload = loads_safe_wire(stdout_bytes)
     return str(status), res_payload
 
 
@@ -498,15 +566,15 @@ def _run_in_sandbox_process(
             proc.join(timeout=5.0)
             raise TimeoutError(f"Sandbox worker startup timed out for candidate '{entrypoint}'.")
         try:
-            tag, _ = parent_conn.recv()
+            ready_token = parent_conn.recv_bytes()
         except EOFError as exc:
             proc.join(timeout=2.0)
             raise RuntimeError(
                 f"Sandbox worker exited during startup for '{entrypoint}' "
                 f"(exitcode={proc.exitcode})."
             ) from exc
-        if tag != "READY":
-            raise RuntimeError(f"Unexpected sandbox handshake token: {tag!r}")
+        if ready_token != b"READY":
+            raise RuntimeError(f"Unexpected sandbox handshake token: {ready_token!r}")
 
         parent_conn.send((action, payload))
         if not parent_conn.poll(eff_timeout):
@@ -516,13 +584,14 @@ def _run_in_sandbox_process(
                 f"Candidate '{entrypoint}' exceeded sandbox timeout ({timeout_seconds:.1f}s)."
             )
         try:
-            status, res_payload = parent_conn.recv()
+            raw_reply = parent_conn.recv_bytes()
         except EOFError as exc:
             proc.join(timeout=2.0)
             raise TimeoutError(
                 f"Candidate '{entrypoint}' terminated in sandbox (CPU/resource limit or crash, "
                 f"exitcode={proc.exitcode})."
             ) from exc
+        status, res_payload = loads_safe_wire(raw_reply)
         return str(status), res_payload
     finally:
         parent_conn.close()

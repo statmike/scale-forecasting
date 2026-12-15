@@ -129,10 +129,10 @@ def build_design(
         for c in exog.columns:
             cols[c] = exog[c].to_numpy(dtype=float)
     design = pd.DataFrame(cols, index=idx)
+    design_arr = design.to_numpy(dtype=float)
     y_num = pd.to_numeric(y, errors="coerce")
-    valid_mask = (
-        design.notna().all(axis=1) & y_num.notna() & np.isfinite(y_num.to_numpy(dtype=float))
-    )
+    y_arr = y_num.to_numpy(dtype=float)
+    valid_mask = np.isfinite(design_arr).all(axis=1) & np.isfinite(y_arr)
     valid = design.loc[valid_mask]
     feature_names = list(design.columns)
     return valid, y_num.loc[valid.index], feature_names

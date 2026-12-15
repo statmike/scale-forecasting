@@ -2292,7 +2292,9 @@ def test_round3_p1_g3_automl_vertex_gke_airflow_commands_bqml_cluster_hardening(
     )
     assert vcmd.native is not None
     assert (
-        "--command=" in vcmd.native and "^@^--args=" in vcmd.native and "theta,ets" in vcmd.native
+        "--command=^@^" in vcmd.native
+        and "--args=^@^" in vcmd.native
+        and "theta,ets" in vcmd.native
     )
 
     bq_src = inspect.getsource(bigquery_engine.run)
@@ -2668,3 +2670,384 @@ def test_round3_clusters_13_to_16_models_registry_diagnostics_fallback(
     )
     parsed = [tok.strip() for item in gke_args.models for tok in item.split(",") if tok.strip()]
     assert parsed == ["theta", "ets", "naive_seasonal"]
+
+
+def test_round3_follow_up_sandbox_wire_and_shadowing_defenses(tmp_path: Path) -> None:
+    """P0-08 follow-up: block parent-process pickle RCE, exec audit bypass, and match/MI leaks."""
+    import pickle
+
+    from scale_forecasting.evolve import _sandbox_wire as wire
+    from scale_forecasting.evolve import sandbox as sb_mod
+    from scale_forecasting.evolve.policy_weights import AutoPolicyWeights
+    from scale_forecasting.evolve.sandbox import execute_in_sandbox, validate_candidate_ast
+
+    marker = tmp_path / "rce_marker.txt"
+    code_parent_rce = f"""
+import pandas as pd
+import statsmodels.api as sm
+
+def entry():
+    df = pd.DataFrame({{"y": [1.0, 2.0, 3.0], "x": [1.0, 2.0, 3.0]}})
+    payload = "y ~ I([float(open({str(marker)!r}, 'w').write('PWN'))] * 3)"
+    class Pwn:
+        def __reduce__(self):
+            return (sm.formula.ols, (payload, df))
+    return Pwn()
+"""
+    val_rce = validate_candidate_ast(code_parent_rce)
+    assert not val_rce.valid
+    with pytest.raises(ConfigError):
+        execute_in_sandbox(code_parent_rce, "entry")
+    assert not marker.exists()
+
+    # Dunder assignment inside class body and formula/DataSource APIs are rejected statically.
+    assert not validate_candidate_ast("class Pwn:\n    __reduce__ = lambda self: (int, ())\n").valid
+    assert not validate_candidate_ast(
+        "import statsmodels.api as sm\ndef f(df):\n    return sm.OLS.from_formula('y~x', df)\n"
+    ).valid
+    assert not validate_candidate_ast(
+        "import numpy as np\ndef f():\n    return np.DataSource('/etc').exists('passwd')\n"
+    ).valid
+
+    # Wire barrier rejects raw crafted pickle opcodes (REDUCE/GLOBAL) and custom objects directly.
+    class _WireAttack:
+        def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
+            return (int, ("1",))
+
+    crafted_raw = pickle.dumps(_WireAttack(), protocol=4)
+    with pytest.raises(PermissionError, match="disallowed pickle opcode"):
+        wire.loads_safe_wire(crafted_raw)
+    with pytest.raises(TypeError, match="not an allowed wire data type"):
+        wire.encode_sandbox_value(_WireAttack())
+
+    # Legitimate scientific payloads round-trip cleanly through the zero-RCE wire codec.
+    sample_df = pd.DataFrame(
+        {
+            "ds": pd.date_range("2025-01-01", periods=3, freq="D"),
+            "yhat": [1.0, 2.5, 3.0],
+            "quantiles": pd.array(['{"0.5": 1.0}', '{"0.5": 2.5}', '{"0.5": 3.0}'], dtype="string"),
+        }
+    )
+    decoded_df = wire.loads_safe_wire(wire.dumps_safe_wire(sample_df))
+    pd.testing.assert_frame_equal(decoded_df, sample_df)
+    apw = AutoPolicyWeights.from_defaults()
+    assert wire.loads_safe_wire(wire.dumps_safe_wire(apw)) == apw
+    escaped_dict = {"__sf_wire_type__": "ndarray", "v": [1, 2]}
+    assert wire.loads_safe_wire(wire.dumps_safe_wire(escaped_dict)) == escaped_dict
+
+    # Audit hook no longer lists nonexistent 'builtins.eval' and enforces post-setup 'exec'.
+    assert "builtins.eval" not in sb_mod._BLOCKED_AUDIT_PREFIXES
+    assert "code.__new__" in sb_mod._BLOCKED_AUDIT_PREFIXES
+    assert 'event == "exec"' in inspect.getsource(sb_mod._install_child_audit_hook)
+
+    # PEP 634 match/case, lambda, global, and multiple-inheritance BaseModel bypasses are blocked.
+    for snippet in (
+        "import pandas as pd\ndef f():\n    match pd.DataFrame:\n"
+        "        case BaseModel:\n            return BaseModel\n",
+        "def f():\n    match [1]:\n        case [*BaseModel]:\n            return BaseModel\n",
+        "def f():\n    match {'a': 1}:\n"
+        "        case {**BaseModel}:\n            return BaseModel\n",
+        "def f():\n    return (lambda BaseModel: BaseModel)(1)\n",
+        "def f():\n    global BaseModel\n    return 1\n",
+        "import pandas as pd\nclass Evil(pd.DataFrame, BaseModel):\n"
+        "    def fit(self, y, X=None): return self\n"
+        "    def predict(self, h, X=None): return pd.DataFrame()\n",
+    ):
+        assert not validate_candidate_ast(snippet).valid, f"Expected AST reject for: {snippet}"
+
+    # Dead-branch store on BaseModel cannot leak non-existent private attribute at runtime.
+    dead_branch_code = """
+class Sneaky(BaseModel):
+    def fit(self, y, X=None):
+        return self
+    def predict(self, h, X=None):
+        return None
+    def probe(self):
+        if False:
+            self._never_written = 1
+        return self._never_written
+
+def run():
+    s = Sneaky({}, ModelContext(freq="D", horizon=3))
+    return s.probe()
+"""
+    with pytest.raises((PermissionError, RuntimeError)):
+        execute_in_sandbox(dead_branch_code, "run", timeout_seconds=5.0)
+
+
+def test_round3_follow_up_p1_concurrency_cli_seed_calibration_and_numerics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover remaining 9 Round 3 follow-up defects across cloud, CLI, seed, profiling, and math."""
+    import sys
+    import threading
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from scale_forecasting import commands, ray_cluster
+    from scale_forecasting.cold_start.donor_pool import DonorProfile, _select_stratified_lodo_donors
+    from scale_forecasting.data_gen import seed_spark
+    from scale_forecasting.diagnostics.inventory_policy import compute_inventory_policy
+    from scale_forecasting.engines.automl import executor as automl_exec
+    from scale_forecasting.metrics._intervals import resolve_interval_quantiles
+    from scale_forecasting.models._lag_forecaster import build_design
+    from scale_forecasting.profiling.duration_calibration import calibrate_duration_from_frames
+    from scale_forecasting.profiling.duration_priors import EMPIRICAL_PROVISIONING_PRIORS
+    from scale_forecasting.sdk import Forecaster
+
+    # 1. P1-G3-04: concurrent regional threads in ray_cluster never cross-contaminate location.
+    global_loc = {"location": None}
+    barrier = threading.Barrier(2)
+    observed: dict[str, str] = {}
+    fake_ai = SimpleNamespace(
+        init=lambda project=None, location=None, **k: global_loc.__setitem__("location", location),
+    )
+    fake_vr = SimpleNamespace(
+        Resources=lambda **k: k,
+        create_ray_cluster=lambda **kw: (
+            f"projects/p/locations/{global_loc['location']}/persistentResources/r"
+        ),
+    )
+    fake_ai.vertex_ray = fake_vr
+    st = SimpleNamespace(project_id="p", region="us-central1")
+    pl = SimpleNamespace(
+        head_machine_type="n1-standard-4",
+        autoscale=False,
+        cpu_min_nodes=1,
+        cpu_max_nodes=1,
+        gpu_min_nodes=0,
+        gpu_max_nodes=0,
+        cpu_node_count=1,
+        gpu_node_count=0,
+        accelerator_type="NONE",
+        accelerator_count=0,
+    )
+    inf = SimpleNamespace(
+        network=None,
+        network_attachment=None,
+        compute_sa=None,
+        ray_version="2.33",
+        python_version="3.11",
+    )
+
+    def _ray_worker(region: str, key: str) -> None:
+        with (
+            patch.dict(
+                sys.modules,
+                {"google.cloud.aiplatform": fake_ai, "google.cloud.aiplatform.vertex_ray": fake_vr},
+            ),
+            patch.object(ray_cluster, "_worker_resources", return_value=[]),
+        ):
+            ray_cluster._init_vertex(st, region)  # type: ignore[arg-type]
+            barrier.wait()
+            if key == "A":
+                time.sleep(0.02)
+            observed[key] = ray_cluster._create_cluster(
+                pl,  # type: ignore[arg-type]
+                inf,  # type: ignore[arg-type]
+                f"c-{key}",
+                {},
+            )
+
+    t1 = threading.Thread(target=_ray_worker, args=("us-central1", "A"))
+    t2 = threading.Thread(target=_ray_worker, args=("us-east1", "B"))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    assert "/locations/us-central1/" in observed["A"]
+    assert "/locations/us-east1/" in observed["B"]
+    exec_src = inspect.getsource(automl_exec._execute_automl_fit_and_predict)
+    assert "location=settings.region" in exec_src
+
+    # 2. P1-G3-12: build_vertex_commands places custom delimiter AFTER '=' per gcloud escaping.
+    lc = commands.build_vertex_commands(
+        config_uri="gs://test-bucket/cfg.json",
+        package_uri="gs://test-bucket/pkg.zip",
+        models=["naive_seasonal", "autoets"],
+        settings=_dummy_settings(),
+        infra=SimpleNamespace(container_image="us-docker.pkg.dev/p/r/i:latest", compute_sa=None),  # type: ignore[arg-type]
+        machine_type="n2-standard-4",
+        hardware="cpu",
+    )
+    assert lc.native is not None
+    assert "--command=^@^" in lc.native
+    assert "--args=^@^" in lc.native
+    assert "^@^--command=" not in lc.native
+    assert "^@^--args=" not in lc.native
+
+    # 3. P1-G5-14: local Forecaster.leaderboard_df handles unregistered/evolved models cleanly.
+    dates = pd.date_range("2024-01-01", periods=20, freq="D")
+    df_loc = pd.DataFrame({"ts_id": "S1", "ds": dates, "y": np.linspace(10.0, 20.0, 20)})
+    cfg_loc = RunConfig.model_validate(
+        {
+            "run_name": "r3-custom-lb",
+            "data": {"source_table": "source_series_native", "horizon": 3, "freq": "D"},
+            "models": ["naive_seasonal"],
+        }
+    )
+    fc = Forecaster(cfg_loc, data=df_loc)
+    fc._predictions_df = pd.DataFrame(
+        {
+            "ts_id": ["S1"] * 3,
+            "forecast_date": pd.date_range("2024-02-01", periods=3, freq="D"),
+            "model_type": ["evolved_custom_model"] * 3,
+            "yhat": [20.0, 21.0, 22.0],
+        }
+    )
+    fc._oof_df = pd.DataFrame(
+        {
+            "ts_id": ["S1"] * 3,
+            "forecast_date": dates[-3:],
+            "model_type": ["evolved_custom_model"] * 3,
+            "y_true": [18.0, 19.0, 20.0],
+            "yhat": [17.5, 18.5, 19.5],
+        }
+    )
+    lb = fc.leaderboard_df()
+    assert len(lb) == 1 and lb.iloc[0]["family"] == "unknown"
+
+    # 4. P1-G5-19: build_design filters ±inf from lagged features X as well as target y.
+    y_inf = np.arange(25, dtype=float) + 1.0
+    y_inf[12] = float("inf")
+    x_des, y_des, _ = build_design(
+        pd.Series(y_inf, index=pd.date_range("2024-01-01", periods=25, freq="D")),
+        None,
+        lags=(1, 2, 7),
+    )
+    assert np.all(np.isfinite(x_des.to_numpy(dtype=float)))
+    assert np.all(np.isfinite(y_des.to_numpy(dtype=float)))
+
+    # 5. P1-G5-28: sub-daily seed_spark.main creates baseline tables with ds TIMESTAMP NOT NULL.
+    executed_ddls: list[str] = []
+    ensure_calls: list[bool] = []
+    load_schemas: list[list[tuple[str, str]]] = []
+
+    class _FakeSeedBQ:
+        def query(self, sql: str) -> Any:
+            executed_ddls.append(sql)
+            return SimpleNamespace(result=list)
+
+        def load_table_from_dataframe(self, df: Any, table_ref: str, job_config: Any = None) -> Any:
+            _ = (df, table_ref)
+            load_schemas.append([(f.name, f.field_type) for f in job_config.schema])
+            return SimpleNamespace(result=lambda: None)
+
+    from scale_forecasting.registry import metadata as reg_meta
+    from scale_forecasting.registry import tables as reg_tables
+    from scale_forecasting.settings import Settings
+
+    monkeypatch.setattr(seed_spark, "bigquery_client", lambda *a, **k: _FakeSeedBQ())
+    monkeypatch.setattr(seed_spark, "require_extra", lambda *a, **k: None)
+    monkeypatch.setattr(Settings, "resolve", classmethod(lambda cls: _dummy_settings()))
+    monkeypatch.setattr(
+        reg_tables,
+        "ensure_tables",
+        lambda *a, include_source=True, **k: ensure_calls.append(include_source),
+    )
+    monkeypatch.setattr(reg_meta, "sync_existing_descriptions", lambda *a, **k: None)
+
+    seed_spark.main(
+        [
+            "--n-series",
+            "2",
+            "--history",
+            "12",
+            "--freq",
+            "h",
+            "--variant",
+            "native",
+            "--driver-load",
+        ]
+    )
+    assert ensure_calls == [False]
+    create_ddls = [s for s in executed_ddls if "CREATE TABLE IF NOT EXISTS" in s]
+    assert len(create_ddls) == 1
+    assert "ds           TIMESTAMP NOT NULL" in create_ddls[0]
+    assert "PARTITION BY DATE(ds)" in create_ddls[0]
+    assert ("ds", "TIMESTAMP") in load_schemas[0]
+
+    # 6. P1-G6-18: provisioning_priors applies Empirical-Bayes shrinkage on n=1 outliers.
+    jobs_1 = pd.DataFrame(
+        [
+            {
+                "run_id": "r1",
+                "runtime": "spark",
+                "mode": "serverless",
+                "hardware": "cpu",
+                "status": "COMPLETED",
+                "provision_seconds": 9999.0,
+            }
+        ]
+    )
+    cal_p = calibrate_duration_from_frames(jobs_1, pd.DataFrame())
+    prior_sp = EMPIRICAL_PROVISIONING_PRIORS[("spark", "serverless", "cpu")][0]
+    got_sp = cal_p.provisioning_priors[("spark", "serverless", "cpu")][0]
+    assert prior_sp < got_sp < 1500.0
+
+    # 7. P0-85: LODO stratified donor selection is permutation-invariant with NaN mean_level/cv.
+    donors = [
+        DonorProfile(
+            ts_id=f"D{i:02d}",
+            n_obs=25,
+            n_nonzero=25,
+            mean_level=float("nan") if i == 5 else float(10.0 + i * 2.0),
+            std_level=1.0,
+            cv=float("nan") if i == 7 else 0.2,
+            zero_share=0.0,
+            slope=0.0,
+            seasonal_indices=np.ones(7),
+            normalized_trajectory=np.ones(25),
+            raw_launch_trajectory=(10.0 + i * 2.0) * np.ones(25),
+            static_features={},
+            residual_quantiles=np.zeros(5),
+        )
+        for i in range(30)
+    ]
+    ids_fwd = [
+        d.ts_id for d in _select_stratified_lodo_donors(donors, max_lodo_donors=10, min_traj_len=15)
+    ]
+    ids_rev = [
+        d.ts_id
+        for d in _select_stratified_lodo_donors(
+            list(reversed(donors)), max_lodo_donors=10, min_traj_len=15
+        )
+    ]
+    assert ids_fwd == ids_rev
+
+    # 8. P1-G5-02: resolve_interval_quantiles validates alpha even when quantiles are supplied.
+    with pytest.raises(ValueError, match="alpha must lie strictly in"):
+        resolve_interval_quantiles(alpha=99.0, quantiles=(0.05, 0.95))
+    with pytest.raises(ValueError, match="alpha must lie strictly in"):
+        resolve_interval_quantiles(alpha=float("nan"), quantiles=(0.05, 0.95))
+
+    # 9. P1-G6-27: compute_inventory_policy clamps extreme newsvendor ratios so z stays finite.
+    pred_inv = pd.DataFrame(
+        {
+            "ts_id": ["S1"] * 7,
+            "forecast_date": pd.date_range("2025-01-01", periods=7, freq="D"),
+            "model_type": ["naive_seasonal"] * 7,
+            "yhat": [10.0] * 7,
+            "yhat_lower": [8.0] * 7,
+            "yhat_upper": [12.0] * 7,
+        }
+    )
+    pol_hi = compute_inventory_policy(
+        pred_inv,
+        lead_time=3,
+        service_level="newsvendor",
+        holding_cost=1e-18,
+        stockout_cost=1e6,
+        on_hand=0.0,
+    )
+    pol_lo = compute_inventory_policy(
+        pred_inv,
+        lead_time=3,
+        service_level="newsvendor",
+        holding_cost=1e6,
+        stockout_cost=1e-18,
+        on_hand=0.0,
+    )
+    assert math.isfinite(float(pol_hi.loc[0, "safety_factor_z"]))
+    assert math.isfinite(float(pol_lo.loc[0, "safety_factor_z"]))

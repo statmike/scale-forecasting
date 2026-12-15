@@ -422,7 +422,7 @@ def compute_inventory_policy(
             sl_val = float(sku_sl)
             if not (0.0 < sl_val < 1.0):
                 raise ConfigError(f"service_level={sku_sl!r} must lie strictly in (0.0, 1.0).")
-            target_csl = sl_val
+            target_csl = min(1.0 - 1e-6, max(1e-6, sl_val))
             z_factor = float(stats.norm.ppf(target_csl))
             target_mode = "cycle_service_level"
         else:
@@ -431,7 +431,8 @@ def compute_inventory_policy(
                     f"Newsvendor service level for ts_id={tid_s!r} requires "
                     "holding_cost > 0 and stockout_cost > 0."
                 )
-            target_csl = float(s_cost / (s_cost + h_cost))
+            raw_csl = float(s_cost / (s_cost + h_cost))
+            target_csl = min(1.0 - 1e-6, max(1e-6, raw_csl))
             z_factor = float(stats.norm.ppf(target_csl))
             target_mode = "newsvendor_critical_fractile"
 

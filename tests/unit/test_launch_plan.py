@@ -1208,15 +1208,25 @@ def test_duration_calibration_groups_by_runtime_mode_hardware_without_stray_str_
     meta_df = pd.DataFrame([{"model_type": "theta", "fit_seconds": 0.30}])
     cal = calibrate_duration_from_frames(jobs_df, meta_df, project_id="demo-proj")
 
+    from scale_forecasting.profiling.duration_calibration import _PROVISIONING_PRIOR_STRENGTH
+    from scale_forecasting.profiling.duration_priors import EMPIRICAL_PROVISIONING_PRIORS
+
     assert all(isinstance(k, tuple) and len(k) == 3 for k in cal.provisioning_priors), (
         "provisioning_priors must contain only (runtime, mode, hardware) 3-tuples"
     )
     assert "spark" not in cal.provisioning_priors  # type: ignore[operator]
     assert "vertex" not in cal.provisioning_priors  # type: ignore[operator]
-    assert cal.provisioning_priors[("spark", "serverless", "cpu")][0] == pytest.approx(65.0)
-    assert cal.provisioning_priors[("spark", "cluster", "cpu")][0] == pytest.approx(190.0)
-    assert cal.provisioning_priors[("spark", "cluster", "gpu")][0] == pytest.approx(410.0)
-    assert cal.provisioning_priors[("vertex", "custom_job", "cpu")][0] == pytest.approx(150.0)
+    k_ps = _PROVISIONING_PRIOR_STRENGTH
+    for key, emp_p50, n_obs in (
+        (("spark", "serverless", "cpu"), 65.0, 2),
+        (("spark", "cluster", "cpu"), 190.0, 1),
+        (("spark", "cluster", "gpu"), 410.0, 1),
+        (("vertex", "custom_job", "cpu"), 150.0, 1),
+    ):
+        prior_p50 = EMPIRICAL_PROVISIONING_PRIORS[key][0]
+        w = n_obs / (n_obs + k_ps)
+        expected = w * emp_p50 + (1.0 - w) * prior_p50
+        assert cal.provisioning_priors[key][0] == pytest.approx(expected)
 
     # Verify calibrate_duration_from_registry filters `fold_id IS NULL` in SQL
     executed_sql: list[str] = []

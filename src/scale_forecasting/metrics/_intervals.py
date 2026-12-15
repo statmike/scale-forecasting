@@ -10,6 +10,7 @@ from residual quantiles gets the bounds it writes. If that changes, this changes
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 
 # Lower bound at the 0.1 quantile, upper at the 0.9.
@@ -31,21 +32,23 @@ def resolve_interval_quantiles(
     Defaults to ``(0.1, 0.9, 0.2)`` when neither is supplied so existing 80% PI callers are
     unchanged.
     """
+    validated_alpha: float | None = None
+    if alpha is not None:
+        validated_alpha = float(alpha)
+        if not (math.isfinite(validated_alpha) and 0.0 < validated_alpha < 1.0):
+            raise ValueError(f"alpha must lie strictly in (0, 1); got {alpha!r}")
     if quantiles is not None:
         clean = sorted(float(q) for q in quantiles if 0.0 < float(q) < 1.0)
         if len(clean) >= 2:
             lo_q = clean[0]
             hi_q = clean[-1]
             eff_alpha = (
-                float(alpha)
-                if (alpha is not None and 0.0 < float(alpha) < 1.0)
+                validated_alpha
+                if validated_alpha is not None
                 else max(1e-6, min(1.0 - 1e-6, 1.0 - (hi_q - lo_q)))
             )
             return lo_q, hi_q, eff_alpha
-    if alpha is not None:
-        eff_alpha = float(alpha)
-        if not (0.0 < eff_alpha < 1.0):
-            raise ValueError(f"alpha must lie strictly in (0, 1); got {alpha!r}")
-        half = eff_alpha / 2.0
-        return half, 1.0 - half, eff_alpha
+    if validated_alpha is not None:
+        half = validated_alpha / 2.0
+        return half, 1.0 - half, validated_alpha
     return LOWER_Q, UPPER_Q, INTERVAL_ALPHA

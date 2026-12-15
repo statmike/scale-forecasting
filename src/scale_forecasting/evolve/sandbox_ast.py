@@ -20,6 +20,7 @@ from typing import Any
 from .sandbox_policy import (
     ALLOWED_BASEMODEL_PROTECTED_ATTRS,
     ALLOWED_DUNDER_ATTRS,
+    ALLOWED_DUNDER_DEFS,
     ALLOWED_EXACT_MODULES,
     ALLOWED_MODULES,
     ALLOWED_SF_SYMBOLS,
@@ -91,19 +92,75 @@ def _validate_module_path(
         violations.append(f"Import '{mod_name}' is not in the allowed scientific module whitelist.")
 
 
+_SAFE_CLASS_META_DUNDERS: frozenset[str] = frozenset(
+    {
+        "__module__",
+        "__qualname__",
+        "__doc__",
+        "__annotations__",
+        "__dict__",
+        "__weakref__",
+        "__firstlineno__",
+        "__static_attributes__",
+        "__slots__",
+        "__abstractmethods__",
+        "__orig_bases__",
+        "__parameters__",
+    }
+)
+_SAFE_BUILTIN_BASES: tuple[type[Any], ...] = (
+    object,
+    Exception,
+    ValueError,
+    TypeError,
+    KeyError,
+    IndexError,
+    RuntimeError,
+    ZeroDivisionError,
+    ArithmeticError,
+)
+
+
+def _iter_bound_names(node: ast.AST) -> tuple[str, ...]:
+    """Return every identifier bound directly by ``node`` (including PEP 634 & lambdas)."""
+    if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+        return (node.id,)
+    if isinstance(node, ast.arg):
+        return (node.arg,)
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return (node.name,)
+    if isinstance(node, ast.ExceptHandler):
+        return (node.name,) if node.name else ()
+    if isinstance(node, ast.alias):
+        if node.asname:
+            return (node.asname,)
+        return (node.name.split(".", 1)[0],) if node.name else ()
+    if isinstance(node, ast.MatchAs):
+        return (node.name,) if node.name else ()
+    if isinstance(node, ast.MatchStar):
+        return (node.name,) if node.name else ()
+    if isinstance(node, ast.MatchMapping):
+        return (node.rest,) if node.rest else ()
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return tuple(node.names)
+    return ()
+
+
 def _method_rebinds_self(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """Return True if ``self`` is assigned, deleted, or overwritten in ``fn_node``."""
-    return any(
-        isinstance(sub, ast.Name) and sub.id == "self" and isinstance(sub.ctx, (ast.Store, ast.Del))
-        for sub in ast.walk(fn_node)
-    )
+    """Return True if ``self`` is bound, shadowed, or deleted anywhere in ``fn_node.body``."""
+    for stmt in fn_node.body:
+        for sub in ast.walk(stmt):
+            if "self" in _iter_bound_names(sub):
+                return True
+    return False
 
 
 def _is_basemodel_subclass(class_node: ast.ClassDef) -> bool:
-    """Return True when ``class_node`` inherits from ``BaseModel`` without metaclasses."""
-    if class_node.keywords:
+    """Return True only when ``class_node`` inherits strictly from ``BaseModel`` alone."""
+    if class_node.keywords or len(class_node.bases) != 1:
         return False
-    return any(isinstance(base, ast.Name) and base.id == "BaseModel" for base in class_node.bases)
+    base = class_node.bases[0]
+    return isinstance(base, ast.Name) and base.id == "BaseModel"
 
 
 def _is_bare_property_decorator(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -160,13 +217,38 @@ class _SandboxAstVisitor(ast.NodeVisitor):
             return
         super().generic_visit(node)
 
-    def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        if node.name in PROTECTED_CONTRACT_NAMES:
+    def _check_bound_name(self, name: str | None, context: str) -> None:
+        if not name:
+            return
+        if name in PROHIBITED_IDENTIFIERS:
+            self.violations.append(f"Prohibited identifier '{name}' in {context}.")
+        if name in PROTECTED_CONTRACT_NAMES:
             self.violations.append(
-                f"Prohibited shadowing of sandbox contract '{node.name}' via class definition."
+                f"Prohibited shadowing of sandbox contract '{name}' via {context}."
             )
+        if name.startswith("__") and name.endswith("__") and name not in ALLOWED_DUNDER_DEFS:
+            self.violations.append(f"Prohibited dunder binding '{name}' via {context}.")
+
+    def _check_args(self, args_node: ast.arguments, context: str) -> None:
+        all_params = [
+            *args_node.posonlyargs,
+            *args_node.args,
+            *args_node.kwonlyargs,
+            *(a for a in (args_node.vararg, args_node.kwarg) if a is not None),
+        ]
+        for param in all_params:
+            self._check_bound_name(param.arg, context)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self._check_bound_name(node.name, "class definition")
         if node.keywords:
             self.violations.append("Prohibited class keyword arguments or metaclass in sandbox.")
+        if len(node.bases) > 1 and any(
+            isinstance(base, ast.Name) and base.id == "BaseModel" for base in node.bases
+        ):
+            self.violations.append(
+                "Prohibited multiple inheritance combining BaseModel with other bases in sandbox."
+            )
         is_bm = _is_basemodel_subclass(node)
         self._class_is_basemodel.append(is_bm)
         self._class_self_attrs.append(_collect_class_self_attrs(node))
@@ -179,21 +261,16 @@ class _SandboxAstVisitor(ast.NodeVisitor):
             self._class_is_basemodel.pop()
 
     def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        if node.name in PROTECTED_CONTRACT_NAMES:
+        self._check_bound_name(node.name, "function definition")
+        if (
+            node.name.startswith("__")
+            and node.name.endswith("__")
+            and node.name not in ALLOWED_DUNDER_DEFS
+        ):
             self.violations.append(
-                f"Prohibited shadowing of sandbox contract '{node.name}' via function definition."
+                f"Prohibited dunder method definition '{node.name}' inside candidate sandbox."
             )
-        all_params = [
-            *node.args.posonlyargs,
-            *node.args.args,
-            *node.args.kwonlyargs,
-            *(a for a in (node.args.vararg, node.args.kwarg) if a is not None),
-        ]
-        for param in all_params:
-            if param.arg in PROTECTED_CONTRACT_NAMES:
-                self.violations.append(
-                    f"Prohibited shadowing of sandbox contract '{param.arg}' via parameter."
-                )
+        self._check_args(node.args, "parameter")
         in_class = bool(self._class_self_attrs) and (
             not self._in_self_method or not self._in_self_method[-1]
         )
@@ -219,11 +296,34 @@ class _SandboxAstVisitor(ast.NodeVisitor):
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         self._visit_fn(node)
 
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        self._check_args(node.args, "lambda parameter")
+        self.generic_visit(node)
+
+    def visit_MatchAs(self, node: ast.MatchAs) -> None:
+        self._check_bound_name(node.name, "match/case pattern")
+        self.generic_visit(node)
+
+    def visit_MatchStar(self, node: ast.MatchStar) -> None:
+        self._check_bound_name(node.name, "match/case star pattern")
+        self.generic_visit(node)
+
+    def visit_MatchMapping(self, node: ast.MatchMapping) -> None:
+        self._check_bound_name(node.rest, "match/case mapping pattern")
+        self.generic_visit(node)
+
+    def visit_Global(self, node: ast.Global) -> None:
+        for name in node.names:
+            self._check_bound_name(name, "global statement")
+        self.generic_visit(node)
+
+    def visit_Nonlocal(self, node: ast.Nonlocal) -> None:
+        for name in node.names:
+            self._check_bound_name(name, "nonlocal statement")
+        self.generic_visit(node)
+
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
-        if node.name in PROTECTED_CONTRACT_NAMES:
-            self.violations.append(
-                f"Prohibited shadowing of sandbox contract '{node.name}' in except clause."
-            )
+        self._check_bound_name(node.name, "except clause")
         self.generic_visit(node)
 
     def visit_Import(self, node: ast.Import) -> None:
@@ -319,8 +419,17 @@ class _SandboxAstVisitor(ast.NodeVisitor):
     def visit_Name(self, node: ast.Name) -> None:
         if node.id in PROHIBITED_IDENTIFIERS:
             self.violations.append(f"Prohibited identifier '{node.id}'.")
-        elif node.id in PROTECTED_CONTRACT_NAMES and isinstance(node.ctx, (ast.Store, ast.Del)):
-            self.violations.append(f"Prohibited rebinding of sandbox contract '{node.id}'.")
+        elif isinstance(node.ctx, (ast.Store, ast.Del)):
+            if node.id in PROTECTED_CONTRACT_NAMES:
+                self.violations.append(f"Prohibited rebinding of sandbox contract '{node.id}'.")
+            if (
+                node.id.startswith("__")
+                and node.id.endswith("__")
+                and node.id not in ALLOWED_DUNDER_DEFS
+            ):
+                self.violations.append(
+                    f"Prohibited dunder binding '{node.id}' inside candidate sandbox."
+                )
         self.generic_visit(node)
 
 
@@ -510,16 +619,61 @@ def _make_staticmethod_guard(target_fn: Any, owner_cls: type[Any]) -> Any:
     return _guarded
 
 
+def _guarded_instance_getattribute(self: Any, name: str) -> Any:
+    """Block runtime access to inherited foreign private ``_*`` attributes on sandbox instances."""
+    if name.startswith("_") and not name.startswith("__"):
+        if name in PROHIBITED_PRIVATE_ATTRS:
+            raise PermissionError(f"Sandbox blocked private attribute '{name}'.")
+        if name not in ALLOWED_BASEMODEL_PROTECTED_ATTRS:
+            inst_dict = object.__getattribute__(self, "__dict__")
+            if name not in inst_dict:
+                own_defined = any(
+                    getattr(cls_entry, "__module__", "") == "scale_forecasting_evolve_sandbox"
+                    and name in cls_entry.__dict__
+                    for cls_entry in type(self).__mro__
+                )
+                if not own_defined:
+                    raise PermissionError(f"Sandbox blocked inherited private attribute '{name}'.")
+    return object.__getattribute__(self, name)
+
+
 def _safe_build_class(func: Any, name: str, *bases: Any, **kwds: Any) -> Any:
-    """Create a candidate class and guard methods/descriptors against foreign receivers."""
+    """Create a candidate class and guard bases, dunders, methods, and private attributes."""
+    from ..models.base_model import BaseModel
+
     if kwds:
         raise PermissionError("Sandbox blocked custom class keyword arguments or metaclasses.")
+    for base in bases:
+        is_sandbox_cls = (
+            isinstance(base, type)
+            and getattr(base, "__module__", "") == "scale_forecasting_evolve_sandbox"
+        )
+        if base is not BaseModel and base not in _SAFE_BUILTIN_BASES and not is_sandbox_cls:
+            base_label = getattr(base, "__name__", base)
+            raise PermissionError(
+                f"Sandbox blocked inheritance from disallowed base class '{base_label}'."
+            )
+    if any(isinstance(b, type) and issubclass(b, BaseModel) for b in bases) and len(bases) > 1:
+        raise PermissionError(
+            "Sandbox blocked multiple inheritance combining BaseModel with other base classes."
+        )
     cls = builtins.__build_class__(func, name, *bases)
     for attr_name, raw_attr in list(cls.__dict__.items()):
         if attr_name in ("__dict__", "__weakref__") and isinstance(
             raw_attr, types.GetSetDescriptorType
         ):
             continue
+        if attr_name == "_abc_impl":
+            continue
+        if (
+            attr_name.startswith("__")
+            and attr_name.endswith("__")
+            and attr_name not in ALLOWED_DUNDER_DEFS
+            and attr_name not in _SAFE_CLASS_META_DUNDERS
+        ):
+            raise PermissionError(
+                f"Sandbox blocked dunder attribute '{attr_name}' on candidate class."
+            )
         if isinstance(raw_attr, types.FunctionType):
             setattr(cls, attr_name, _make_instance_guard(raw_attr, cls))
         elif isinstance(raw_attr, property):
@@ -535,6 +689,7 @@ def _safe_build_class(func: Any, name: str, *bases: Any, **kwds: Any) -> Any:
             raise PermissionError(
                 f"Sandbox blocked custom descriptor '{attr_name}' on candidate class."
             )
+    cls.__getattribute__ = _guarded_instance_getattribute
     return cls
 
 

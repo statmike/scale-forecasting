@@ -408,32 +408,55 @@ def _execute_automl_fit_and_predict(
 
             if artifacts_info.get("vertex_model_resource_name"):
                 model_resource = aiplatform.Model(
-                    model_name=artifacts_info["vertex_model_resource_name"]
+                    model_name=artifacts_info["vertex_model_resource_name"],
+                    project=settings.project_id,
+                    location=settings.region,
                 )
             elif artifacts_info.get("unmanaged_container_model_uri"):
                 unmanaged_uri = artifacts_info["unmanaged_container_model_uri"]
-                model_resource = aiplatform.Model.upload(
-                    display_name=str(
-                        artifacts_info.get("pipeline_job_id") or vertex_automl_job_id(job_prefix)
-                    ),
-                    artifact_uri=unmanaged_uri,
-                    serving_container_image_uri=(
-                        "us-docker.pkg.dev/vertex-ai/automl-tabular/prediction-server:prod"
-                    ),
-                    sync=True,
-                )
+                with get_aiplatform_init_lock():
+                    aiplatform.init(
+                        project=settings.project_id,
+                        location=settings.region,
+                        staging_bucket=plan.root_dir,
+                    )
+                    model_resource = aiplatform.Model.upload(
+                        display_name=str(
+                            artifacts_info.get("pipeline_job_id")
+                            or vertex_automl_job_id(job_prefix)
+                        ),
+                        artifact_uri=unmanaged_uri,
+                        serving_container_image_uri=(
+                            "us-docker.pkg.dev/vertex-ai/automl-tabular/prediction-server:prod"
+                        ),
+                        project=settings.project_id,
+                        location=settings.region,
+                        sync=True,
+                    )
                 artifacts_info["vertex_model_resource_name"] = model_resource.resource_name
         else:
             train_bq_uri = _stage_dataframe_to_bq(
                 train_df, train_table_id, project_id=settings.project_id, bq_client=client
             )
-            ds = aiplatform.TimeSeriesDataset.create(
-                display_name=f"sf-ds-{job_prefix}",
-                bq_source=train_bq_uri,
-                sync=True,
-            )
-            trainer_cls = training_job_class(aiplatform, plan.model_type)
-            training_job = trainer_cls(**training_job_kwargs(plan, job_prefix))
+            with get_aiplatform_init_lock():
+                aiplatform.init(
+                    project=settings.project_id,
+                    location=settings.region,
+                    staging_bucket=plan.root_dir,
+                )
+                ds = aiplatform.TimeSeriesDataset.create(
+                    display_name=f"sf-ds-{job_prefix}",
+                    bq_source=train_bq_uri,
+                    project=settings.project_id,
+                    location=settings.region,
+                    sync=True,
+                )
+                trainer_cls = training_job_class(aiplatform, plan.model_type)
+                training_job = trainer_cls(
+                    **training_job_kwargs(plan, job_prefix),
+                    project=settings.project_id,
+                    location=settings.region,
+                )
             model_resource = training_job.run(**training_run_kwargs(plan, cfg, ds))
             artifacts_info = {
                 "vertex_model_resource_name": getattr(model_resource, "resource_name", None),

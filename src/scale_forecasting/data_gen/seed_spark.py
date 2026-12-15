@@ -289,13 +289,14 @@ def _variant_tables(
     }[variant]
 
 
-def _ensure_covariate_tables(
+def _ensure_source_tables(
     settings: Settings,
     targets: tuple[tuple[str, bool], ...],
     *,
+    include_covariates: bool,
     freq: str = "D",
 ) -> None:
-    """Create the 10-column covariate + hierarchy source tables if they do not yet exist."""
+    """Create baseline (5-col) or covariate (10-col) source tables with frequency-matched ``ds``."""
     from ..registry.metadata import (
         column_description,
         object_description,
@@ -305,18 +306,24 @@ def _ensure_covariate_tables(
 
     subdaily = _is_subdaily_freq(freq)
     dataset = f"{settings.project_id}.{settings.dataset_id}"
-    col_defs: tuple[tuple[str, str], ...] = (
+    base_cols: list[tuple[str, str]] = [
         ("ts_id", "STRING NOT NULL"),
         ("ds", "TIMESTAMP NOT NULL" if subdaily else "DATE NOT NULL"),
         ("y", "FLOAT64"),
         ("archetype", "STRING"),
         ("is_holiday", "BOOL"),
-        ("region", "STRING"),
-        ("category", "STRING"),
-        ("promo_flag", "INT64"),
-        ("price_index", "FLOAT64"),
-        ("temperature", "FLOAT64"),
-    )
+    ]
+    if include_covariates:
+        base_cols.extend(
+            [
+                ("region", "STRING"),
+                ("category", "STRING"),
+                ("promo_flag", "INT64"),
+                ("price_index", "FLOAT64"),
+                ("temperature", "FLOAT64"),
+            ]
+        )
+    col_defs = tuple(base_cols)
     client = bigquery_client(settings.project_id)
     for table_name, is_iceberg in targets:
         col_lines = []
@@ -354,6 +361,16 @@ def _ensure_covariate_tables(
             )
         client.query(stmt).result()
     sync_existing_descriptions(client, dataset, [t[0] for t in targets])
+
+
+def _ensure_covariate_tables(
+    settings: Settings,
+    targets: tuple[tuple[str, bool], ...],
+    *,
+    freq: str = "D",
+) -> None:
+    """Create the 10-column covariate + hierarchy source tables if they do not yet exist."""
+    _ensure_source_tables(settings, targets, include_covariates=True, freq=freq)
 
 
 def _write_variant(sdf: object, settings: Settings, table_name: str, write_method: str) -> None:
@@ -493,11 +510,22 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     # Driver-side: guarantee the tables exist, then clear each target for a clean re-seed.
-    ensure_tables(settings=settings)
+    subdaily = _is_subdaily_freq(args.freq)
     baseline_backfill: tuple[tuple[str, bool], ...] = ()
-    if include_covs:
-        _ensure_covariate_tables(settings, targets, freq=args.freq)
-        baseline_backfill = _empty_baseline_targets(settings, args.variant)
+    if subdaily:
+        ensure_tables(settings=settings, include_source=False)
+        _ensure_source_tables(settings, targets, include_covariates=include_covs, freq=args.freq)
+        if include_covs:
+            baseline_targets = _variant_tables(args.variant, include_covariates=False)
+            _ensure_source_tables(
+                settings, baseline_targets, include_covariates=False, freq=args.freq
+            )
+            baseline_backfill = _empty_baseline_targets(settings, args.variant)
+    else:
+        ensure_tables(settings=settings)
+        if include_covs:
+            _ensure_covariate_tables(settings, targets, freq=args.freq)
+            baseline_backfill = _empty_baseline_targets(settings, args.variant)
     for name, iceberg in targets:
         _clear_existing(settings, name, iceberg=iceberg)
 

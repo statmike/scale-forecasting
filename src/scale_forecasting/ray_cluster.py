@@ -49,7 +49,9 @@ from __future__ import annotations
 
 import re
 import sys
-from collections.abc import Callable, Sequence
+import threading
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 from .capacity import (
@@ -125,6 +127,17 @@ def _worker_resources(plan: ray_io.RayClusterPlan) -> list[Any]:
     return workers
 
 
+_thread_vertex_scope = threading.local()
+
+
+def _project_and_region_from_resource_name(resource_name: str) -> tuple[str | None, str | None]:
+    """Extract ``(project, region)`` from a Vertex resource path when present."""
+    match = re.search(r"projects/([^/]+)/locations/([^/]+)/", resource_name)
+    if match:
+        return match.group(1), match.group(2)
+    return None, _region_from_resource_name(resource_name)
+
+
 def _init_vertex(
     settings: Settings, region: str
 ) -> None:  # pragma: no cover - thin SDK call, live smoke covers
@@ -139,14 +152,28 @@ def _init_vertex(
 
     ``region`` is explicit (not ``settings.region``) because the *cluster* may hop across regions on
     a capacity stockout while the *data plane* stays pinned to ``settings.region`` — so every
-    cluster-region-scoped call re-inits the SDK to the region actually being attempted.
+    cluster-region-scoped call re-inits the SDK to the region actually being attempted. Also records
+    the calling thread's pinned ``(project_id, region)`` in thread-local state so downstream
+    ``_create_cluster`` / ``_get_cluster`` / ``_delete_cluster`` calls re-assert the thread's
+    target region atomically under ``get_aiplatform_init_lock()``.
     """
     from google.cloud import aiplatform
 
     from .hardware import get_aiplatform_init_lock
 
+    _thread_vertex_scope.pinned = (settings.project_id, region)
     with get_aiplatform_init_lock():
         aiplatform.init(project=settings.project_id, location=region)
+
+
+@contextmanager
+def vertex_region_scope(settings: Settings, region: str) -> Iterator[None]:
+    """Hold ``get_aiplatform_init_lock()`` across ``_init_vertex`` and a ``vertex_ray`` call."""
+    from .hardware import get_aiplatform_init_lock
+
+    with get_aiplatform_init_lock():
+        _init_vertex(settings, region)
+        yield
 
 
 def _resolve_regions(cfg: RunConfig, settings: Settings) -> list[str]:
@@ -216,19 +243,28 @@ def _create_cluster(
         plan.accelerator_count,
         endpoint,
     )
-    return vertex_ray.create_ray_cluster(
-        head_node_type=head,
-        worker_node_types=_worker_resources(plan),
-        cluster_name=name,
-        network=network,
-        psc_interface_config=psc_config,
-        service_account=infra.compute_sa,
-        ray_version=infra.ray_version,
-        python_version=infra.python_version,
-        labels=labels,
-        # NOTE: no explicit location — the region is bound via _init_vertex before this call, which
-        # is what the region-fallback loop re-pins per attempt.
-    )
+    from google.cloud import aiplatform
+    from google.cloud.aiplatform import vertex_ray
+
+    from .hardware import get_aiplatform_init_lock
+
+    pinned = getattr(_thread_vertex_scope, "pinned", None)
+    with get_aiplatform_init_lock():
+        if pinned is not None:
+            aiplatform.init(project=pinned[0], location=pinned[1])
+        return vertex_ray.create_ray_cluster(
+            head_node_type=head,
+            worker_node_types=_worker_resources(plan),
+            cluster_name=name,
+            network=network,
+            psc_interface_config=psc_config,
+            service_account=infra.compute_sa,
+            ray_version=infra.ray_version,
+            python_version=infra.python_version,
+            labels=labels,
+            # NOTE: no explicit location — re-asserted atomically under get_aiplatform_init_lock
+            # from this thread's pinned (project, region) so concurrent regional calls never race.
+        )
 
 
 def _region_from_resource_name(resource_name: str) -> str | None:
@@ -340,13 +376,13 @@ def _attempt_cluster_in_region(
     ``settings.region``. `_init_vertex` re-pins the SDK to the region being attempted, so
     ``vertex_ray`` provisions there.
     """
-    _init_vertex(settings, region)
     # The name is run-derived, so an earlier attempt's wreckage sits on this exact path and would
     # fail the create with AlreadyExists. Clear it first (see `_clear_stale_resource`). This is also
     # what makes a *second pass* over the same region possible at all.
     _clear_stale_resource(cluster_resource_path(settings, name, region))
     _log.info("attempting Ray cluster %s in region %s", name, region)
-    resource_name = _create_cluster(plan, infra, name, cluster_labels(settings))
+    with vertex_region_scope(settings, region):
+        resource_name = _create_cluster(plan, infra, name, cluster_labels(settings))
     _log.info("Ray cluster %s created in region %s", name, region)
     return resource_name, region
 
@@ -511,9 +547,20 @@ def _get_cluster(
     cluster_resource_name: str,
 ) -> Any:  # pragma: no cover - live Vertex I/O, exercised by the @gpu smoke
     """Fetch a Vertex Ray cluster by resource name (for its ``dashboard_address`` + telemetry)."""
+    from google.cloud import aiplatform
     from google.cloud.aiplatform import vertex_ray
 
-    return vertex_ray.get_ray_cluster(cluster_resource_name=cluster_resource_name)
+    from .hardware import get_aiplatform_init_lock
+
+    proj, loc = _project_and_region_from_resource_name(cluster_resource_name)
+    pinned = getattr(_thread_vertex_scope, "pinned", None)
+    if (proj is None or loc is None) and pinned is not None:
+        proj = proj or pinned[0]
+        loc = loc or pinned[1]
+    with get_aiplatform_init_lock():
+        if proj and loc:
+            aiplatform.init(project=proj, location=loc)
+        return vertex_ray.get_ray_cluster(cluster_resource_name=cluster_resource_name)
 
 
 # Two answers that end a wait: the resource is gone (what teardown is trying to establish), and the
@@ -597,10 +644,21 @@ def _delete_cluster(
     teardown that throws would mask the run's real outcome. What changes is that an unverified
     teardown now says so, loudly, naming a resource that is still billing.
     """
+    from google.cloud import aiplatform
     from google.cloud.aiplatform import vertex_ray
 
+    from .hardware import get_aiplatform_init_lock
+
+    proj, loc = _project_and_region_from_resource_name(cluster_resource_name)
+    pinned = getattr(_thread_vertex_scope, "pinned", None)
+    if (proj is None or loc is None) and pinned is not None:
+        proj = proj or pinned[0]
+        loc = loc or pinned[1]
     try:
-        vertex_ray.delete_ray_cluster(cluster_resource_name=cluster_resource_name)
+        with get_aiplatform_init_lock():
+            if proj and loc:
+                aiplatform.init(project=proj, location=loc)
+            vertex_ray.delete_ray_cluster(cluster_resource_name=cluster_resource_name)
     except Exception as exc:  # noqa: BLE001 - teardown is best-effort; verify below regardless
         _log.warning("Ray cluster delete call failed (non-fatal): %r", exc)
     if not verify:

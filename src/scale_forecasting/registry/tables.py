@@ -62,20 +62,26 @@ def bigquery_client(
 
 
 def ensure_tables(
-    cfg: RunConfig | None = None, *, settings: Settings | None = None
+    cfg: RunConfig | None = None,
+    *,
+    settings: Settings | None = None,
+    include_source: bool = True,
 ) -> None:  # pragma: no cover - GCP I/O, covered by the @gcp round-trip test
-    """Create every registry + source table if absent (idempotent DDL).
+    """Create every registry (+ optional source) table if absent (idempotent DDL).
 
     Renders the deployment DDL for the resolved dataset — native registry (native ``JSON``
-    columns) plus both source variants, ``source_series_iceberg`` (managed Iceberg) and
-    ``source_series_native`` (plain) — and executes each statement. ``cfg`` is accepted for
-    signature symmetry with the other writers but is unused — the schema is fixed, not
-    config-driven. Raises `RegistryError` on a DDL failure.
+    columns) plus, when ``include_source=True`` (the default), both daily source variants,
+    ``source_series_iceberg`` (managed Iceberg) and ``source_series_native`` (plain) — and
+    executes each statement. Pass ``include_source=False`` when seeding sub-daily ``TIMESTAMP``
+    source tables whose ``ds`` column DDL is managed by ``data_gen.seed_spark``. ``cfg`` is
+    accepted for signature symmetry with the other writers but is unused — the schema is fixed,
+    not config-driven. Raises `RegistryError` on a DDL failure.
     """
     from ..errors import RegistryError
     from .ddl import (
         REGISTRY_TABLE_NAMES,
         SOURCE_TABLE_NAMES,
+        render_create_tables,
         render_deployment_ddl,
         render_migrations,
     )
@@ -85,12 +91,18 @@ def ensure_tables(
     # Registry tables land in the registry dataset, source tables in the source dataset. These are
     # the same dataset unless SF_REGISTRY_DATASET_ID says otherwise, so this is a no-op for an
     # existing deployment — but the two families are now addressed separately all the way down.
-    ddl = render_deployment_ddl(
-        resolved.registry_dataset_ref,
-        connection=resolved.connection,
-        warehouse_uri=resolved.warehouse_uri,
-        source_dataset=resolved.dataset_ref,
-    )
+    if include_source:
+        ddl = render_deployment_ddl(
+            resolved.registry_dataset_ref,
+            connection=resolved.connection,
+            warehouse_uri=resolved.warehouse_uri,
+            source_dataset=resolved.dataset_ref,
+        )
+    else:
+        ddl = render_create_tables(
+            resolved.registry_dataset_ref,
+            tables=REGISTRY_TABLE_NAMES,
+        )
     client = bigquery_client(resolved.project_id)
     for name, statement in ddl.items():
         try:
@@ -102,10 +114,12 @@ def ensure_tables(
     # column set (ADD COLUMN IF NOT EXISTS). A fresh CREATE already has every column, so these
     # ALTERs are no-ops on it; on a pre-existing table they back-fill new nullable columns.
     # Each family is migrated against the dataset that holds it.
-    migrations = {
-        **render_migrations(resolved.registry_dataset_ref, tables=REGISTRY_TABLE_NAMES),
-        **render_migrations(resolved.dataset_ref, tables=SOURCE_TABLE_NAMES),
-    }
+    migrations = render_migrations(resolved.registry_dataset_ref, tables=REGISTRY_TABLE_NAMES)
+    if include_source:
+        migrations = {
+            **migrations,
+            **render_migrations(resolved.dataset_ref, tables=SOURCE_TABLE_NAMES),
+        }
     for name, statement in migrations.items():
         try:
             client.query(statement).result()
@@ -115,15 +129,16 @@ def ensure_tables(
     # Backfill or refresh table and column descriptions on pre-existing registries created by
     # earlier releases (CREATE TABLE IF NOT EXISTS is a no-op when the table already exists).
     sync_existing_descriptions(client, resolved.registry_dataset_ref, REGISTRY_TABLE_NAMES)
-    sync_existing_descriptions(
-        client,
-        resolved.dataset_ref,
-        (
-            *SOURCE_TABLE_NAMES,
-            "source_series_covariates_iceberg",
-            "source_series_covariates_native",
-        ),
-    )
+    if include_source:
+        sync_existing_descriptions(
+            client,
+            resolved.dataset_ref,
+            (
+                *SOURCE_TABLE_NAMES,
+                "source_series_covariates_iceberg",
+                "source_series_covariates_native",
+            ),
+        )
 
     # Curated analyst views sit on top of the tables — create them in the same setup pass so the
     # reviewable read surface (v_run_summary / v_model_leaderboard / diagnostic views) exists.
