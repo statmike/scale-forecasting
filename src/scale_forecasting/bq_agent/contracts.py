@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlencode
@@ -250,6 +251,49 @@ class BQAgentRegistration:
         }
 
 
+_HTML_TAG_RE = re.compile(r"<[a-zA-Z/!?][^>]*>")
+_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+_UNSAFE_URI_RE = re.compile(r"(?i)\b(?:javascript|vbscript|data):")
+_TRUSTED_MD_LINK_PREFIXES: tuple[str, ...] = (
+    "https://console.cloud.google.com/",
+    "#",
+)
+
+
+def _sanitize_markdown_narrative(text: str) -> str:
+    """Sanitize LLM-generated narrative before rendering as Jupyter/Colab Markdown."""
+    cleaned = _HTML_TAG_RE.sub("", text)
+    cleaned = _MD_IMAGE_RE.sub(
+        lambda m: f"(image redacted: {m.group(1)})" if m.group(1).strip() else "(image redacted)",
+        cleaned,
+    )
+
+    def _replace_link(match: re.Match[str]) -> str:
+        label, url = match.group(1), match.group(2).strip()
+        if any(url.startswith(prefix) for prefix in _TRUSTED_MD_LINK_PREFIXES) and not any(
+            ch.isspace() for ch in url
+        ):
+            return match.group(0)
+        return label
+
+    cleaned = _MD_LINK_RE.sub(_replace_link, cleaned)
+    cleaned = _UNSAFE_URI_RE.sub("blocked:", cleaned)
+    if cleaned.count("```") % 2 == 1:
+        cleaned = f"{cleaned}\n```"
+    return cleaned
+
+
+def _sanitize_inline_markdown_token(text: str) -> str:
+    """Strip newlines and backticks from untrusted inline code spans."""
+    return text.replace("\r", "").replace("\n", "").replace("`", "'")
+
+
+def _sanitize_sql_fence_body(sql: str) -> str:
+    """Prevent triple-backtick code-fence breakouts inside rendered SQL blocks."""
+    return sql.strip().replace("```", "` ` `")
+
+
 @dataclass(frozen=True)
 class BQAgentResponse:
     """Structured answer from a BigQuery Registry ``DataAgent`` or offline router."""
@@ -266,13 +310,18 @@ class BQAgentResponse:
     raw_messages: tuple[dict[str, Any], ...] = field(default=(), repr=False)
 
     def _repr_markdown_(self) -> str:
-        """Render rich Markdown in Jupyter and Colab notebooks."""
+        """Render sanitized rich Markdown in Jupyter and Colab notebooks."""
         header = f"### Forecast Registry Agent (`{self.mode}`)"
         if self.run_id:
-            header += f" — Run `{self.run_id}`"
-        parts = [header, "", self.answer or "*(No narrative text returned.)*"]
+            header += f" — Run `{_sanitize_inline_markdown_token(self.run_id)}`"
+        narrative = (
+            _sanitize_markdown_narrative(self.answer)
+            if self.answer
+            else "*(No narrative text returned.)*"
+        )
+        parts = [header, "", narrative]
         if self.sql:
-            parts.extend(["", "```sql", self.sql.strip(), "```"])
+            parts.extend(["", "```sql", _sanitize_sql_fence_body(self.sql), "```"])
         if not self.df.empty:
             try:
                 preview = self.df.head(10).to_markdown(index=False)

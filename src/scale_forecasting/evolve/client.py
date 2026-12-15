@@ -568,35 +568,89 @@ class VertexGeminiEvolutionClient:
         )
         return self._genai_client
 
+    @staticmethod
+    def _is_recitation_finish_reason(reason: Any) -> bool:
+        """Return True when a Gemini candidate finish reason indicates recitation blocking."""
+        if reason is None:
+            return False
+        raw = getattr(reason, "name", None)
+        label = str(raw if isinstance(raw, str) else reason).strip().upper()
+        return label in {"RECITATION", "FINISH_REASON_RECITATION"} or label.endswith(
+            (".RECITATION", ".FINISH_REASON_RECITATION")
+        )
+
+    @classmethod
+    def _raise_if_recitation_blocked(
+        cls,
+        candidates: Any,
+        candidate_model: str,
+    ) -> None:
+        """Raise an explicit error if any candidate was blocked for recitation."""
+        if not isinstance(candidates, (list, tuple)):
+            return
+        for cand in candidates:
+            reason = (
+                cand.get("finishReason")
+                if isinstance(cand, Mapping)
+                else getattr(cand, "finish_reason", None)
+            )
+            if cls._is_recitation_finish_reason(reason):
+                _log.warning(
+                    "Vertex AI blocked response for %s due to recitation check (%s).",
+                    candidate_model,
+                    reason,
+                )
+                raise RuntimeError(
+                    f"Vertex AI Gemini blocked generation for {candidate_model} "
+                    "due to recitation check (FINISH_REASON_RECITATION)."
+                )
+
     def _generate_text(self, system_instruction: str, prompt: str) -> str:
-        """Call Vertex AI Gemini via ``google.genai`` (with regional fallback if preview 404)."""
-        combined_prompt = f"{system_instruction}\n\n{prompt}"
+        """Call Vertex AI Gemini via ``google.genai`` with system instruction separation."""
         models_to_try = [self.model_name]
         if not self._custom_genai_client and "gemini-2.5-flash" not in models_to_try:
             models_to_try.append("gemini-2.5-flash")
         last_exc: Exception | None = None
         try:
             client = self._get_or_create_genai_client()
-            gen_cfg: Any = {"temperature": self.temperature}
+            gen_cfg: Any = {
+                "temperature": self.temperature,
+                "system_instruction": system_instruction,
+            }
             if not self._custom_genai_client:
                 try:
                     from google.genai import types as genai_types
 
-                    gen_cfg = genai_types.GenerateContentConfig(temperature=self.temperature)
+                    gen_cfg = genai_types.GenerateContentConfig(
+                        temperature=self.temperature,
+                        system_instruction=system_instruction,
+                    )
                 except (ImportError, AttributeError):
-                    gen_cfg = {"temperature": self.temperature}
+                    gen_cfg = {
+                        "temperature": self.temperature,
+                        "system_instruction": system_instruction,
+                    }
             for idx, candidate_model in enumerate(models_to_try):
                 try:
                     resp = client.models.generate_content(
                         model=candidate_model,
-                        contents=combined_prompt,
+                        contents=prompt,
                         config=gen_cfg,
+                    )
+                    self._raise_if_recitation_blocked(
+                        getattr(resp, "candidates", None),
+                        candidate_model,
                     )
                     text = getattr(resp, "text", None)
                     if isinstance(text, str) and text.strip():
                         return text
-                    if isinstance(resp, Mapping) and "text" in resp:
-                        return str(resp["text"])
+                    if isinstance(resp, Mapping):
+                        self._raise_if_recitation_blocked(
+                            resp.get("candidates"),
+                            candidate_model,
+                        )
+                        if "text" in resp:
+                            return str(resp["text"])
                 except Exception as exc:  # noqa: BLE001 - retry fallback model on preview 404
                     last_exc = exc
                     _log.warning(
@@ -618,7 +672,8 @@ class VertexGeminiEvolutionClient:
                     f"publishers/google/models/{candidate_model}:generateContent"
                 )
                 payload = {
-                    "contents": [{"role": "user", "parts": [{"text": combined_prompt}]}],
+                    "systemInstruction": {"parts": [{"text": system_instruction}]},
+                    "contents": [{"role": "user", "parts": [{"text": prompt}]}],
                     "generationConfig": {"temperature": self.temperature},
                 }
                 req = urllib.request.Request(
@@ -635,6 +690,7 @@ class VertexGeminiEvolutionClient:
                     with urllib.request.urlopen(req, timeout=30.0) as http_resp:
                         body = json.loads(http_resp.read().decode("utf-8", errors="replace"))
                         cands = body.get("candidates", [])
+                        self._raise_if_recitation_blocked(cands, candidate_model)
                         if cands:
                             parts = cands[0].get("content", {}).get("parts", [])
                             if parts and "text" in parts[0]:
