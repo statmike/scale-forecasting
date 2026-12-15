@@ -793,7 +793,7 @@ global_attrs AS (
     ABS(LAX_FLOAT64(m.attr_json[feature_name])) AS mean_abs_attribution,
     CAST(NULL AS INT64) AS n_horizon_steps
   FROM meta_deduped AS m,
-  UNNEST(JSON_KEYS(m.attr_json, max_depth => 1)) AS feature_name
+  UNNEST(JSON_KEYS(m.attr_json, 1)) AS feature_name
   WHERE m.attr_json IS NOT NULL
 ),
 pred_deduped AS (
@@ -819,7 +819,7 @@ local_unpacked AS (
     feature_name,
     LAX_FLOAT64(p.attr_json[feature_name]) AS attr_val
   FROM pred_deduped AS p,
-  UNNEST(JSON_KEYS(p.attr_json, max_depth => 1)) AS feature_name
+  UNNEST(JSON_KEYS(p.attr_json, 1)) AS feature_name
   WHERE p.attr_json IS NOT NULL
 ),
 local_attrs AS (

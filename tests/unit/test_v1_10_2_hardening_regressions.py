@@ -1767,6 +1767,7 @@ def test_round3_evolve_ensembler_aci_models_automl_and_registry() -> None:
     assert (
         "REGEXP_EXTRACT_ALL" not in v_fa
         and "JSON_KEYS" in v_fa
+        and "max_depth =>" not in v_fa
         and "ensemble_id" in v_fa.split("local_attrs AS (")[1]
     )
     src_wa = inspect.getsource(write_api.get_write_client)
