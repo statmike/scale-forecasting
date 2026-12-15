@@ -46,6 +46,7 @@ from .sandbox_ast import (
     PROHIBITED_MODULES,
     SAFE_BUILTINS,
     SandboxValidationResult,
+    compile_sandbox_code,
     validate_candidate_ast,
     wrap_safe_module,
 )
@@ -165,8 +166,8 @@ _allowed_exec_code: Any = None
 def compile_candidate_symbol(code: str, entrypoint: str) -> Any:
     """Validate ``code`` with :func:`validate_candidate_ast` and return ``entrypoint``."""
     global _allowed_exec_code, _child_compile_locked, _child_exec_locked
-    validation = validate_candidate_ast(code)
-    if not validation.valid:
+    validation, compiled = compile_sandbox_code(code)
+    if not validation.valid or compiled is None:
         raise ConfigError(f"Candidate failed AST security sandbox: {validation.reason}")
 
     safe_np = wrap_safe_module(np)
@@ -186,7 +187,6 @@ def compile_candidate_symbol(code: str, entrypoint: str) -> Any:
         "DEFAULT_QUANTILES": DEFAULT_QUANTILES,
         "AutoPolicyWeights": AutoPolicyWeights,
     }
-    compiled = compile(code, filename="<evolve_candidate>", mode="exec")
     if _child_audit_armed:
         _child_compile_locked = True
         _allowed_exec_code = compiled

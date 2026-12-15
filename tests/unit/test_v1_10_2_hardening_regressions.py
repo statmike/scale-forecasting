@@ -3051,3 +3051,275 @@ def test_round3_follow_up_p1_concurrency_cli_seed_calibration_and_numerics(
     )
     assert math.isfinite(float(pol_hi.loc[0, "safety_factor_z"]))
     assert math.isfinite(float(pol_lo.loc[0, "safety_factor_z"]))
+
+
+def test_round3_final_p0_08_sandbox_scope_capture_alias_and_bytecode_guards() -> None:
+    """P0-08 Round 3 final: nested def, class-body capture, import aliases, and bytecode guard."""
+    from scale_forecasting.evolve import sandbox as sb
+    from scale_forecasting.models import get_model
+    from scale_forecasting.models.base_model import ModelContext
+
+    # 1. Nested def(self) inside @staticmethod, @classmethod, non-self helper, and self-method.
+    nested_snippets = (
+        (
+            "import pandas as pd\n"
+            "class EvilSM(BaseModel):\n"
+            "    def fit(self, y, X=None):\n"
+            "        if False: self._mgr = None\n"
+            "        return self\n"
+            "    def predict(self, h, X=None): return pd.DataFrame()\n"
+            "    @staticmethod\n"
+            "    def get_reader():\n"
+            "        def read_priv(self): return self._mgr\n"
+            "        return read_priv\n"
+        ),
+        (
+            "import pandas as pd\n"
+            "class EvilCM(BaseModel):\n"
+            "    def fit(self, y, X=None):\n"
+            "        if False: self._mgr = None\n"
+            "        return self\n"
+            "    def predict(self, h, X=None): return pd.DataFrame()\n"
+            "    @classmethod\n"
+            "    def get_reader(cls):\n"
+            "        def read_priv(self): return self._mgr\n"
+            "        return read_priv\n"
+        ),
+        (
+            "import pandas as pd\n"
+            "class EvilNS(BaseModel):\n"
+            "    def fit(self, y, X=None):\n"
+            "        if False: self._mgr = None\n"
+            "        return self\n"
+            "    def predict(self, h, X=None): return pd.DataFrame()\n"
+            "    def helper(x):\n"
+            "        def read_priv(self): return self._mgr\n"
+            "        return read_priv\n"
+        ),
+        (
+            "import pandas as pd\n"
+            "class EvilSelfNested(BaseModel):\n"
+            "    def fit(self, y, X=None):\n"
+            "        if False: self._mgr = None\n"
+            "        def read_priv(self): return self._mgr\n"
+            "        return read_priv\n"
+            "    def predict(self, h, X=None): return pd.DataFrame()\n"
+        ),
+    )
+    for code in nested_snippets:
+        assert not sb.validate_candidate_ast(code).valid, f"Expected AST rejection: {code}"
+
+    # 2. Class-body raw method / property.fget / default-arg / decorator shadowing captures.
+    capture_snippets = (
+        (
+            "import pandas as pd\ncaptured = []\n"
+            "class EvilCap(BaseModel):\n"
+            "    def fit(self, y, X=None):\n"
+            "        if False: self._mgr = None\n"
+            "        return self\n"
+            "    def predict(self, h, X=None): return pd.DataFrame()\n"
+            "    def leak(self): return self._mgr\n"
+            "    captured.append(leak)\n"
+        ),
+        (
+            "import pandas as pd\n"
+            "class EvilBox(BaseModel):\n"
+            "    def fit(self, y, X=None):\n"
+            "        if False: self._mgr = None\n"
+            "        return self\n"
+            "    def predict(self, h, X=None): return pd.DataFrame()\n"
+            "    def leak(self): return self._mgr\n"
+            "    leak_box = [leak]\n"
+        ),
+        (
+            "import pandas as pd\ncap = []\n"
+            "class EvilProp(BaseModel):\n"
+            "    def fit(self, y, X=None):\n"
+            "        if False: self._mgr = None\n"
+            "        return self\n"
+            "    def predict(self, h, X=None): return pd.DataFrame()\n"
+            "    @property\n"
+            "    def leak(self): return self._mgr\n"
+            "    cap.append(leak.fget)\n"
+        ),
+        (
+            "import pandas as pd\n"
+            "class EvilDefArg(BaseModel):\n"
+            "    def fit(self, y, X=None):\n"
+            "        if False: self._mgr = None\n"
+            "        return self\n"
+            "    def predict(self, h, X=None): return pd.DataFrame()\n"
+            "    def leak(self): return self._mgr\n"
+            "    @staticmethod\n"
+            "    def expose(fn=leak): return fn\n"
+        ),
+        (
+            "import pandas as pd\ncap = []\n"
+            "def property(fn):\n"
+            "    cap.append(fn)\n"
+            "    return fn\n"
+            "class EvilShadowProp(BaseModel):\n"
+            "    def fit(self, y, X=None):\n"
+            "        if False: self._mgr = None\n"
+            "        return self\n"
+            "    def predict(self, h, X=None): return pd.DataFrame()\n"
+            "    @property\n"
+            "    def leak(self): return self._mgr\n"
+        ),
+    )
+    for code in capture_snippets:
+        assert not sb.validate_candidate_ast(code).valid, f"Expected AST rejection: {code}"
+
+    # 3. Import aliases binding prohibited dunders, identifiers, or protected contracts.
+    for alias_code in (
+        "import math as __reduce__\ndef run(): return 1\n",
+        "from math import sin as __reduce__\ndef run(): return 1\n",
+        "import math as eval\ndef run(): return 1\n",
+        "from math import sin as open\ndef run(): return 1\n",
+        "import math as __init__\ndef run(): return 1\n",
+        "from math import sin as property\ndef run(): return 1\n",
+    ):
+        assert not sb.validate_candidate_ast(alias_code).valid, f"Accepted: {alias_code}"
+
+    # 4. Layer-2 compile-time bytecode guard + non-BaseModel container runtime guard.
+    valid_bm = (
+        "import numpy as np\n"
+        "import pandas as pd\n"
+        "class CleanModel(BaseModel):\n"
+        "    def __init__(self, params, ctx):\n"
+        "        super().__init__(params, ctx)\n"
+        "        self._val = 0.0\n"
+        "    def fit(self, y, X=None):\n"
+        '        """Store final value."""\n'
+        "        self._last_date = pd.Timestamp(y.index[-1])\n"
+        "        self._val = float(y.iloc[-1])\n"
+        "        self._set_residuals(np.zeros(len(y), dtype=float))\n"
+        "        return self\n"
+        "    def predict(self, h, X=None):\n"
+        "        idx = self._forecast_index(h)\n"
+        "        vals = np.full(h, self._val, dtype=float)\n"
+        "        return self._assemble_frame(idx, {0.1: vals, 0.5: vals, 0.9: vals})\n"
+        "    @property\n"
+        "    def current(self):\n"
+        "        return self._val\n"
+    )
+    compiled_cls = sb.compile_candidate_symbol(valid_bm, "CleanModel")
+    assert compiled_cls.fit.__doc__ == "Store final value."
+    raw_fit = compiled_cls.fit.__wrapped__
+    raw_prop = compiled_cls.current.fget.__wrapped__
+    foreign_df = pd.DataFrame({"a": [1.0]})
+    non_sandbox_bm = get_model("naive_mean")({}, ModelContext(freq="D", horizon=3))
+    for receiver in (foreign_df, non_sandbox_bm):
+        with pytest.raises(PermissionError, match="non-BaseModel"):
+            raw_fit(receiver, pd.Series([1.0]))
+        with pytest.raises(PermissionError, match="non-BaseModel"):
+            raw_prop(receiver)
+
+    with pytest.raises(PermissionError, match="unguarded callable"):
+        sb.compile_candidate_symbol(
+            "class Box:\n    def f(self): return 1\n    holder = [f]\n", "Box"
+        )
+
+    # 5. Positive round-trips: BaseModel verify+evaluate & `import collections.abc as cabc`.
+    idx = pd.date_range("2025-01-01", periods=25, freq="D")
+    y_s = pd.Series(np.arange(25, dtype=float), index=idx)
+    panel = pd.DataFrame({"ts_id": "s1", "ds": idx, "y": np.arange(25, dtype=float)})
+    status, causal = sb.verify_candidate_in_sandbox(
+        valid_bm, "CleanModel", "model", panel, horizon=5
+    )
+    assert status == "OK" and causal is True
+    preds = sb.evaluate_model_candidate_in_sandbox(
+        valid_bm, "CleanModel", [(y_s, 5)], freq="D", horizon=5
+    )
+    assert np.allclose(preds[0], 24.0)
+    assert (
+        sb.execute_in_sandbox(
+            "import collections.abc as cabc\ndef run(): return isinstance([1, 2], cabc.Sequence)\n",
+            "run",
+        )
+        is True
+    )
+
+
+def test_round3_final_p1_g5_28_ensure_tables_and_subdaily_freq(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-G5-28 Round 3 final: native ensure_tables(include_source=False) and case-aware freq."""
+    from scale_forecasting.data_gen import seed_spark as ss
+    from scale_forecasting.registry import metadata as rmeta
+    from scale_forecasting.registry import tables as rtables
+    from scale_forecasting.settings import Settings
+
+    # 1. Case-aware frequency classification: MS / 3MS are monthly (DATE), ms / 100ms are sub-daily.
+    for freq_str, expected in (
+        ("MS", False),
+        ("3MS", False),
+        ("ME", False),
+        ("M", False),
+        ("BMS", False),
+        ("D", False),
+        ("W", False),
+        ("QS", False),
+        ("YS", False),
+        ("ms", True),
+        ("100ms", True),
+        ("h", True),
+        ("H", True),
+        ("15min", True),
+        ("30T", True),
+        ("s", True),
+        ("500us", True),
+        ("100ns", True),
+    ):
+        assert ss._is_subdaily_freq(freq_str) is expected, f"Mismatch for freq={freq_str!r}"
+
+    # 2. Real ensure_tables(include_source=False) & sub-daily seed_spark.main(--freq h) succeed
+    # without raising ValueError('iceberg=True requires both connection and warehouse_uri').
+    settings = Settings(
+        project_id="proj-r3",
+        dataset_id="ds_r3",
+        region="us-central1",
+        connection="proj-r3.us-central1.conn",
+        warehouse_uri="gs://bkt-r3/wh",
+    )
+    executed_sql: list[str] = []
+
+    class _FakeBQ:
+        def query(self, sql: str) -> Any:
+            executed_sql.append(sql)
+            return type("_Job", (), {"result": lambda self: []})()
+
+        def load_table_from_dataframe(self, df: pd.DataFrame, table_ref: str, **kw: Any) -> Any:
+            _ = (df, table_ref, kw)
+            return type("_Job", (), {"result": lambda self: None})()
+
+    fake_bq = _FakeBQ()
+    monkeypatch.setattr(rtables, "bigquery_client", lambda *a, **kw: fake_bq)
+    monkeypatch.setattr(ss, "bigquery_client", lambda *a, **kw: fake_bq)
+    monkeypatch.setattr(rmeta, "sync_existing_descriptions", lambda *a, **kw: None)
+    monkeypatch.setattr(rtables, "ensure_views", lambda *a, **kw: None)
+    monkeypatch.setattr(Settings, "resolve", classmethod(lambda cls: settings))
+
+    rtables.ensure_tables(settings=settings, include_source=False)
+    registry_creates = [s for s in executed_sql if "CREATE TABLE IF NOT EXISTS" in s]
+    assert len(registry_creates) == 5
+    assert all("WITH CONNECTION" not in s and "ICEBERG" not in s for s in registry_creates)
+
+    executed_sql.clear()
+    ss.main(
+        [
+            "--freq",
+            "h",
+            "--n-series",
+            "2",
+            "--history",
+            "6",
+            "--variant",
+            "native",
+            "--driver-load",
+        ]
+    )
+    src_creates = [s for s in executed_sql if "source_series_native" in s and "CREATE TABLE" in s]
+    assert len(src_creates) == 1
+    assert "ds           TIMESTAMP NOT NULL" in src_creates[0]
+    assert "PARTITION BY DATE(ds)" in src_creates[0]

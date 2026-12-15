@@ -102,6 +102,7 @@ def ensure_tables(
         ddl = render_create_tables(
             resolved.registry_dataset_ref,
             tables=REGISTRY_TABLE_NAMES,
+            iceberg=False,
         )
     client = bigquery_client(resolved.project_id)
     for name, statement in ddl.items():

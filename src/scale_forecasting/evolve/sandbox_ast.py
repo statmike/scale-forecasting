@@ -44,6 +44,7 @@ __all__ = [
     "PROHIBITED_MODULES",
     "SAFE_BUILTINS",
     "SandboxValidationResult",
+    "compile_sandbox_code",
     "validate_candidate_ast",
     "wrap_safe_module",
 ]
@@ -172,6 +173,40 @@ def _is_bare_property_decorator(fn_node: ast.FunctionDef | ast.AsyncFunctionDef)
     )
 
 
+def _is_docstring_stmt(stmt: ast.stmt) -> bool:
+    """Return True if ``stmt`` is a bare string-literal docstring expression."""
+    return (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Constant)
+        and isinstance(stmt.value.value, str)
+    )
+
+
+def _node_references_any(node: ast.AST | None, names: frozenset[str]) -> str | None:
+    """Return the first ``ast.Name.id`` in ``names`` found anywhere under ``node``."""
+    if node is None or not names:
+        return None
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and sub.id in names:
+            return sub.id
+    return None
+
+
+def _iter_direct_method_nodes(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> list[ast.AST]:
+    """Yield AST nodes in ``fn_node.body`` without descending into nested defs or classes."""
+    nodes: list[ast.AST] = []
+    stack: list[ast.AST] = list(fn_node.body)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        nodes.append(cur)
+        stack.extend(ast.iter_child_nodes(cur))
+    return nodes
+
+
 def _collect_class_self_attrs(class_node: ast.ClassDef) -> frozenset[str]:
     """Return safe ``self._*`` attrs written inside plain ``BaseModel`` methods."""
     if not _is_basemodel_subclass(class_node):
@@ -186,7 +221,7 @@ def _collect_class_self_attrs(class_node: ast.ClassDef) -> frozenset[str]:
             continue
         if _method_rebinds_self(item):
             continue
-        for sub in ast.walk(item):
+        for sub in _iter_direct_method_nodes(item):
             if (
                 isinstance(sub, ast.Attribute)
                 and isinstance(sub.ctx, ast.Store)
@@ -200,12 +235,65 @@ def _collect_class_self_attrs(class_node: ast.ClassDef) -> frozenset[str]:
     return frozenset(assigned)
 
 
+def _validate_basemodel_class_body(class_node: ast.ClassDef, violations: list[str]) -> None:
+    """Block class-body side effects and raw method captures inside ``BaseModel`` subclasses."""
+    method_names = frozenset(
+        stmt.name
+        for stmt in class_node.body
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+    )
+    for stmt in class_node.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            sig_exprs: list[ast.AST | None] = [
+                *stmt.decorator_list,
+                *stmt.args.defaults,
+                *stmt.args.kw_defaults,
+                stmt.returns,
+                *(
+                    a.annotation
+                    for a in (
+                        *stmt.args.posonlyargs,
+                        *stmt.args.args,
+                        *stmt.args.kwonlyargs,
+                        *(x for x in (stmt.args.vararg, stmt.args.kwarg) if x is not None),
+                    )
+                ),
+            ]
+            for expr in sig_exprs:
+                ref = _node_references_any(expr, method_names)
+                if ref is not None:
+                    violations.append(
+                        f"Prohibited class-body reference to method '{ref}' in BaseModel subclass."
+                    )
+            continue
+        if isinstance(stmt, ast.Pass) or _is_docstring_stmt(stmt):
+            continue
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            ref = _node_references_any(stmt.value, method_names)
+            if ref is not None:
+                violations.append(
+                    f"Prohibited class-body reference to method '{ref}' in BaseModel subclass."
+                )
+            continue
+        if isinstance(stmt, ast.Assign) and all(isinstance(t, ast.Name) for t in stmt.targets):
+            ref = _node_references_any(stmt.value, method_names)
+            if ref is not None:
+                violations.append(
+                    f"Prohibited class-body reference to method '{ref}' in BaseModel subclass."
+                )
+            continue
+        violations.append(
+            f"Prohibited executable statement '{type(stmt).__name__}' in BaseModel subclass body."
+        )
+
+
 class _SandboxAstVisitor(ast.NodeVisitor):
     """Scoped AST security validator blocking disallowed imports, I/O, and ``_*`` access."""
 
     def __init__(self) -> None:
         self.violations: list[str] = []
         self.node_count: int = 0
+        self._scope_stack: list[str] = ["module"]
         self._class_self_attrs: list[frozenset[str]] = []
         self._class_is_basemodel: list[bool] = []
         self._in_self_method: list[bool] = []
@@ -250,6 +338,9 @@ class _SandboxAstVisitor(ast.NodeVisitor):
                 "Prohibited multiple inheritance combining BaseModel with other bases in sandbox."
             )
         is_bm = _is_basemodel_subclass(node)
+        if is_bm:
+            _validate_basemodel_class_body(node, self.violations)
+        self._scope_stack.append("class")
         self._class_is_basemodel.append(is_bm)
         self._class_self_attrs.append(_collect_class_self_attrs(node))
         self._in_self_method.append(False)
@@ -259,6 +350,7 @@ class _SandboxAstVisitor(ast.NodeVisitor):
             self._in_self_method.pop()
             self._class_self_attrs.pop()
             self._class_is_basemodel.pop()
+            self._scope_stack.pop()
 
     def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         self._check_bound_name(node.name, "function definition")
@@ -271,24 +363,24 @@ class _SandboxAstVisitor(ast.NodeVisitor):
                 f"Prohibited dunder method definition '{node.name}' inside candidate sandbox."
             )
         self._check_args(node.args, "parameter")
-        in_class = bool(self._class_self_attrs) and (
-            not self._in_self_method or not self._in_self_method[-1]
-        )
+        in_direct_class = bool(self._scope_stack) and self._scope_stack[-1] == "class"
         is_bm = bool(self._class_is_basemodel) and self._class_is_basemodel[-1]
         has_safe_decorator = (not node.decorator_list) or _is_bare_property_decorator(node)
         is_self_method = (
-            in_class
+            in_direct_class
             and is_bm
             and has_safe_decorator
             and bool(node.args.args)
             and node.args.args[0].arg == "self"
             and not _method_rebinds_self(node)
         )
+        self._scope_stack.append("function")
         self._in_self_method.append(is_self_method)
         try:
             self.generic_visit(node)
         finally:
             self._in_self_method.pop()
+            self._scope_stack.pop()
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._visit_fn(node)
@@ -329,10 +421,16 @@ class _SandboxAstVisitor(ast.NodeVisitor):
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
             _validate_module_path(alias.name, self.violations, allow_sf_module=False)
-            if alias.asname in PROTECTED_CONTRACT_NAMES:
-                self.violations.append(
-                    f"Prohibited shadowing of sandbox contract '{alias.asname}' via import alias."
-                )
+            if alias.asname:
+                if alias.asname.startswith("__") and alias.asname.endswith("__"):
+                    self.violations.append(
+                        f"Prohibited dunder binding '{alias.asname}' via import alias."
+                    )
+                self._check_bound_name(alias.asname, "import alias")
+            elif alias.name:
+                top_name = alias.name.split(".", 1)[0]
+                if top_name != "__future__":
+                    self._check_bound_name(top_name, "import")
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
@@ -345,14 +443,18 @@ class _SandboxAstVisitor(ast.NodeVisitor):
         allowed_stdlib = ALLOWED_STDLIB_SYMBOLS.get(mod_name)
         for alias in node.names:
             sym = alias.name
-            if alias.asname in PROTECTED_CONTRACT_NAMES:
-                self.violations.append(
-                    f"Prohibited shadowing of sandbox contract '{alias.asname}' via import alias."
-                )
+            if alias.asname:
+                if alias.asname.startswith("__") and alias.asname.endswith("__"):
+                    self.violations.append(
+                        f"Prohibited dunder binding '{alias.asname}' via import alias."
+                    )
+                self._check_bound_name(alias.asname, "import alias")
             elif sym in PROTECTED_CONTRACT_NAMES and (allowed_sf is None or sym not in allowed_sf):
                 self.violations.append(
                     f"Prohibited shadowing of sandbox contract '{sym}' from '{mod_name}'."
                 )
+            elif sym in PROHIBITED_IDENTIFIERS:
+                self.violations.append(f"Prohibited identifier '{sym}' in import.")
             if sym == "*":
                 self.violations.append("Prohibited wildcard import inside candidate sandbox.")
             elif sym.startswith("_"):
@@ -460,6 +562,71 @@ def validate_candidate_ast(code: str) -> SandboxValidationResult:
     )
 
 
+class _SandboxSelfGuardTransformer(ast.NodeTransformer):
+    """Inject a runtime ``__sf_assert_basemodel__(self)`` entry check into ``BaseModel`` methods."""
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
+        self.generic_visit(node)
+        if not _is_basemodel_subclass(node):
+            return node
+        for stmt in node.body:
+            if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            has_safe_decorator = (not stmt.decorator_list) or _is_bare_property_decorator(stmt)
+            if not (has_safe_decorator and stmt.args.args and stmt.args.args[0].arg == "self"):
+                continue
+            guard_stmt = ast.Expr(
+                value=ast.Call(
+                    func=ast.Name(id="__sf_assert_basemodel__", ctx=ast.Load()),
+                    args=[ast.Name(id="self", ctx=ast.Load())],
+                    keywords=[],
+                )
+            )
+            insert_at = 1 if stmt.body and _is_docstring_stmt(stmt.body[0]) else 0
+            stmt.body.insert(insert_at, guard_stmt)
+        return node
+
+
+def compile_sandbox_code(code: str) -> tuple[SandboxValidationResult, types.CodeType | None]:
+    """Validate ``code``, instrument ``BaseModel`` methods with runtime guards, and compile."""
+    if not isinstance(code, str) or not code.strip():
+        return (
+            SandboxValidationResult(
+                valid=False,
+                violations=("Candidate code is empty.",),
+                ast_node_count=0,
+            ),
+            None,
+        )
+
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        return (
+            SandboxValidationResult(
+                valid=False,
+                violations=(f"SyntaxError at line {exc.lineno}: {exc.msg}",),
+                ast_node_count=0,
+            ),
+            None,
+        )
+
+    visitor = _SandboxAstVisitor()
+    visitor.visit(tree)
+    result = SandboxValidationResult(
+        valid=(len(visitor.violations) == 0),
+        violations=tuple(dict.fromkeys(visitor.violations)),
+        ast_node_count=visitor.node_count,
+    )
+    if not result.valid:
+        return result, None
+
+    instrumented = _SandboxSelfGuardTransformer().visit(tree)
+    ast.fix_missing_locations(instrumented)
+    compiled = compile(instrumented, filename="<evolve_candidate>", mode="exec")
+    return result, compiled
+
+
 class _SafeModuleProxyBase:
     """Marker base for read-only curated module proxies inside the sandbox."""
 
@@ -471,8 +638,15 @@ def _wrap_child_module(child_mod: types.ModuleType, *, parent_name: str, attr: s
     child_name = getattr(child_mod, "__name__", "")
     parts = child_name.split(".") if child_name else []
     child_root = parts[0] if parts else ""
-    if child_name in ALLOWED_EXACT_MODULES and child_root in SAFE_SCIENTIFIC_ROOTS:
-        return wrap_safe_module(child_mod)
+    if child_name in ALLOWED_EXACT_MODULES:
+        child_allowed_sf = ALLOWED_SF_SYMBOLS.get(child_name)
+        child_allowed_stdlib = ALLOWED_STDLIB_SYMBOLS.get(child_name)
+        if child_allowed_sf is not None:
+            return wrap_safe_module(child_mod, allowed_symbols=child_allowed_sf)
+        if child_allowed_stdlib is not None:
+            return wrap_safe_module(child_mod, allowed_symbols=child_allowed_stdlib)
+        if child_root in SAFE_SCIENTIFIC_ROOTS:
+            return wrap_safe_module(child_mod)
     if (
         not child_root
         or child_root in PROHIBITED_MODULES
@@ -505,7 +679,11 @@ def wrap_safe_module(
                 raise PermissionError(f"Sandbox blocked attribute '{attr}' on module '{mod_name}'.")
             if attr in PROHIBITED_MODULES and full_attr_path not in ALLOWED_EXACT_MODULES:
                 raise PermissionError(f"Sandbox blocked attribute '{attr}' on module '{mod_name}'.")
-            if allowed_symbols is not None and attr not in allowed_symbols:
+            if (
+                allowed_symbols is not None
+                and attr not in allowed_symbols
+                and full_attr_path not in ALLOWED_EXACT_MODULES
+            ):
                 raise PermissionError(f"Sandbox blocked symbol '{attr}' from module '{mod_name}'.")
             val = getattr(mod, attr)
             if isinstance(val, types.ModuleType):
@@ -564,11 +742,43 @@ def _safe_import(
         ):
             raise ImportError(f"Sandbox blocked import of disallowed symbol '{sym}' from '{name}'.")
     mod = builtins.__import__(name, globals_dict, locals_dict, fromlist, level)
-    if allowed_sf is not None:
-        return wrap_safe_module(mod, allowed_symbols=allowed_sf)
-    if allowed_stdlib is not None:
-        return wrap_safe_module(mod, allowed_symbols=allowed_stdlib)
+    actual_name = getattr(mod, "__name__", name)
+    actual_allowed_sf = ALLOWED_SF_SYMBOLS.get(actual_name)
+    actual_allowed_stdlib = ALLOWED_STDLIB_SYMBOLS.get(actual_name)
+    if actual_allowed_sf is not None:
+        return wrap_safe_module(mod, allowed_symbols=actual_allowed_sf)
+    if actual_allowed_stdlib is not None:
+        return wrap_safe_module(mod, allowed_symbols=actual_allowed_stdlib)
     return wrap_safe_module(mod)
+
+
+def _assert_sandbox_basemodel(obj: Any) -> None:
+    """Enforce at method entry that ``self`` is a genuine sandbox ``BaseModel`` instance."""
+    from ..models.base_model import BaseModel
+
+    if not isinstance(obj, BaseModel) or (
+        getattr(type(obj), "__module__", "") != "scale_forecasting_evolve_sandbox"
+    ):
+        raise PermissionError(
+            "Sandbox blocked private-attribute method call on non-BaseModel receiver."
+        )
+
+
+def _contains_unguarded_callable(val: Any, *, depth: int = 0) -> bool:
+    """Return True if a container class attribute conceals an unguarded callable or descriptor."""
+    if depth > 8:
+        return True
+    if isinstance(val, (types.FunctionType, property, classmethod, staticmethod)):
+        return True
+    if isinstance(val, dict):
+        return any(
+            _contains_unguarded_callable(k, depth=depth + 1)
+            or _contains_unguarded_callable(v, depth=depth + 1)
+            for k, v in val.items()
+        )
+    if isinstance(val, (list, tuple, set, frozenset)):
+        return any(_contains_unguarded_callable(item, depth=depth + 1) for item in val)
+    return any(hasattr(type(val), d) for d in ("__get__", "__set__", "__delete__"))
 
 
 def _make_instance_guard(target_fn: Any, owner_cls: type[Any]) -> Any:
@@ -685,6 +895,11 @@ def _safe_build_class(func: Any, name: str, *bases: Any, **kwds: Any) -> Any:
             setattr(cls, attr_name, classmethod(_make_classmethod_guard(raw_attr.__func__, cls)))
         elif isinstance(raw_attr, staticmethod):
             setattr(cls, attr_name, staticmethod(_make_staticmethod_guard(raw_attr.__func__, cls)))
+        elif isinstance(raw_attr, (list, tuple, set, frozenset, dict)):
+            if _contains_unguarded_callable(raw_attr):
+                raise PermissionError(
+                    f"Sandbox blocked unguarded callable inside class container '{attr_name}'."
+                )
         elif any(hasattr(type(raw_attr), d) for d in ("__get__", "__set__", "__delete__")):
             raise PermissionError(
                 f"Sandbox blocked custom descriptor '{attr_name}' on candidate class."
@@ -703,6 +918,7 @@ SAFE_BUILTINS: Mapping[str, Any] = MappingProxyType(
         "__build_class__": _safe_build_class,
         "__import__": _safe_import,
         "__name__": "scale_forecasting_evolve_sandbox",
+        "__sf_assert_basemodel__": _assert_sandbox_basemodel,
         "abs": abs,
         "all": all,
         "any": any,

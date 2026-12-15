@@ -311,7 +311,16 @@ PROHIBITED_PRIVATE_ATTRS: frozenset[str] = frozenset(
 )
 
 PROTECTED_CONTRACT_NAMES: frozenset[str] = frozenset(
-    {"BaseModel", "ModelContext", "DEFAULT_QUANTILES", "AutoPolicyWeights"}
+    {
+        "BaseModel",
+        "ModelContext",
+        "DEFAULT_QUANTILES",
+        "AutoPolicyWeights",
+        "property",
+        "staticmethod",
+        "classmethod",
+        "super",
+    }
 )
 
 SAFE_SCIENTIFIC_ROOTS: frozenset[str] = frozenset(
@@ -325,6 +334,10 @@ ALLOWED_BASEMODEL_PROTECTED_ATTRS: frozenset[str] = frozenset(
         "_forecast_index",
         "_forecast_steps",
         "_future_index",
+        "_gap_exog",
+        "_last_date",
+        "_origin_offset",
+        "_residuals",
         "_set_residuals",
     }
 )
@@ -516,6 +529,9 @@ PROHIBITED_DUNDER_ATTRS: frozenset[str] = frozenset(
         "gi_frame",
         "cr_frame",
         "ag_frame",
+        "fget",
+        "fset",
+        "fdel",
         "os",
         "sys",
         "subprocess",
@@ -532,6 +548,7 @@ PROHIBITED_IDENTIFIERS: frozenset[str] = frozenset(
         "__loader__",
         "__spec__",
         "__file__",
+        "__sf_assert_basemodel__",
         "eval",
         "exec",
         "open",

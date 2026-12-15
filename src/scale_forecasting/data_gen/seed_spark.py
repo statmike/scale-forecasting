@@ -150,11 +150,22 @@ _COVARIATE_COLUMNS: tuple[str, ...] = (
 )
 
 
+_SUBDAILY_EXACT_UNITS: frozenset[str] = frozenset({"ms", "L", "U", "N"})
+_SUBDAILY_CASE_INSENSITIVE_UNITS: frozenset[str] = frozenset(
+    {"h", "hr", "hour", "bh", "cbh", "t", "min", "s", "sec", "us", "ns"}
+)
+
+
 def _is_subdaily_freq(freq: str) -> bool:
-    """Return True when ``freq`` is hourly or finer (requires TIMESTAMP rather than DATE)."""
-    norm = str(freq or "D").strip().lower()
-    stripped = norm.lstrip("0123456789")
-    return stripped in ("h", "hr", "hour", "t", "min", "s", "sec", "ms", "us", "ns")
+    """Return True when ``freq`` is hourly or finer (requires TIMESTAMP rather than DATE).
+
+    Matching is case-aware so pandas Month-Start aliases (``"MS"``, ``"3MS"``) remain coarse
+    ``DATE`` while lowercase milliseconds (``"ms"``, ``"100ms"``) and hourly/minute/second
+    aliases route to ``TIMESTAMP``.
+    """
+    raw = str(freq or "D").strip()
+    unit = raw.lstrip("0123456789")
+    return unit in _SUBDAILY_EXACT_UNITS or unit.lower() in _SUBDAILY_CASE_INSENSITIVE_UNITS
 
 
 def _to_source_rows(
