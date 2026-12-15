@@ -1,41 +1,50 @@
 # Workload Profiling & Cost Estimation (`src/scale_forecasting/profiling/`)
 
-Different forecasting models have vastly different resource footprints: a `naive_mean` or `theta` fit takes milliseconds and minimal RAM, whereas `stl_bagging`, `sarimax`, or `neuralprophet` with backtesting and HPO can take seconds per series and hundreds of megabytes of memory.
-
-The `profiling` subpackage determines each model's per-cell resource profile (`WorkloadProfile`) — either from a curated offline **baseline table** (`baseline.py`), by **measuring a small stratified sample** of series before the main fan-out (`measure.py`), or from a prior run in the registry (`source.py`) — and uses those costs to pack balanced work buckets (`cost.py`) and size compute fleets ([`resources/`](../resources/README.md)).
+Forecasting models vary widely in resource footprint — from millisecond `naive_mean` fits to multi-second `sarimax` or `neuralprophet` backtests with Hyperparameter Optimization (HPO). This subpackage measures or resolves each model's per-cell CPU, memory, and wall-time profile (`WorkloadProfile`), predicts wall-clock duration and cloud cost across all **7 runtimes**, and supplies cost weights to balance distributed work chunks.
 
 ```mermaid
 flowchart TD
-    mode["compute.profile.source<br/>'auto' · 'baseline' · 'measure' · &lt;run_id&gt;"]
+    mode["1. compute.profile.source<br/>'auto' · 'baseline' · 'measure' · {run_id}"]
 
-    subgraph sources["Profile Resolution (source.py)"]
-        base["baseline.py<br/>Curated per-model CPU, RAM, VRAM & wall-time priors"]
-        meas["measure.py + sampling.py<br/>Run worker.run_cell on stratified series sample<br/>with BLAS thread pools pinned to 1"]
-        prior["Prior Run Lookup<br/>Read measured profile from run_registry<br/>matching workload signature (signature.py)"]
+    subgraph sources["2. Profile Resolution (source.py)"]
+        base["baseline.py<br/>Curated CPU, RAM, VRAM<br/>& wall-time priors"]
+        meas["measure.py · sampling.py<br/>Stratified single-thread fits<br/>(process_probes.py)"]
+        prior["Prior Run Lookup<br/>Match workload_signature<br/>(signature.py)"]
     end
 
-    stats["stats.py + numeric.py<br/>Aggregate p50 / p90 wall time,<br/>peak RSS delta, CPU ratio & VRAM"]
+    stats["3. stats.py · numeric.py<br/>Aggregate p50/p90 wall time,<br/>peak RSS delta & VRAM"]
 
-    subgraph consumers["Downstream Consumers"]
-        cost["cost.py<br/>Cost-weighted cell bucketing & LPT ordering<br/>(equalizes runtime across Spark/Ray/Vertex/GCE)"]
-        res["resources/<br/>TaskSlot & fleet sizing<br/>for Spark, Ray, Vertex & GCE"]
+    subgraph consumers["4. Downstream Consumers"]
+        cost["cost.py<br/>Cost-weighted bucketing<br/>& LPT ordering"]
+        dur["duration*.py<br/>7-runtime wall-clock<br/>& cloud cost predictor"]
+        res["resources/<br/>TaskSlot & fleet sizing<br/>for all runtimes"]
     end
 
-    mode --> sources --> stats --> consumers
+    mode --> base & meas & prior
+    base & meas & prior --> stats
+    stats --> cost & dur & res
 ```
 
 ---
 
 ## Modules in This Subpackage
 
+The 15 modules below separate low-level telemetry probes and stratified sampling from profile resolution, cost bucketing, and 7-runtime duration prediction:
+
 | File | Role |
 | :--- | :--- |
-| [`baseline.py`](./baseline.py) | Built-in empirical priors (`BASELINE_PROFILES`) for all registered Python models, scaled dynamically by backtest fold count (`n_folds`) and HPO trial count (`n_trials`). Used immediately when `compute.profile.source: "baseline"` or when measurement is skipped. |
-| [`sampling.py`](./sampling.py) | Selects a deterministic, length-stratified sample of series (`select_sample_series`) from the panel so pre-pass profiling and fleet-wide HPO evaluate short, medium, and long series rather than biasing toward whichever series arrive first. |
-| [`measure.py`](./measure.py) | Runs [`worker.run_cell`](../worker/__init__.py) over the sampled series inside a controlled single-thread context (`threadpoolctl.threadpool_limits(limits=1)` and `OMP_NUM_THREADS=1`), capturing wall clock, CPU user+system time, peak RSS memory delta, and CUDA memory allocation per cell. |
-| [`stats.py`](./stats.py) | Aggregates raw per-cell measurement observations into a `ModelProfile` and `WorkloadProfile` (`p50`/`p90` wall seconds, CPU-to-wall ratio, memory bytes, and GPU VRAM bytes). |
-| [`signature.py`](./signature.py) | Computes a deterministic `workload_signature` hash covering the config fields that affect per-cell compute cost (`models`, `horizon`, `backtest`, `features`, `hpo`) so profiles from compatible prior runs can be reused safely. |
-| [`source.py`](./source.py) | Orchestrates profile resolution (`resolve_workload_profile`): selects between `baseline`, live `measure`, or registry lookup according to `compute.profile.mode` and `compute.profile.source`. |
-| [`cost.py`](./cost.py) | Computes relative per-model cell weights from a `WorkloadProfile` so [`spark_explode.py`](../engines/spark_explode.py) and [`ray_io.py`](../engines/ray_io.py) pack fewer heavy models (`sarimax`, `neuralprophet`) and more fast models (`theta`, `naive_*`) per task chunk, eliminating straggler tasks. |
-| [`duration.py`](./duration.py) | Parametric 7-runtime wall-clock duration and cloud cost predictor (`predict_run_duration`, `calibrate_duration_from_frames`, `calibrate_duration_from_registry`) modeling parallel per-family critical-path execution ($T_{\text{provision}} + T_{\text{execute}} + T_{\text{ensemble}}$) with GCE machine-shape, GPU SKU (`T4`/`L4`/`A100`/`A100_80GB`), Vertex AutoML node-hour budget, and BigQuery byte-scan pricing. |
-| [`numeric.py`](./numeric.py) | Safe finite-float coercion helpers (`clean_float`, `positive_or_none`) for serializing profiling telemetry to BigQuery JSON. |
+| [`__init__.py`](./__init__.py) | Public facade exporting workload profiling, sampling, signature hashing, cost weights, and duration prediction. |
+| [`baseline.py`](./baseline.py) | Built-in empirical priors (`BASELINE_PROFILES`) for registered Python models, scaled dynamically by backtest folds and HPO trials. |
+| [`sampling.py`](./sampling.py) | Selects a deterministic, length-stratified series sample so profiling and fleet-wide HPO represent short, medium, and long series evenly. |
+| [`process_probes.py`](./process_probes.py) | Layer-0 OS and CUDA telemetry readers capturing CPU time, peak Resident Set Size (RSS) deltas, and GPU memory. |
+| [`measure.py`](./measure.py) | Runs instrumented `worker.run_cell()` fits with Basic Linear Algebra Subprograms (BLAS) thread pools pinned to 1 (`OMP_NUM_THREADS=1`). |
+| [`stats.py`](./stats.py) | Aggregates raw series statistics and per-cell measurements into `ModelProfile` and `WorkloadProfile` summaries. |
+| [`signature.py`](./signature.py) | Hashes cost-affecting config fields (`models`, `horizon`, `backtest`, `features`, `hpo`) into `workload_signature` for safe prior-run reuse. |
+| [`source.py`](./source.py) | Orchestrates `resolve_workload_profile()` across `baseline`, live `measure`, and registry lookup modes. |
+| [`cost.py`](./cost.py) | Translates profiles into per-model weights for Longest Processing Time (LPT) scheduling and balanced Spark/Ray chunks. |
+| [`numeric.py`](./numeric.py) | Absence-aware finite-float coercion (`clean_float`, `positive_or_none`) keeping missing values distinct from `0` in BigQuery JSON. |
+| [`duration.py`](./duration.py) | Backward-compatible facade for the 7-runtime wall-clock duration and cloud cost predictor. |
+| [`duration_priors.py`](./duration_priors.py) | Immutable provisioning times, per-model fit rates, and Google Cloud unit pricing priors. |
+| [`duration_pricing.py`](./duration_pricing.py) | Duration dataclasses, Compute Engine (GCE) machine and GPU Stock Keeping Unit (SKU) resolution (`T4`, `L4`, `A100`, `A100_80GB`), and family cost math. |
+| [`duration_predictor.py`](./duration_predictor.py) | Parametric 7-runtime critical-path duration and cost predictor ($T_{\text{provision}} + T_{\text{execute}} + T_{\text{ensemble}}$). |
+| [`duration_calibration.py`](./duration_calibration.py) | Calibrates duration priors empirically from historical registry DataFrames or live BigQuery `run_jobs` tables. |

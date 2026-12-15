@@ -2,22 +2,22 @@
 
 > **Glass-Box Auto-Forecaster Documentation Suite:** **Main Guide & Architecture (`auto_forecaster.md`)** · [**29 Benchmarks & AlphaEvolve (`auto_forecaster_benchmarks.md`)**](./auto_forecaster_benchmarks.md) · [**7-Runtime Cloud Scale & AutoML (`auto_forecaster_cloud_scale.md`)**](./auto_forecaster_cloud_scale.md) · [**AlphaEvolve Runtime Harness (`alphaevolve_runner.md`)**](./alphaevolve_runner.md)
 
-When you sit down to forecast a new dataset, you usually face an uncomfortable trade-off:
+When you start forecasting a new dataset, you usually face an uncomfortable trade-off:
 
-- **Manual trial and error takes days:** Choosing among 37 models, target transforms (`log1p`), outlier scrubbing, feature lags, backtest folds, ensembles, and 7 Google Cloud runtimes—and running jobs one by one to see what actually improves accuracy—takes hours or days of manual experimentation.
-- **Black-box "AutoML" hides the why and takes away control:** Most automated forecasting tools swallow your DataFrame, pick a model behind the scenes, and hand back predictions with no explanation of *why* those choices were made—and no way to restrict the search to the models, metrics, or runtime budgets your team trusts.
+- **Manual trial and error takes days:** Choosing among 37 models, target transforms (`log1p`), outlier scrubbing, feature lags, backtest folds, ensembles, and 7 Google Cloud runtimes—then running jobs one by one to see what helps—takes hours or days.
+- **Black-box AutoML hides the why and removes control:** Most automated tools swallow your DataFrame and hand back predictions without explaining *why* choices were made—or letting you pin the models, metrics, or budgets your team trusts.
 
-`scale-forecasting` gives you a third option: **[`Forecaster.build_config()`](api/sdk.md)** and **[`Forecaster.auto()`](api/sdk.md)** act as a **100% glass-box auto-forecaster**.
+`scale-forecasting` gives you a third path: **[`Forecaster.build_config()`](api/sdk.md)** and **[`Forecaster.auto()`](api/sdk.md)** work as a **glass-box auto-forecaster**.
 
-1. **Every decision is explained in plain English:** Whether you compile a configuration up front (`Forecaster.build_config()`) or run an automated multi-pass tournament (`Forecaster.auto()`), you get a clear, row-by-row rationale table explaining *what* was chosen and *why* (for example, switching to `mase` and adding `croston` because a panel is mostly zeros, or dropping three noisy feature columns that contributed almost nothing in Pass 1).
-2. **You can leave everything on autopilot—or pin any rule you care about:** Start with two simple dials (**`where`** to run and which exposure **`tier`** to use), or pin specific model families, exact model lists, your business metric (`wape`, `mase`, `pinball`, `crps`), backtest folds, hyperparameter tuning (`hpo`), ensembles, or hard time and cost limits (`max_minutes`, `max_usd`).
-3. **Multi-pass `autofocus` learns across passes without re-fitting finished models:** When `autofocus=True`, the controller runs an initial pass, checks the backtest errors to see what is still missing, tests targeted improvements in parallel **"what-if" branches (`2A`, `2B`, `2C`)**, **reuses ("borrows") models that already finished in Pass 1** so you never pay to train them twice, and uses a **Champion Ratchet** so your final result is guaranteed never to be worse than an earlier pass.
+1. **Every decision is explained in plain English:** Both `Forecaster.build_config()` and `Forecaster.auto()` emit a row-by-row rationale table explaining *what* was chosen and *why* (such as switching to Mean Absolute Scaled Error (`mase`) and adding `croston` on zero-heavy demand, or dropping noisy covariates after Pass 1).
+2. **Autopilot by default, pin any rule you care about:** Start with two dials (**`where`** to run and which exposure **`tier`** to use), or pin specific families, models, metrics (such as Weighted Absolute Percentage Error (`wape`), `mase`, `pinball`, or Continuous Ranked Probability Score (`crps`)), backtest folds, Hyperparameter Optimization (`hpo`), ensembles, or wall-clock and budget guardrails (`max_minutes`, `max_usd`).
+3. **Multi-pass `autofocus` learns without re-fitting finished models:** When `autofocus=True`, the controller runs Pass 1, inspects Out-of-Fold (OOF) errors, tests targeted upgrades in parallel **"what-if" branches (`2A`, `2B`, `2C`)**, **borrows finished models from Pass 1**, and locks in the winner with a **Champion Ratchet** so later passes can never degrade accuracy.
 
 ```mermaid
 flowchart TD
     subgraph S0["1. Step 0 Profile & Dials"]
-        PROF["8-Dimension Profiler (profile_data)<br/>5 Scale Regimes · SBC · Seasonality<br/>Gaps · Covariates · Simplex"]
-        DIALS["2 Dials + [PINNED] Locks<br/>tier: first_light -> deep_field<br/>where: local or 7 GCP Runtimes"]
+        PROF["7-Dimension Profiler (profile_data)<br/>5 Scale Regimes · SBC · Seasonality<br/>Gaps · Covariates · Simplex"]
+        DIALS["2 Dials + [PINNED] Locks<br/>tier: first_light -> deep_field<br/>where: local or 7 Cloud Runtimes"]
         PROF --> DIALS
     end
 
@@ -47,28 +47,30 @@ flowchart TD
 ```
 
 > [!IMPORTANT]
-> **Evolved with AlphaEvolve on Gemini Enterprise — Zero LLM Calls at Runtime**
+> **Evolved with AlphaEvolve on Gemini Enterprise — Zero Large Language Model (LLM) Calls at Runtime**
 >
-> Rather than relying on hand-tuned human guesswork, the tier defaults and `autofocus` decision rules in [`scale_forecasting.auto_policy`](api/auto.md) were discovered and calibrated using **AlphaEvolve on Gemini Enterprise** (`discoveryengine.googleapis.com/v1alpha`, powered by **`gemini-3.8-flash`** and **`gemini-4-argon`**). AlphaEvolve iteratively mutated and scored candidate decision policies against **20 ground-truth test panels**—improving composite policy fitness from `26.08` to `74.82` (`+41.96%` average improvement over a seasonal naive baseline and `+24.16%` multi-pass error reduction).
+> Rather than relying on hand-tuned guesswork, the tier defaults and `autofocus` decision rules in [`scale_forecasting.auto_policy`](api/auto.md) were discovered and calibrated using **AlphaEvolve on Gemini Enterprise** (`discoveryengine.googleapis.com/v1alpha`, powered by **`gemini-3.8-flash`** and **`gemini-4-argon`**). AlphaEvolve iteratively mutated and scored candidate policies against **20 ground-truth test panels**—improving composite fitness from `26.08` to `74.82` (`+41.96%` average improvement over seasonal naive and `+24.16%` multi-pass error reduction).
 >
-> Once evolved, the winning rules were compiled directly into deterministic pure Python (`auto_policy.py`). **When you run `Forecaster.build_config()` or `Forecaster.auto()`, there are zero LLM calls, zero external API dependencies, and 100% reproducible behavior.**
+> Once evolved, the winning rules were compiled directly into deterministic pure Python (`auto_policy.py`). **When you run `Forecaster.build_config()` or `Forecaster.auto()`, there are zero LLM calls, zero external API dependencies, and deterministic, reproducible behavior.**
 
 > [!NOTE]
 > **Two everyday terms used on this page: DGP and FVA**
 >
-> - **DGP (Data-Generating Process):** A **synthetic test dataset built from a known mathematical recipe**. On real-world data, you never know with 100% certainty whether a promotion column is true signal or random coincidence. By testing our auto-forecaster on **20 synthetic "known-recipe" datasets (DGPs)**—where we deliberately planted specific seasonal patterns, stockouts, price spikes, hierarchies, missing gaps, or fake noise columns—we can verify that `autofocus` discovers the real drivers and ignores the fake noise.
-> - **FVA (Forecast Value Added):** How much a model or `autofocus` pass **reduces forecast error compared to a baseline**. Every auto run compares your champion against a **4-anchor baseline ladder** (seasonal naive `naive_seasonal`, smooth univariate `theta` / `arima_plus@univariate`, and zero-shot univariate foundation models `chronos_bolt` / `timesfm_torch@v2.5_univariate` / `timesfm@univariate`), and if a simple univariate model beats every complex model, `f.baseline_value_df()` explicitly highlights which complex challengers it beat.
+> - **Data-Generating Process (DGP):** A **synthetic test dataset built from a known mathematical recipe**. On real-world data, you never know with certainty whether a promotion column is true signal or coincidence. Testing on **20 synthetic DGPs**—with known seasonal patterns, stockouts, price spikes, hierarchies, gaps, and fake noise columns—verifies that `autofocus` keeps real drivers and drops noise.
+> - **Forecast Value Added (FVA):** How much a model or `autofocus` pass **reduces forecast error compared to a baseline**. Every auto run benchmarks your champion against a **4-anchor baseline ladder** (`naive_seasonal`, plain univariate `theta` / `arima_plus@univariate`, and zero-shot univariate foundation models `chronos_bolt` / `timesfm_torch@v2.5_univariate` / `timesfm@univariate`). If a simple univariate model beats complex challengers, `f.baseline_value_df()` explicitly lists the models it beat.
 
 ### How This Differs from Manual Trial-and-Error and Black-Box AutoML
 
-You never have to choose between writing a [`RunConfig`](configuration_reference.md) by hand and using the Auto-Forecaster—they speak the exact same JSON contract. You can ignore Auto-Forecaster completely and author manual configs, or use `Forecaster.build_config()` on Day 1 to generate a smart `RunConfig` JSON file and edit it by hand from Day 2 onward:
+You never have to choose between authoring a [`RunConfig`](configuration_reference.md) by hand and using the Auto-Forecaster—they share the exact same JSON contract. Use `Forecaster.build_config()` on Day 1 to generate a well-reasoned config, then edit it by hand whenever you want.
+
+The table below compares manual tuning, typical black-box AutoML, and `scale-forecasting` across seven workflow dimensions:
 
 | Dimension | Manual Trial-and-Error | Typical Black-Box AutoML | `scale-forecasting` Glass-Box Auto-Forecaster & `autofocus` |
 | :--- | :--- | :--- | :--- |
 | **1. Transparency & Ownership** | You control every knob, but spend days testing combinations of models, transforms, lags, and runtimes by hand. | Swallows your DataFrame, trains behind a curtain, and returns predictions with no explanation of *why* choices were made. | **100% Glass-Box Compiler:** Prints a plain-English rationale table (`bp.explain()`) for every decision *and* exports a standard, editable `RunConfig` JSON file (`bp.to_file()`). |
 | **2. Step 0 Data Readiness & Post-Run Trust** | You write custom exploratory notebooks to check zeros, gaps, scaling, and covariate leakage. | Jumps straight into model training without explaining data pathologies or proving model trust. | **Built-in Profile & 7-Question Assessment:** Runs a **Step 0 Data Profile** (`Forecaster.profile_data()` / `bp.profile_df()`) up front and a **7-Question Practitioner Assessment** (`f.practitioner_assessment_df()`, `f.compare_models()`) after execution. |
 | **3. Co-Design of Models + Cloud Compute** | You manually size VMs, GPUs, and worker pools when scaling from 10 series to 100,000. | Assumes a single Python process or one fixed cluster architecture. | **Joint Model & Runtime Sizing:** Co-designs the model shortlist and the **7 Google Cloud runtimes** across 5 scale regimes (`micro` `<15` series to `hyperscale` `25,000+` series) and time/cost budgets. |
-| **4. Iterative Refinement & Compute Reuse** | Changing one feature or transform means re-running the entire pipeline from scratch. | Either runs a single static pass or brute-forces dozens of heavy models upfront. | **Multi-Branch `autofocus` DAG + Cell Borrowing:** Runs a fast Pass 1 probe, tests isolated upgrades in parallel branches (`2A` scale/outliers, `2B` feature pruning/horizon, `2C` intermittent/hierarchy/stockouts), **borrows Pass 1's finished `(ts_id, model)` cells**, and locks in the winner via the **Champion Ratchet**. |
+| **4. Iterative Refinement & Compute Reuse** | Changing one feature or transform means re-running the entire pipeline from scratch. | Either runs a single static pass or brute-forces dozens of heavy models upfront. | **Multi-Branch `autofocus` Directed Acyclic Graph (DAG) + Cell Borrowing:** Runs a fast Pass 1 probe, tests isolated upgrades in parallel branches (`2A` scale/outliers, `2B` feature pruning/horizon, `2C` intermittent/hierarchy/stockouts), **borrows Pass 1's finished `(ts_id, model)` cells**, and locks in the winner via the **Champion Ratchet**. |
 | **5. "Earn Your Complexity" Baseline Proof** | Easy to overfit noisy promotion/price columns without realizing a simple univariate model was more accurate. | Often selects a complex ensemble or deep network without proving statistically significant lift over simple baselines. | **4-Anchor Baseline Value Ladder:** Protects seasonal naive, plain univariate (`theta`), and dual-mode foundation baselines (`@univariate` vs. `@global_cov_all`). When a plain univariate model beats every complex challenger, it wins the session and lists the complex models it defeated (`f.baseline_value_df()`). |
 | **6. User Scope Pins (`[PINNED]`)** | You maintain separate config files for every team constraint. | Take-it-or-leave-it automation; hard to lock specific model families, metrics, or fold counts. | **Pin Any Dial:** Lock `allowed_families`, `models`, `decision_metric`, `n_folds`, `hpo`, `ensemble`, `holidays`, or `baselines`; `autofocus` explores strictly around your pins. |
 | **7. How the Decision Rules Were Built** | Individual intuition and fragile rules of thumb. | Static vendor heuristics or slow, non-deterministic runtime LLM agent calls. | **Evolved with AlphaEvolve on Gemini Enterprise (`26.08 -> 74.82` fitness across 20 synthetic data recipes)** and compiled into pure Python (**zero LLM calls at runtime**). |
@@ -228,7 +230,7 @@ python -m scale_forecasting.main --auto --table source_series_native \
 
 ### Works Across All 6 Execution Surfaces
 
-Both the 4 exposure tiers (`first_light`, `wide_field`, `deep_sky`, `deep_field`) and multi-pass `autofocus` run identically across every launch surface in `scale-forecasting`:
+Both the 4 exposure tiers (`first_light`, `wide_field`, `deep_sky`, `deep_field`) and multi-pass `autofocus` run identically across every launch surface—including Cloud Composer 3 Directed Acyclic Graphs (DAGs) and the built-in Model Context Protocol (MCP) server. The table below shows how to invoke single-pass and multi-pass runs on each surface:
 
 | Surface | Tier Compilation & Single-Pass Execution | Multi-Pass `autofocus` Tournament (`dag` or `linear`) |
 | :--- | :--- | :--- |
@@ -243,7 +245,7 @@ Both the 4 exposure tiers (`first_light`, `wide_field`, `deep_sky`, `deep_field`
 
 ## 2. Answering the 7 Questions Every Forecaster Asks (`f.practitioner_assessment_df()`)
 
-In real-world forecasting reviews, stakeholders and senior practitioners rarely ask *"Did the job finish?"*—they ask **seven recurring trust questions**. Every `Forecaster.auto()` run answers all seven automatically via **`f.practitioner_assessment_df()`**, **`f.compare_models()`**, **`f.baseline_value_df()`**, and **`f.hierarchy_value_df()`**:
+In production reviews, stakeholders rarely ask *"Did the job finish?"*—they ask **seven recurring trust questions**. Every `Forecaster.auto()` run answers all seven with quantitative Out-of-Fold (OOF) and Forecast Value Added (FVA) evidence via **`f.practitioner_assessment_df()`**, **`f.compare_models()`**, **`f.baseline_value_df()`**, and **`f.hierarchy_value_df()`**:
 
 | Question Every Forecaster Asks | How `scale-forecasting` Answers It with Hard Evidence | SDK Method to Inspect |
 | :--- | :--- | :--- |
@@ -257,7 +259,7 @@ In real-world forecasting reviews, stakeholders and senior practitioners rarely 
 
 ### Complete SDK Inspection & Downstream Action Cheat-Sheet (`bp` & `f`)
 
-Every `ConfigBlueprint` (`bp = Forecaster.build_config(...)`) and `Forecaster` (`f = Forecaster.auto(...)`) exposes a complete suite of inspection, audit, and operational decision tables:
+Every `ConfigBlueprint` (`bp = Forecaster.build_config(...)`) and `Forecaster` (`f = Forecaster.auto(...)`) exposes inspection, audit, and operational tables across the entire workflow. The table below maps each lifecycle stage to its primary SDK methods (including Syntetos–Boylan Classification (SBC), Positive Semi-Definite (PSD) similarity, Multidimensional Scaling (MDS), Reorder Point (ROP), Safety Stock (SS), and Abstract Syntax Tree (AST) sandboxed evolution):
 
 | Lifecycle Stage | Method / Property | What It Returns & Why You Use It |
 | :--- | :--- | :--- |
@@ -286,38 +288,49 @@ Every `ConfigBlueprint` (`bp = Forecaster.build_config(...)`) and `Forecaster` (
 
 ## 3. How It Works: Two Simple Dials (`tier` and `where`)
 
+Start by choosing **where** to run (`where`) and how deeply to search (`tier`). From there, the compiler profiles your panel, translates diagnostics into a standard `RunConfig`, and optionally runs parallel `autofocus` improvement branches.
+
 ```mermaid
 flowchart TD
-    subgraph Step0["Step 0: Data Profile & Readiness Scan (Forecaster.profile_data)"]
-        P0["7-Dimension Panel Profile<br/>scale_regime · SBC demand regime · seasonality & log1p scaling<br/>breaks & spikes · hygiene & calendar · covariates · similarity clusters & hierarchy tree"]
+    subgraph Step0["Step 0: Data Profile (profile_data)"]
+        P0["7-Dimension Panel Profile<br/>scale_regime · SBC demand · seasonality<br/>breaks/spikes · gaps · covariates · tree"]
     end
 
     subgraph Dials["1. Your Dials & Optional Pins"]
-        D1["Where to Run (where): 'auto' · 'local' · 'bigquery' · 'cloud_cpu' · 'cloud_all'"]
-        D2["Exposure Depth (tier): 'first_light' · 'wide_field' · 'deep_sky' · 'deep_field'"]
-        D3["Optional User Pins ([PINNED]): models · allowed_families · decision_metric · n_folds · hpo · ensemble · baselines"]
+        D1["Where to Run (where)<br/>auto · local · bigquery<br/>cloud_cpu · cloud_all"]
+        D2["Exposure Depth (tier)<br/>first_light · wide_field<br/>deep_sky · deep_field"]
+        D3["Optional User Pins ([PINNED])<br/>models · families · metric<br/>n_folds · hpo · ensemble"]
     end
 
-    subgraph Compiler["2. Glass-Box Compiler (Forecaster.build_config)"]
-        C1["AlphaEvolve Policy + Runtime & Cost Estimator<br/>Emits standard RunConfig JSON + rationale_df + 4-anchor Baseline Ladder"]
+    subgraph Compiler["2. Glass-Box Compiler (build_config)"]
+        C1["AlphaEvolve Policy + Cost Estimator<br/>Emits RunConfig JSON + rationale_df<br/>+ 4-Anchor Baseline Ladder"]
     end
 
-    subgraph DAG["3. Multi-Branch 'autofocus' Tournament (When autofocus=True)"]
-        Pass1["Pass 1: Initial Baseline Run<br/>Measures accuracy & checks out-of-fold residual errors"]
-        B2A["Branch 2A: Scale & Clean-Up<br/>Tests @transform_log1p / @transform_ilr, level_shift & stl_resid spike scrubbing"]
-        B2B["Branch 2B: Features, @monotone, @similarity_global & Horizon<br/>Prunes decoy covariates, adds @monotone, @similarity_global & @direct models"]
-        B2C["Branch 2C: Special Regimes & Similarity Hierarchies<br/>Intermittent Croston · @similarity_cold_start · mint_nonneg / similarity_hierarchy · Stockouts"]
-        Pass3["Pass 3: Combine Winners, Champion Ratchet & 7-Question Assessment<br/>Borrows Pass 1 models + blends winning branches + outputs practitioner_assessment_df()"]
+    subgraph DAG["3. Multi-Branch autofocus Tournament"]
+        Pass1["Pass 1: Initial Baseline Run<br/>Measures OOF errors & residuals"]
+        B2A["Branch 2A: Scale & Clean-Up<br/>@transform_log1p / @transform_ilr<br/>level_shift · stl_resid spikes"]
+        B2B["Branch 2B: Features & Horizon<br/>Prune decoys · @monotone<br/>@similarity_global · @direct"]
+        B2C["Branch 2C: Special Regimes<br/>Croston · @similarity_cold_start<br/>mint_nonneg · Stockouts"]
+        Pass3["Pass 3: Synthesize & Ratchet<br/>Borrow Pass 1 + blend winners<br/>+ 7-Question Assessment"]
         Pass1 --> B2A & B2B & B2C
         B2A & B2B & B2C -->|"Borrow finished models"| Pass3
     end
 
     Step0 --> Dials --> Compiler --> DAG
+
+    classDef config fill:#FEF7E0,stroke:#F9AB00,stroke-width:2px,color:#7A5A00
+    classDef route fill:#FCE8E6,stroke:#EA4335,stroke-width:2px,color:#A50E0E
+    classDef compute fill:#E6F4EA,stroke:#34A853,stroke-width:2px,color:#0D652D
+    classDef decision fill:#E4F7FB,stroke:#12B5CB,stroke-width:2px,color:#005A66
+    class P0,D1,D2,D3 config
+    class C1 route
+    class Pass1,B2A,B2B,B2C compute
+    class Pass3 decision
 ```
 
 ### Step 0 — What the 7-Dimension Data Profile Measures (`Forecaster.profile_data` / `f.profile_df()`)
 
-Before choosing a single model, `Forecaster.profile_data(data)` (also available as `bp.profile_df()` and `f.profile_df()`) scans your panel in under a second and produces a **7-row readiness profile** that drives every downstream compiler rule:
+Before choosing a single model, `Forecaster.profile_data(data)` (also available as `bp.profile_df()` and `f.profile_df()`) scans your panel in under a second. The table below summarizes the **7-row readiness profile**—including Syntetos–Boylan Classification (SBC) demand regimes—that drives every downstream compiler rule:
 
 | Step 0 Dimension | Key Metrics Measured (`PanelAutoProfile`) | How It Shapes the Compiled `RunConfig` & `autofocus` |
 | :--- | :--- | :--- |
@@ -397,13 +410,15 @@ These suffixes reflect **two independent architectural questions**:
    - **`@global` (All $N$ time series passed together as a panel via `run_panel_model`):** You hand the model all $N$ time series at the same time. Depending on the model family, passing the whole panel at once does one of three things:
      1. **Zero-Shot Cross-Series Group Attention (`chronos2@global`):** When **`chronos2`** (`amazon/chronos-2`) runs in `@global` mode on a multi-series panel (`len(items) > 1`), it automatically enables **`cross_learning=True`**. Inside the transformer, **Group Self-Attention** operates across *both* the covariates of each series *and* across the different time series (`ts_id_1`, `ts_id_2`, $\dots$, `ts_id_N`) in the batch simultaneously. That means short, noisy, or intermittent series actively share context representations across sibling series at zero-shot inference time—without any gradient fine-tuning.
      2. **Vectorized Panel Batching + Pooled Conformal Calibration (`timesfm_torch@global`, `chronos_bolt@global`, and BigQuery `timesfm`):** All $N$ series are passed together in a single vectorized GPU/CPU batch (`predict_batch`) or a single table-wide BigQuery SQL query (`AI.FORECAST(..., id_cols => ['ts_id'])`) and share pooled panel conformal calibration residuals—**but each `ts_id` is forecast independently in parallel inside the transformer backbone** (no cross-series attention between `ts_id_1` and `ts_id_2`).
-     3. **Shared-Weight Panel Training (`@global` Neural, `@global` GBDTs, and `vertex_automl`):** Models such as `tft@global`, `tide@global`, `tsmixer@global`, `patchtst@global`, `lightgbm@global`, `xgboost@global`, and Vertex AI AutoML (`vertex_tide`, `vertex_l2l`, `automl`) train a single set of weights or trees across the stacked history of all $N$ series.
+     3. **Shared-Weight Panel Training (`@global` Neural, `@global` Gradient-Boosted Decision Trees (GBDTs), and `vertex_automl`):** Models such as `tft@global`, `tide@global`, `tsmixer@global`, `patchtst@global`, `lightgbm@global`, `xgboost@global`, and Vertex AI AutoML (`vertex_l2l`, `vertex_tide`, `vertex_tft`, `vertex_seq2seq`) train a single set of weights or trees across the stacked history of all $N$ series.
 2. **Axis 2 — Are exogenous covariates (`future_covariates`, `past_covariates`, `static_covariates`) consumed (`@univariate` vs. `@cov_all`)?**
    - **`@univariate`:** Passes *only* the target history `(ts_id, ds, y)`, ignoring any promotion, price, or weather columns. This serves both as the **Anchor 3 Foundation Baseline** (to prove whether covariates actually help) and as a zero-overfitting specialist when extra columns are noisy.
    - **`@cov_all` (or default when covariates exist):** Passes historical, known-future, and static covariates into the model:
      - **`chronos2` (`@local_cov_all` / `@global_cov_all`):** Feeds `past_covariates`, `future_covariates`, and numeric-encoded `static_covariates` directly into Chronos-2's Group Self-Attention blocks.
      - **`timesfm_torch` (`TimesFM 3.0` default vs. `TimesFM 2.5`):** **TimesFM 3.0** (`google/timesfm-3.0-pytorch`) uses native **in-transformer Variate Attention** across each series' target, `past_only_covariates`, `past_future_covariates`, and static attributes; **TimesFM 2.5** (`google/timesfm-2.5-200m-pytorch`) fits an in-context standardized Ridge regression (`xreg_mode`) per series before batched transformer inference.
      - **Why BigQuery `timesfm` (`AI.FORECAST`) never has `@global` in its name:** In BigQuery SQL (`where="bigquery"`), `AI.FORECAST(TABLE ..., id_cols => ['ts_id'])` *always* processes the entire multi-series table in a single SQL query—there is no per-series Python loop vs. panel loop distinction. Instead, its two modes are **`timesfm@univariate`** (target `y` only) and **`timesfm` / `timesfm@cov_all`** (passes all covariate columns to **TimesFM 3.0** inside BigQuery).
+
+The table below compares how each foundation, global neural, global tree, and AutoML variant batches series and consumes covariates:
 
 | Model & Variant Names | How Series Are Passed | Cross-Series Sharing (`ts_id_1` $\leftrightarrow$ `ts_id_2`)? | Covariate Support (`@univariate` vs. `@cov_all`) | Where It Runs & Exposure Tier Unlocked |
 | :--- | :--- | :--- | :--- | :--- |
@@ -413,7 +428,7 @@ These suffixes reflect **two independent architectural questions**:
 | **`timesfm` (BigQuery SQL)**<br/>`timesfm@univariate`<br/>`timesfm@cov_all` | Entire table passed in one SQL `AI.FORECAST` query (`id_cols => ['ts_id']`) | **Table-Wide Serverless SQL Batch:** Always processes all `ts_id`s in one SQL query (no `@global` suffix needed); forecasts each `ts_id` independently. | **Both:** `timesfm@univariate` (target `y` only) and `timesfm` / `timesfm@cov_all` (passes all covariates to **TimesFM 3.0** in BigQuery). | `bigquery` (serverless SQL, zero VMs) · Unlocked at **`wide_field`+** (or Pass 2C on `first_light`) |
 | **`chronos_bolt@global`**<br/>`chronos_bolt` (`@local`) | `@global`: All $N$ series batched as a 2D tensor<br/>`@local`: `1` series at a time | **Vectorized Batch Inference + Pooled Calibration:** Fast patch encoder-decoder; no cross-series attention between different `ts_id`s. | **Univariate Only:** `supports_future_covariates = False` (serves as the fast zero-shot univariate foundation anchor). | All Python / GPU runtimes · Unlocked at **`wide_field`+** (`@global` on `medium+` panels & `deep_sky`+) |
 | **`@global` Neural & Trees**<br/>`tft@global`, `tide@global`, `tsmixer@global`, `patchtst@global`, `lightgbm@global`, `xgboost@global` | All $N$ series stacked into a shared panel dataset | **Yes — Shared Trained Weights / Trees:** Trains one global network or gradient-boosted forest across all $N$ series together. | **Both:** Consumes lags, calendars, Fourier harmonics, past, future, and static covariates (`patchtst` uses univariate patches). | All Python / GPU runtimes · Unlocked at **`small+` (`wide_field`)** & **`deep_sky` / `deep_field`** |
-| **Vertex AI AutoML Global**<br/>`vertex_tide`, `vertex_l2l`, `automl`, `seq2seq` | Entire BigQuery table passed to Vertex AI Tabular Workflow | **Yes — Managed Global Panel Training:** Trains one global model + NAS/HPO across all series in the table. | **Both:** Consumes all past, future, and static covariates natively inside the managed Vertex AI pipeline. | `vertex_automl` · Unlocked at **`deep_field`** with `include_automl=True` |
+| **Vertex AI AutoML Global**<br/>`vertex_l2l`, `vertex_tide`, `vertex_tft`, `vertex_seq2seq` | Entire BigQuery table passed to Vertex AI Tabular Workflow | **Yes — Managed Global Panel Training:** Trains one global model with Neural Architecture Search (NAS) and Hyperparameter Optimization (HPO) across all series in the table. | **Both:** Consumes all past, future, and static covariates natively inside the managed Vertex AI pipeline. | `vertex_automl` · Unlocked at **`deep_field`** with `include_automl=True` |
 
 ---
 
@@ -435,11 +450,13 @@ With `autofocus_mode="dag"` (the default):
 
 ### What Each `autofocus` Branch Looks For
 
+Each Level 2 branch targets one specific diagnostic signal from Pass 1, while the early-stop gate and Champion Ratchet protect you from wasted compute or regressions:
+
 | Branch | What Problem It Detects in Pass 1 | What It Tries in Level 2 |
 | :--- | :--- | :--- |
-| **Branch 2A: Scale & Clean-Up** | • **Swings grow with volume:** Larger values have proportionally larger errors.<br/>• **Sudden jumps or extreme spikes:** Residual diagnostics flag structural step changes or isolated $>6\sigma$ outliers. | • Adds log-transformed model variants (`@transform_log1p`) alongside linear models.<br/>• Turns on `level_shift=True` and fold-safe STL outlier scrubbing (`outlier_policy="stl_resid"`). |
+| **Branch 2A: Scale & Clean-Up** | • **Swings grow with volume:** Larger values have proportionally larger errors.<br/>• **Sudden jumps or extreme spikes:** Residual diagnostics flag structural step changes or isolated $>6\sigma$ outliers. | • Adds log-transformed model variants (`@transform_log1p`) alongside linear models.<br/>• Turns on `level_shift=True` and fold-safe Seasonal-Trend decomposition using Loess (STL) outlier scrubbing (`outlier_policy="stl_resid"`). |
 | **Branch 2B: Features & Horizon** | • **Noisy ("decoy") covariates:** Feature attribution shows some extra columns contribute almost nothing (`< 8%` share) or hurt accuracy vs. univariate baselines.<br/>• **Accuracy fades at longer lead times:** The best model for days 1–5 loses to a seasonal model on days 6–14. | • Drops the low-value feature columns so tree and linear models stop overfitting noise.<br/>• Adds direct multi-horizon models (`@direct`) and the `"horizon_specialist"` ensemble (which weights short-term winners early and seasonal winners late). |
-| **Branch 2C: Special Data Regimes** | • **Intermittent / lumpy zeros:** Many dates have zero demand.<br/>• **Cold-start series:** New items have very short history alongside mature items.<br/>• **Hierarchies, stockouts, or service-level goals:** Forecasts must add up across a tree, account for capped stockout days, or hit a 90%+ service level. | • Adds intermittent specialists (`croston@classic`, `croston@sba`, `croston@tsb`, `naive_mean`) with `regime_routing=True`.<br/>• Adds cross-series pooling for short series, non-negative hierarchical reconciliation (`mint_nonneg`), latent stockout reconstruction, or ` timesfm` (`AI.FORECAST`) on BigQuery. |
+| **Branch 2C: Special Data Regimes** | • **Intermittent / lumpy zeros:** Many dates have zero demand.<br/>• **Cold-start series:** New items have very short history alongside mature items.<br/>• **Hierarchies, stockouts, or service-level goals:** Forecasts must add up across a tree, account for capped stockout days, or hit a 90%+ service level. | • Adds intermittent specialists (`croston@classic`, `croston@sba`, `croston@tsb`, `naive_mean`) with `regime_routing=True`.<br/>• Adds cross-series pooling for short series, non-negative hierarchical reconciliation (`mint_nonneg`), latent stockout reconstruction, or `timesfm` (`AI.FORECAST`) on BigQuery. |
 | **Early Stop & Champion Ratchet** | • **Nothing left to extract:** Pass 1 residuals already look like random white noise.<br/>• **An exploratory branch does worse:** A follow-up hypothesis doesn't beat Pass 1. | • **Stops immediately after Pass 1** when confidence is low (`< 0.35`), saving 100% of follow-up compute.<br/>• **Champion Ratchet (`is_session_champion=True`):** Always locks in the best-scoring pass so `f.leaderboard_df()` and `f.predictions_df()` never degrade. |
 
 ---
@@ -497,14 +514,16 @@ blueprint = Forecaster.build_config("source_series_native", tier="wide_field", c
 > [!IMPORTANT]
 > **Two Distinct Ways to Use AlphaEvolve in `scale-forecasting`:**
 >
-> 1. **Built-In AlphaEvolve Policy (`Forecaster.build_config()` & `Forecaster.auto()` — Zero License Required):** Runs the deterministic, pure-Python decision rules in [`auto_policy.py`](api/auto.md) that were pre-evolved across 20 synthetic DGPs and 9 public open-data benchmarks. **Requires zero LLM calls, zero external APIs, and zero special Google Cloud licensing.**
-> 2. **Opt-In Runtime Evolution (`Forecaster.evolve()` — [AlphaEvolve Runtime Harness (`alphaevolve_runner.md`)](./alphaevolve_runner.md)):** Mutates bounded `# EVOLVE-BLOCK` Python code (`"features"`, `"ensemble"`, `"model"`, `"policy"`) on top of `Forecaster.auto()` and promotes candidates only if they clear an AST security sandbox, a `+1e6` temporal lookahead probe, and a **3-Gate Anti-Overfitting Ratchet** (including an unseen Held-Out Lockdown Fold). Its primary default **`backend="alphaevolve"`** requires a Google Cloud organization with **Gemini Enterprise licensing + AlphaEvolve entitlement** (`discoveryengine.googleapis.com/v1alpha`, `enable_alphaevolve = true` in Terraform), while its non-default backup **`backend="vertex_gemini"`** runs on any standard Google Cloud project via Vertex AI Gemini (`aiplatform.googleapis.com`).
+> 1. **Built-In AlphaEvolve Policy (`Forecaster.build_config()` & `Forecaster.auto()` — Zero License Required):** Runs the deterministic, pure-Python decision rules in [`auto_policy.py`](api/auto.md) that were pre-evolved across 20 synthetic Data-Generating Processes (DGPs) and 9 public open-data benchmarks. **Requires zero Large Language Model (LLM) calls, zero external APIs, and zero special Google Cloud licensing.**
+> 2. **Opt-In Runtime Evolution (`Forecaster.evolve()` — [AlphaEvolve Runtime Harness (`alphaevolve_runner.md`)](./alphaevolve_runner.md)):** Mutates bounded `# EVOLVE-BLOCK` Python code (`"features"`, `"ensemble"`, `"model"`, `"policy"`, or `"similarity_kernel"`) on top of `Forecaster.auto()` and promotes candidates only after clearing an Abstract Syntax Tree (AST) security sandbox, a `+1e6` temporal lookahead probe, and a **3-Gate Anti-Overfitting Ratchet** (including an unseen Held-Out Lockdown Fold). Its primary default **`backend="alphaevolve"`** requires a Google Cloud organization with **Gemini Enterprise licensing + AlphaEvolve entitlement** (`discoveryengine.googleapis.com/v1alpha`, `enable_alphaevolve = true` in Terraform), while its non-default backup **`backend="vertex_gemini"`** runs on any standard Google Cloud project via Vertex AI Gemini (`aiplatform.googleapis.com`).
+
+The table below compares the zero-license built-in policy against both opt-in runtime evolution backends:
 
 | Capability / Requirement | 1. Built-In AlphaEvolve Policy (`Forecaster.auto()`) | 2A. Opt-In Runtime Evolution — Primary (`Forecaster.evolve(..., backend="alphaevolve")`) | 2B. Opt-In Runtime Evolution — Backup (`Forecaster.evolve(..., backend="vertex_gemini")`) |
 | :--- | :--- | :--- | :--- |
 | **Licensing & Cloud API** | **Zero license required** *(100% pure Python in `auto_policy.py`, 0 LLM calls at runtime)* | **Requires Gemini Enterprise license + AlphaEvolve entitlement** (`discoveryengine.googleapis.com/v1alpha`, `enable_alphaevolve = true`) | **Standard Google Cloud project** (`aiplatform.googleapis.com`, default `"gemini-3.8-flash"`, `enable_alphaevolve = false`) |
-| **What It Optimizes** | Compiles `RunConfig` across 4 exposure tiers & runs multi-branch `autofocus` (`Pass 1 -> 2A/2B/2C -> 3`) | Evolves `# EVOLVE-BLOCK` Python code (`"features"`, `"ensemble"`, `"model"`, `"policy"`) via managed multi-island Discovery Engine | Evolves `# EVOLVE-BLOCK` Python code via in-process MAP-Elites island buffer + Vertex AI Gemini mutations |
-| **Overfitting & Leakage Guards** | 4-Anchor Baseline Ladder, multi-fold CV, parsimony margin (`0.5%`), Champion Ratchet | **AST Security Sandbox + `+1e6` Future-Shock Probe + 3-Gate Ratchet** (Inner CV $\rightarrow$ Diebold–Mariano $p_{\text{DM}}$ $\rightarrow$ Unseen Lockdown Fold) | **Identical AST Sandbox + `+1e6` Future-Shock Probe + 3-Gate Ratchet** |
+| **What It Optimizes** | Compiles `RunConfig` across 4 exposure tiers & runs multi-branch `autofocus` Directed Acyclic Graph (DAG; `Pass 1 -> 2A/2B/2C -> 3`) | Evolves `# EVOLVE-BLOCK` Python code (`"features"`, `"ensemble"`, `"model"`, `"policy"`, `"similarity_kernel"`) via managed multi-island Discovery Engine | Evolves `# EVOLVE-BLOCK` Python code via in-process MAP-Elites island buffer + Vertex AI Gemini mutations |
+| **Overfitting & Leakage Guards** | 4-Anchor Baseline Ladder, multi-fold Cross-Validation (CV), parsimony margin (`0.5%`), Champion Ratchet | **AST Security Sandbox + `+1e6` Future-Shock Probe + 3-Gate Ratchet** (Inner CV $\rightarrow$ Diebold–Mariano $p_{\text{DM}}$ $\rightarrow$ Unseen Lockdown Fold) | **Identical AST Sandbox + `+1e6` Future-Shock Probe + 3-Gate Ratchet** |
 
 $\rightarrow$ **Full guide, architecture diagram, and CLI/SDK/Airflow examples: [AlphaEvolve Runtime Harness (Opt-In) (`alphaevolve_runner.md`)](./alphaevolve_runner.md).**
 
@@ -528,7 +547,7 @@ Running every benchmark across all four exposure tiers—both as a single pass (
 | Exposure Tier | CV Folds | Quantile Grid | Max `autofocus` Depth | Candidate Families, `@global` Models & Foundation Backbones Added |
 | :--- | :---: | :---: | :---: | :--- |
 | **`first_light`** | `1` fold | `[0.1, 0.9]` | `2` passes | Fast local baselines (`naive_seasonal`, `theta`, `holtwinters`) + `lightgbm`; Pass 2/3 selectively adds `@transform_log1p`, `@direct`, `croston`, and `mint_nonneg` |
-| **`wide_field`** *(default)* | `2` folds | `[0.1, 0.9]` | `2` passes | Adds `xgboost`, `autoarima`, `mstlm`, zero-shot `chronos_bolt` (`chronos_bolt@global` on `medium+` panels), and `timesfm` (on `bigquery`) |
+| **`wide_field`** *(default)* | `2` folds | `[0.1, 0.9]` | `2` passes | Adds `xgboost`, `fft`, `regression_lags`, zero-shot `chronos_bolt` (`chronos_bolt@global` on `medium+` panels), and `timesfm` (on `bigquery`) |
 | **`deep_sky`** | `3` folds | `[0.1, 0.9]` | `3` passes | Unlocks `@global` neural models (`tide@global`, `tsmixer@global`, `tft@global`), `chronos_bolt@global`, `timesfm_torch@global`, `catboost`, and Optuna HPO (`6` trials) |
 | **`deep_field`** | `3` folds | `7` quantiles (`0.05..0.95`) | `4` passes | Unlocks `chronos2@global` (`amazon/chronos-2` with `cross_learning=True`), `patchtst@global`, `stl_bagging`, `tbats`, HPO (`12` trials), and optional `include_automl=True` (`vertex_tide`, `vertex_l2l`, `automl`) |
 
@@ -612,12 +631,12 @@ During our cloud verification campaign, we executed **over 70 live cloud benchma
 | **`spark`** *(Dataproc Serverless Spark)* | `993.5s` *(`1,114s` total)* | `1,246.3s` | **`521.2s`** | **`1,012.3s`** *(`16.9m`)* | **`1,158.6s`** *(P1)* | **`3,126.7s`** *(`52.1m`)* |
 | **`vertex:cpu`** *(CustomJob Sharded CPU)* | **`111.0s`** (`w=1`) | `518.1s`–`1,657.7s` (`w=1`) | `2,925.7s` (`w=2`) | `2,657.0s`–`11,280s` (`w=4`) | `1,813.9s` (`w=4`) | *(use `spark` or `bigquery`)* |
 | **`vertex:gpu`** *(CustomJob `L4` / `T4` GPU)* | `472.9s` (`w=1`) | **`247.9s`** (`w=1`) | **`576.2s`** (`w=2`) | **`2,969.0s`** (`w=2` / `3,833s` total) | *(GPU batch sharded)* | *(GPU batch sharded)* |
-| **`gce`** *(Self-Deleting Single-VM COS)* | `408.9s` (`1` VM) | `543.0s` (`1` VM) | `1,579.4s` (`1` VM) | `7,329.7s` (`1` VM) | *(Single-VM `workers=1` cap)* | *(Single-VM `workers=1` cap)* |
+| **`gce`** *(Self-Deleting Single-VM Container-Optimized OS (COS))* | `408.9s` (`1` VM) | `543.0s` (`1` VM) | `1,579.4s` (`1` VM) | `7,329.7s` (`1` VM) | *(Single-VM `workers=1` cap)* | *(Single-VM `workers=1` cap)* |
 | **`gke`** *(GKE Indexed Job)* | `1,100.2s` (`2` pods) | `1,259.9s` (`2` pods) | `1,854.6s` (`2` pods) | `1,512.6s` `ml` / `2,543.6s` `stat` (`3,025s` total) | *(GKE Autopilot/Std pods)* | *(GKE Autopilot/Std pods)* |
 | **`ray`** *(Vertex AI Ray Cluster)* | `496.9s` *(`1,342s` total)* | **`547.1s`** | **`831.5s`** | **`999.3s`** *(`2,685s` total)* | *(Ray actor pool)* | *(Ray actor pool)* |
 | **`vertex_automl`** *(Managed Tabular Workflow)* | `7,725.2s` *(`2.1h`, `N=20`)* | `24,464s` (`N=30`) / `38,118s` (`N=50`) | *(Managed neural search)* | *(Managed neural search)* | *(Managed neural search)* | *(Managed neural search)* |
 
-**Key highlights from the 80+ live Google Cloud runs:**
+**Key highlights from the 70+ live Google Cloud runs:**
 
 - **Multi-Engine Cloud Bakeoffs & `L4` GPU Foundation Models (`10` to `10,000` Series):** On 100-series BigLake Iceberg panels and `1,000`–`10,000` series `L4`/`T4` GPU runs (`2` GPU workers), **`chronos2@global_univariate`** (`WAPE = 0.3221`–`0.3453`), **`timesfm_torch@global_univariate`** (`0.3207`–`0.3423`, **`+30.82%` FVA** at `N=10,000`), and BigQuery **`timesfm@cov_all`** / **`timesfm@univariate`** (`0.3239` at `N=100`, **`0.3425` / `+29.33%` FVA** at `N=100,000`) lead all contenders.
 - **Managed Vertex AI AutoML Global Workflows (`vertex_tide`, `vertex_l2l`):** Verified live on `vertex_automl` (`tabular_workflow`) across `N=20` (`smoke-42`, `ensemble_inverse_error` `WAPE = 0.3675`, **`+18.31%` FVA**), `N=30`, and `N=50` (`vertex_l2l` `WAPE = 0.3858`, **`+25.24%` FVA**), landing directly in the same BigQuery leaderboard.

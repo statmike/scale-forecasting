@@ -1,49 +1,35 @@
 # `diagnostics` (`src/scale_forecasting/diagnostics/`)
 
-Econometric and operational forecast diagnostics — pure DataFrame analytics.
+This subpackage provides pure-offline econometric and operational forecast diagnostics over tidy pandas DataFrames. It turns raw Out-of-Fold (OOF) errors and forecast outputs into Forecast Value Added (FVA) waterfalls, significance tests, anomaly alerts, drift checks, and inventory replenishment policies.
 
 ```mermaid
 flowchart TD
-    INIT["__init__.py (Public Facade)"]
-    M0["anomalies.py"]
-    M1["bias.py"]
-    M2["change_points.py"]
-    M3["fva.py"]
-    M4["horizon_decay.py"]
-    M5["hypothesis_tests.py"]
-    M6["inventory_policy.py"]
-    M7["monitoring.py"]
-    M8["oof_prep.py"]
-    M9["temporal_rollup.py"]
-    M0 --> M2
-    M1 --> M7
-    M5 --> M3
-    M8 --> M1
-    M8 --> M3
-    M8 --> M4
-    M8 --> M6
-    M8 --> M7
-    M8 --> M9
-    M2 --> INIT
-    M3 --> INIT
-    M4 --> INIT
-    M6 --> INIT
-    M7 --> INIT
-    M9 --> INIT
+    PREP["1. oof_prep.py<br/>OOF normalization & AR(1) rho"]
+
+    ACC["2. Accuracy & Value<br/>hypothesis_tests.py · fva.py<br/>horizon_decay.py · temporal_rollup.py"]
+    REG["2. Anomalies & Regimes<br/>anomalies.py · change_points.py<br/>bias.py · monitoring.py"]
+    INV["2. Operations & Stock<br/>inventory_policy.py"]
+
+    INIT["3. __init__.py (Public Facade)"]
+
+    PREP --> ACC & REG & INV
+    ACC & REG & INV --> INIT
 ```
 
 ## Modules in This Subpackage
 
+Each module below computes one diagnostic slice over standardized OOF or realized forecast frames:
+
 | File | Role |
 | :--- | :--- |
-| [`__init__.py`](./__init__.py) | Econometric and operational forecast diagnostics — pure DataFrame analytics. |
-| [`anomalies.py`](./anomalies.py) | Out-of-fold residual and raw time-series anomaly detection. |
-| [`bias.py`](./bias.py) | Directional bias and cumulative tracking signal audit. |
-| [`change_points.py`](./change_points.py) | Structural break and regime change-point detection. |
-| [`fva.py`](./fva.py) | Forecast Value Added (FVA) waterfall computation and plotting. |
-| [`horizon_decay.py`](./horizon_decay.py) | Lead-time per-step accuracy decay analytics and plotting. |
-| [`hypothesis_tests.py`](./hypothesis_tests.py) | Statistical forecast-comparison tests (modified Diebold-Mariano and paired Wilcoxon). |
-| [`inventory_policy.py`](./inventory_policy.py) | Operational replenishment policies (ROP, safety stock, fill rate, Newsvendor). |
-| [`monitoring.py`](./monitoring.py) | Post-forecast realized accuracy, revision stability, and exception triage queue. |
-| [`oof_prep.py`](./oof_prep.py) | Out-of-fold normalization, loss evaluation, baseline resolution, and within-fold AR(1) rho estimation. |
-| [`temporal_rollup.py`](./temporal_rollup.py) | Autocorrelation-aware calendar and lead-time temporal rollup. |
+| [`__init__.py`](./__init__.py) | Public facade exposing all econometric, monitoring, and inventory policy diagnostics. |
+| [`anomalies.py`](./anomalies.py) | Detects OOF residual spikes and raw time-series anomalies. |
+| [`bias.py`](./bias.py) | Audits directional forecast bias and Trigg cumulative tracking signals. |
+| [`change_points.py`](./change_points.py) | Identifies structural breaks and mean/variance regime shifts. |
+| [`fva.py`](./fva.py) | Computes Forecast Value Added (FVA) waterfalls against baselines and renders waterfall charts. |
+| [`horizon_decay.py`](./horizon_decay.py) | Measures per-step lead-time accuracy degradation and plots decay curves. |
+| [`hypothesis_tests.py`](./hypothesis_tests.py) | Runs modified Diebold–Mariano and paired Wilcoxon signed-rank significance tests. |
+| [`inventory_policy.py`](./inventory_policy.py) | Translates forecast uncertainty into Reorder Point (ROP), safety stock, fill rate, and Newsvendor policies. |
+| [`monitoring.py`](./monitoring.py) | Scores realized post-forecast accuracy, cross-run revision stability, and Top-$N$ exception queues. |
+| [`oof_prep.py`](./oof_prep.py) | Normalizes OOF frames, resolves baselines, evaluates losses, and estimates within-fold Autoregressive Order 1 (AR(1)) $\rho$. |
+| [`temporal_rollup.py`](./temporal_rollup.py) | Computes autocorrelation-aware calendar and lead-time temporal error rollups. |

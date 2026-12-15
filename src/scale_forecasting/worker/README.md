@@ -1,6 +1,6 @@
 # `worker` (`src/scale_forecasting/worker/`)
 
-Per-cell and panel execution subpackage shared identically across all runtimes.
+This subpackage implements the single per-series (`run_cell`) and cross-series panel (`run_panel_model`) execution contract shared identically across local Python, Dataproc Spark, Ray, Vertex AI `CustomJob`, Compute Engine (GCE), and Google Kubernetes Engine (GKE). Keeping feature construction, backtesting, calibration, and error capture inside one pure unit guarantees numerical parity across every runtime.
 
 ```mermaid
 flowchart TD
@@ -19,10 +19,12 @@ flowchart TD
 
 ## Modules in This Subpackage
 
+These five files separate immutable result types and runtime context telemetry from single-series and panel execution:
+
 | File | Role |
 | :--- | :--- |
-| [`__init__.py`](./__init__.py) | Per-cell and panel execution subpackage shared identically across all runtimes. |
-| [`cell_context.py`](./cell_context.py) | Per-cell runtime context, device validation, and strict JSON telemetry collectors. |
-| [`cell_runner.py`](./cell_runner.py) | Single-cell execution unit (``run_cell``) shared across all compute engines. |
-| [`cell_types.py`](./cell_types.py) | Cell execution result types, error classification, and metric rollups (Layer 3 leaf). |
-| [`panel_runner.py`](./panel_runner.py) | Global, hybrid, and similarity-clustered panel execution (``run_panel``). |
+| [`__init__.py`](./__init__.py) | Public facade exporting `run_cell`, `run_panel_model`, `CellResult`, and error classification helpers. |
+| [`cell_context.py`](./cell_context.py) | Builds per-cell runtime context, validates GPU device assignment, and collects strict JSON telemetry. |
+| [`cell_runner.py`](./cell_runner.py) | Single-series execution unit (`run_cell`) running feature prep, backtest, Hyperparameter Optimization (HPO), calibration, and prediction. |
+| [`cell_types.py`](./cell_types.py) | Defines `CellResult`, structured error classification (`CONFIG_REPAIRABLE`, `MODEL_ERROR`), and metric rollups. |
+| [`panel_runner.py`](./panel_runner.py) | Cross-series panel runner (`run_panel_model`) supporting `global`, `hybrid`, and `@similarity_global` training modes. |

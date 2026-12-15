@@ -1,87 +1,84 @@
 # Editing code without rebuilding the image
 
-The single most important thing to know as a data scientist working on this platform:
+Slow container rebuilds are the most common drag on forecasting iteration. In `scale-forecasting`, you never rebuild or re-push a container image just to test a Python code change.
 
-> **The runtime image contains dependencies, not your code.** Edit a model, an engine, the
-> worker — anything in `src/` — and the *next run picks it up*. You never rebuild or re-push the
-> container to try a code change.
+> **The runtime image holds dependencies, not your code.** Edit a model, an engine, or the worker under `src/` and the *next run picks it up* automatically.
 
-This is a deliberate design guarantee, not an accident, and it's guarded by a test
-(`tests/unit/test_code_delivery.py`) so it can't silently regress. Here's why it's true and how to
-work with it.
+This separation is an explicit contract guarded by `tests/unit/test_code_delivery.py` so it cannot silently regress. The diagram below shows how the frozen dependency layer and the live code layer meet at runtime.
 
 ```mermaid
-flowchart LR
-    subgraph Frozen["1. Frozen Dependency Layer (Built Once per Lock Change)"]
-        Lock["pyproject.toml + uv.lock"] --> Img["Shared Runtime Container<br/>(/opt/venv) + Packed Venv Archive"]
+flowchart TD
+    subgraph Frozen["1. Frozen Dependency Layer (Built per Lock Change)"]
+        direction TB
+        Lock["pyproject.toml + uv.lock"]
+        Img["Shared Runtime Container (/opt/venv)<br/>+ Packed Venv Archive"]
+        Lock --> Img
     end
+
     subgraph Live["2. Live Code Layer (Shipped on Every Submit)"]
-        Src["Local src/scale_forecasting/"] --> Del["code_delivery.py"]
-        Del -->|"python_file_uris (.zip)"| DP["Dataproc Serverless / Cluster"]
-        Del -->|"runtime_env.working_dir"| Ray["Ray on Vertex & Ray on GKE"]
-        Del -->|"--code-uri / SF_CODE_ZIP_URI (.zip)"| Vtx["Vertex CustomJob · GCE Single-VM<br/>· GKE Indexed Job · Vertex AutoML"]
+        direction TB
+        Src["Local src/scale_forecasting/"]
+        Del["code_delivery.py<br/>(Zips & stages current src/)"]
+        Src --> Del
     end
+
+    subgraph Targets["3. Cloud Workers (Dependencies + Live Code)"]
+        DP["Dataproc Serverless / Cluster<br/>(python_file_uris .zip)"]
+        Ray["Ray on Vertex &amp; Ray on GKE<br/>(runtime_env.working_dir)"]
+        Vtx["Vertex CustomJob · GCE Single-VM<br/>GKE Indexed Job · Vertex AutoML<br/>(--code-uri / SF_CODE_ZIP_URI)"]
+    end
+
     Img --> DP & Ray & Vtx
+    Del --> DP & Ray & Vtx
 ```
 
 ## Why the image doesn't carry your code
 
-The shared runtime image (`docker/Dockerfile`) does exactly one thing: `pip install` the locked
-`requirements.txt`. It does **not** `COPY src`, and it does **not** `pip install` this package. So
-the image is a frozen dependency environment — Python, Spark/Ray, statsmodels, xgboost, and the rest
-— and nothing more. It only changes when the *dependencies* change (a new library, a version bump),
-which is rare.
+The shared runtime image (`docker/Dockerfile`) has one job: install the locked dependencies from `requirements.txt`. It never copies `src/` and never runs `pip install` on this package.
 
-Your code is delivered **at submit time**, freshly, on every run:
+Because the image only contains Python, Spark/Ray, and the modeling libraries, it stays frozen until you add, remove, or bump a dependency. Your code is packaged fresh at submit time on every run. The table below maps how each runtime delivers `src/` to workers.
 
 | Runtime | How your `src/` reaches the workers |
-|---------|-------------------------------------|
-| **Dataproc (Spark)** | `submit_batch` zips `src/` and uploads it to the code bucket, then passes it on the batch's `python_file_uris`. A tiny `gs://` shim is the `__main__`; it imports the in-package logic from the uploaded zip. |
+| :--- | :--- |
+| **Dataproc (Spark)** | `submit_batch` zips `src/`, uploads it to the code bucket, and passes it on the batch's `python_file_uris`. A tiny Cloud Storage shim acts as `__main__` and imports your code from the zip. |
 | **Ray on Vertex & Ray on GKE** | `code_delivery.build_runtime_env` ships `src/` as the job's `runtime_env.working_dir`, so every Ray worker imports the code you just submitted. |
-| **Vertex AI CustomJob & GCE Single-VM** | `vertex_submit.submit_vertex_job` / `submit_gce_job` zips `src/` and uploads both `scale_forecasting.zip` and `vertex_entry.py` to the code bucket. Each worker container runs `/opt/venv/bin/python`, downloads `vertex_entry.py` and `--code-uri` via `google.cloud.storage`, prepends the zip to `sys.path`, and imports `scale_forecasting` live. |
-| **GKE Indexed Job (`gke_mode="job"`)** | `gke_submit.submit_gke_job` stages `scale_forecasting.zip` and `vertex_entry.py` to the code bucket; each indexed pod downloads them on startup and imports `scale_forecasting` live without rebuilding the container image. |
-| **Vertex AI AutoML (`vertex_automl`)** | `automl_submit.submit_automl_job` executes the local/container `automl_engine` orchestrator directly from `src/` (or via `--code-uri` when dispatched in a container) to compile and submit the managed Vertex AI Tabular Workflow or AutoML Training Job. |
-| **The seed job** | Same pattern — Terraform's `seed` module zips `src/` and ships it on `python_file_uris`. |
+| **Vertex AI CustomJob & Compute Engine (GCE) Single-VM** | `vertex_submit.submit_vertex_job` and `submit_gce_job` zip `src/` and upload both `scale_forecasting.zip` and `vertex_entry.py` to the code bucket. Each container starts `/opt/venv/bin/python`, downloads both files from Cloud Storage, prepends the zip to `sys.path`, and imports `scale_forecasting` live. |
+| **Google Kubernetes Engine (GKE) Indexed Job (`gke_mode="job"`)** | `gke_submit.submit_gke_job` stages `scale_forecasting.zip` and `vertex_entry.py` to the code bucket. Each indexed pod downloads them on startup and imports `scale_forecasting` live without an image rebuild. |
+| **Vertex AI AutoML (`vertex_automl`)** | `automl_submit.submit_automl_job` runs the `automl_engine` orchestrator straight from `src/` (or via `--code-uri` when dispatched in a container) to compile and submit the managed Vertex AI Tabular Workflow or AutoML Training Job. |
+| **The seed job** | Uses the same pattern: Terraform's `seed` module zips `src/` and passes it on `python_file_uris`. |
 
-In every case the image is the *environment* and `src/` is *cargo*. The two are decoupled on
-purpose.
+Across every runtime, the container image is the *environment* and `src/` is the *cargo*. Keeping those two layers separate keeps iteration fast.
 
 ## The loop you actually use
 
+To test a model or worker edit on cloud compute, edit the file and submit immediately — no container build step sits in between:
+
 ```bash
-# 1. Edit any file under src/ — a model, the worker, an engine. No build step.
+# 1. Edit any file under src/ — a model, the worker, or an engine. No build step.
 $EDITOR src/scale_forecasting/models/theta.py
 
 # 2. Run it. The submit helper zips your current src/ and ships it.
 python -m scale_forecasting.submit --config configs/explode_demo.json
 
-# 3. See the result on the leaderboard. Iterate. Repeat.
+# 3. Inspect the leaderboard in BigQuery, iterate, and repeat.
 ```
 
-The same is true from a notebook: the notebooks import `scale_forecasting` from your working tree
-(the "Get the code" bootstrap cell is a no-op when the package already imports), so a kernel restart
-after an edit is all it takes.
+Notebooks follow the same rule. Because the bootstrap cell skips installation when `scale_forecasting` already imports from your working tree, restarting the kernel is all it takes after a local edit.
 
-**Prove it to yourself.** Change a model's behavior — e.g. flip a default in
-`models/theta.py` — submit a run, and the metrics move, with **no** `docker build`, no Cloud Build,
-no image push anywhere in the loop. That's the whole guarantee in one observation.
+**Verify it yourself:** Change a default in `models/theta.py` and submit a run. Your metrics move without running `docker build`, Cloud Build, or pushing a new image.
 
 ## When you *do* rebuild the image
 
-Only when you change **dependencies**:
+You only rebuild the runtime container when **dependencies** change:
 
-- add or remove a library, or bump a version → edit `pyproject.toml`, re-lock
-  `requirements.txt`, and rebuild the image (Cloud Build, content-addressed on `docker/`, so it only
-  actually rebuilds when the Dockerfile or the lock changes).
+- Add or remove a library, or bump a version constraint in `pyproject.toml`, re-lock `docker/requirements.txt` (`make lock`), and trigger a rebuild. Cloud Build is content-addressed on `docker/`, so it only builds when `Dockerfile` or the exported lockfile actually changes.
 
-A pure code change never needs this. If you find yourself rebuilding the image to test a code edit,
-something is wrong — check that you're not accidentally baking `src/` into the image (the
-code-delivery test exists precisely to catch that).
+A pure Python edit under `src/` never needs a rebuild. If you ever find yourself rebuilding the image to pick up a code change, verify that `src/` has not been baked into the image — `tests/unit/test_code_delivery.py` is specifically designed to catch that regression.
 
 ## Why this matters
 
-- **Fast iteration.** A code change costs a submit, not a multi-minute image build + push.
-- **One image, many code revisions.** The whole team shares one cached dependency image; each run
-  carries whatever `src/` the submitter had. No per-experiment images pile up in Artifact Registry.
-- **Reproducibility stays intact.** The run config is staged verbatim to GCS (`--config-uri`) and
-  logged to the registry, so *which config* ran is always recorded — independent of the image.
+Decoupling code from dependencies pays off in three ways:
+
+- **Fast iteration:** Testing a code change costs a quick submit rather than a multi-minute image build and push.
+- **One image, many code revisions:** The entire team shares a single cached dependency image, and no per-experiment container tags pile up in Artifact Registry.
+- **Intact reproducibility:** Every `RunConfig` is staged verbatim to Cloud Storage (`--config-uri`) and logged to BigQuery, so the exact configuration that produced each run stays recorded independently of the image.

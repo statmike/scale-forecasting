@@ -1,31 +1,31 @@
 # Hierarchical, Temporal & Cross-Temporal Reconciliation + Top-Down Goal-Seek
 
-Enterprise supply-chain, retail, and financial planning require forecasts that add up coherently across **both** the organizational tree (SKU $\to$ Category $\to$ Region $\to$ Total) and the planning calendar (Daily $\to$ Weekly $\to$ Bi-Weekly $\to$ 4-Week $\to$ Quarterly $\to$ Annual), as well as top-down target allocation when executives revise aggregate revenue or unit targets.
+Forecasting each store, SKU, or planning cadence in isolation produces numbers that contradict each other. Store replenishment totals fail to add up to regional targets, and daily shipments fail to match weekly or monthly Sales and Operations Planning (S&OP) guidance.
 
-`scale-forecasting` provides a unified, pure-NumPy/SciPy reconciliation and constrained target-allocation stack across [`reconciliation.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/reconciliation/__init__.py), [`temporal_reconciliation.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/temporal_reconciliation.py), and [`goal_seek.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/goal_seek/__init__.py) that executes identically in offline local runs (`playground.bakeoff`, `Forecaster.auto`), the Python SDK (`Forecaster`), and all distributed cloud runtimes (`spark`, `ray`, `vertex`, `gce`, `gke`).
+`scale-forecasting` solves both problems with a pure-NumPy/SciPy reconciliation and constrained target-allocation stack across [`reconciliation.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/reconciliation/__init__.py), [`temporal_reconciliation.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/temporal_reconciliation.py), and [`goal_seek.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/goal_seek/__init__.py). The exact same code runs offline (`playground.bakeoff`, `Forecaster.auto`), in the Python SDK (`Forecaster`), and across all distributed cloud runtimes (`spark`, `ray`, `vertex`, `gce`, `gke`).
 
 ```mermaid
 flowchart TD
-    IN["Base & Backtest OOF Forecasts + RunConfig.hierarchy / features.transform<br/>(Local Playground · Python SDK · Spark · Ray · Vertex · GCE · GKE)"]
+    IN["Base & Out-of-Fold (OOF) Forecasts<br/>RunConfig.hierarchy / features.transform<br/>Local · SDK · Spark · Ray · Vertex · GCE · GKE"]
 
-    subgraph S1["1. Cross-Sectional, Similarity & Simplex Coherence (reconciliation.py · simplex.py)"]
-        CS1["Build Explicit Tree, Latent Clusters or Share Simplex<br/>hierarchy.levels OR similarity_hierarchy = true (7 Lenses)<br/>+ Compositional Simplex Closure (@transform_clr · @transform_ilr)"]
-        CS2["Project Base & OOF onto Spatial Subspace (8 Spatial Methods)<br/>bottom_up · top_down · middle_out · ols<br/>wls_struct · wls_var · mint_shrink · mint_nonneg"]
+    subgraph S1["1. Spatial, Similarity & Simplex Coherence"]
+        CS1["Build Tree, Latent Clusters, or Simplex<br/>hierarchy.levels OR similarity_hierarchy<br/>+ Simplex Closure (@transform_clr / @transform_ilr)"]
+        CS2["Project onto Spatial Subspace (8 Methods)<br/>bottom_up · top_down · middle_out · ols<br/>wls_struct · wls_var · mint_shrink · mint_nonneg"]
         CS3["Verify Spatial & Simplex Coherence<br/>verify_coherence(reconciled_df, spec) < 1e-6"]
         CS1 --> CS2 --> CS3
     end
 
-    subgraph S2["2. Temporal & Cross-Temporal THieF (temporal_reconciliation.py)"]
-        TH1["Compile Non-Overlapping Calendar Hierarchy<br/>default_temporal_aggregations(freq)<br/>Cutoff-aligned buckets + S_temp = I_(m/k) (x) 1_k^T"]
-        TH2["3-Mode Routing & Spatial-Temporal Weighting (Method #9)<br/>spatial_only (alpha=1.0) · temporal_only (alpha=0.0)<br/>cross_temporal_mint (spatial_temporal_weight='auto')"]
-        TH3["Verify Coherence & Sample Joint Paths<br/>verify_cross_temporal_coherence < 1e-6<br/>sample_coherent_paths(n_paths=200, seed=42)"]
+    subgraph S2["2. Temporal & Cross-Temporal THieF"]
+        TH1["Compile Non-Overlapping Calendar Tree<br/>default_temporal_aggregations(freq)<br/>Cutoff-aligned buckets + S_temp"]
+        TH2["3-Mode Routing & Weighting (Method #9)<br/>spatial_only · temporal_only<br/>cross_temporal_mint (weight='auto')"]
+        TH3["Verify Coherence & Sample Joint Paths<br/>verify_cross_temporal_coherence < 1e-6<br/>sample_coherent_paths(n_paths=200)"]
         TH1 --> TH2 --> TH3
     end
 
-    subgraph S3["3. Top-Down Goal-Seek Constrained QP (goal_seek.py)"]
-        GS1["Declare Targets, Locks, Bounds & Smoothness<br/>targets={'__total__': 125000} · locked_nodes<br/>[lower_bounds, upper_bounds] · smoothness_weight=10.0"]
-        GS2["Solve Precision-Weighted Convex QP<br/>min_b 0.5*(b - b_hat)^T W^-1 (b - b_hat) + roughness<br/>s.t. C*b = d, l <= b <= u (GoalSeekInfeasibleError)"]
-        GS3["Propagate Gross Margin & Inventory Impact<br/>allocated_yhat · adjustment_pct · gross_margin_delta · delta_reorder_point"]
+    subgraph S3["3. Top-Down Goal-Seek Constrained QP"]
+        GS1["Declare Targets, Locks & Smoothness<br/>targets={'__total__': 125000} · locked_nodes<br/>[lower_bounds, upper_bounds] · smoothness_weight"]
+        GS2["Solve Precision-Weighted Convex QP<br/>min_b 0.5*(b - b_hat)^T W^-1 (b - b_hat)<br/>s.t. C*b = d, l <= b <= u"]
+        GS3["Propagate Margin & Inventory Impact<br/>allocated_yhat · adjustment_pct<br/>gross_margin_delta · delta_reorder_point"]
         GS1 & GS2 --> GS3
     end
 
@@ -47,43 +47,47 @@ flowchart TD
 
 ## 1. Three Orthogonal Reconciliation Regimes (`HierarchyConfig`)
 
-`HierarchyConfig` organizes spatial and temporal reconciliation around three clear, opt-in regimes while keeping all 63 shipped configurations 100% `run_id` hash-stable:
+Not every business needs both spatial and calendar coherence on day one. `HierarchyConfig` exposes three clean, opt-in regimes while keeping all 63 shipped configurations `run_id` hash-stable.
+
+The table below shows how each mode is triggered and how it appears on your leaderboards:
 
 | Mode | Configuration Trigger | `spatial_weight_alpha` | Operational & Leaderboard Behavior |
 | :--- | :--- | :--- | :--- |
-| **Mode 1: Spatial-Only** (`"spatial_only"`) | `hierarchy.levels` non-empty (or `similarity_hierarchy = true`), `reconcile_temporal = false` (default) | `1.0` | Reconciles strictly across the organizational/spatial tree ($\mathbf{S}_{\text{cs}}$: e.g., `store -> region -> __total__` or `ts_id -> similarity_cluster_id -> __total__`) at each timestamp without altering temporal trajectories. |
-| **Mode 2: Temporal-Only (`THieF`)** (`"temporal_only"`) | `hierarchy.levels = []`, `hierarchy.reconcile_temporal = true` | `0.0` | Reconciles each flat-panel series across calendar aggregation buckets ($\mathbf{S}_{\text{temp}}$: e.g., `Daily -> Weekly -> Bi-Weekly -> 4-Week`) on both forward `predictions` and rolling-origin `oof` folds, recomputing cell `metrics` (`compute_metrics`) so `<model>_<method>` is scored on `v_model_leaderboard`. |
+| **Mode 1: Spatial-Only** (`"spatial_only"`) | `hierarchy.levels` non-empty (or `similarity_hierarchy = true`), `reconcile_temporal = false` (default) | `1.0` | Reconciles strictly across the organizational/spatial tree ($\mathbf{S}_{\text{cs}}$: such as `store -> region -> __total__` or `ts_id -> similarity_cluster_id -> __total__`) at each timestamp without altering temporal trajectories. |
+| **Mode 2: Temporal-Only (`THieF`)** (`"temporal_only"`) | `hierarchy.levels = []`, `hierarchy.reconcile_temporal = true` | `0.0` | Reconciles each flat-panel series across calendar aggregation buckets ($\mathbf{S}_{\text{temp}}$: such as `Daily -> Weekly -> Bi-Weekly -> 4-Week`) on both forward `predictions` and rolling-origin Out-of-Fold (`oof`) folds, recomputing cell metrics so `<model>_<method>` appears on `v_model_leaderboard`. |
 | **Mode 3: Joint Cross-Temporal** (`"cross_temporal"`) | (`hierarchy.levels` non-empty or `similarity_hierarchy = true`) + `cross_temporal = true` (or `"cross_temporal_mint"` in `reconciliation_methods`) | `"auto"` ($\alpha^* \in [0, 1]$) or explicit float | Auto-enables `reconcile_temporal = true` and `enabled = true`, appends `"cross_temporal_mint"`, keeps standard spatial methods (`<model>_mint_nonneg`, `<model>_mint_shrink`) as **pure spatial ($\mathbf{S}_{\text{cs}}$)** entries on the leaderboard alongside `<model>_cross_temporal_mint`, and refines via alternating projections to $< 10^{-6}$ discrepancy on both axes simultaneously. |
 
 ### Latent Similarity Hierarchy Discovery on Flat Panels (`hierarchy.similarity_hierarchy`)
 
-Many real-world panels (IoT telemetry, SaaS usage metrics, financial tickers, uncataloged SKUs) lack explicit `region` or `category` grouping columns, yet exhibit strong latent dynamical clusters. Setting `hierarchy.similarity_hierarchy = true` (with optional `hierarchy.similarity_n_clusters` and `hierarchy.similarity_method`, default `"hybrid"`) when `hierarchy.levels = []` automatically clusters the bottom-level series via [`cluster_by_similarity_df()`](./api/similarity.md), synthesizes a `"similarity_cluster_id"` grouping column (`levels = [["similarity_cluster_id"]]`), and builds a 2-level hierarchy (`__total__ -> similarity_cluster_id -> leaf series`) that reconciles cleanly (`< 1e-6`) with `mint_shrink`, `mint_nonneg`, `cross_temporal_mint`, `sample_coherent_paths()`, and `allocate_target()`.
+Many panels—such as IoT telemetry, SaaS usage metrics, financial tickers, or uncataloged SKUs—lack explicit `region` or `category` columns yet still share strong behavioral clusters. Setting `hierarchy.similarity_hierarchy = true` when `hierarchy.levels = []` clusters bottom-level series via [`cluster_by_similarity_df()`](./api/similarity.md), synthesizes a `"similarity_cluster_id"` grouping column (`levels = [["similarity_cluster_id"]]`), and builds a 2-level hierarchy (`__total__ -> similarity_cluster_id -> leaf series`). You can then reconcile that latent tree (`< 1e-6`) using `mint_shrink`, `mint_nonneg`, `cross_temporal_mint`, `sample_coherent_paths()`, and `allocate_target()`.
 
 ### Cross-Sectional & Cross-Temporal Methods (`reconciliation_methods`)
 
-When `hierarchy.enabled = true`, `build_hierarchy(df, cfg)` aggregates bottom-level leaf series bottom-up into every level declared in `hierarchy.levels` plus the root `"__total__"` series, fits every selected model across all hierarchy nodes, and reconciles both forward horizon predictions (`forecast_predictions`) and rolling-origin backtest folds (`backtest_oof`) using $\tilde{\mathbf{y}}_t = \mathbf{S}\mathbf{G}\hat{\mathbf{y}}_t$:
+When `hierarchy.enabled = true`, `build_hierarchy(df, cfg)` aggregates bottom-level series into every level in `hierarchy.levels` plus the root `"__total__"`. Each selected model fits all hierarchy nodes, and reconciliation projects both forward horizon predictions (`forecast_predictions`) and Out-of-Fold (OOF) backtest folds (`backtest_oof`) onto the coherent subspace via $\tilde{\mathbf{y}}_t = \mathbf{S}\mathbf{G}\hat{\mathbf{y}}_t$.
+
+The table below compares all **9 reconciliation methods** and their weighting matrices:
 
 | Method (`reconciliation_methods`) | Weighting / Projection Matrix $\mathbf{W}$ | Operational Characteristics |
 | :--- | :--- | :--- |
 | `"bottom_up"` | Sums bottom-level leaf forecasts ($\mathbf{G} = [\mathbf{0} \mid \mathbf{I}_{n_b}]$) | Zero upper-level influence; preserves noisy bottom-level dynamics. |
 | `"top_down"` | Disaggregates `"__total__"` by historical average proportions | Best when top-level signal is smooth and leaf proportions are stationary. |
-| `"middle_out"` | Anchors on `hierarchy.middle_level` (e.g., `["region"]`), sums up to root, and disaggregates down to leaves | Ideal when regional/category forecasts are most reliable. |
-| `"ols"` | Ordinary Least Squares ($\mathbf{W} = \mathbf{I}_n$) | Unweighted orthogonal projection onto the coherent subspace. |
-| `"wls_struct"` | Structural WLS ($\mathbf{W} = \text{diag}(\mathbf{S}\mathbf{1}_{n_b})$) | Weights each node by the number of bottom-level series it aggregates; requires no OOF residuals. |
-| `"wls_var"` | Variance-weighted WLS ($\mathbf{W} = \text{diag}(\hat{\sigma}_1^2, \dots, \hat{\sigma}_n^2)$) | Weights each node by its inverse out-of-fold residual variance. |
-| `"mint_shrink"` | Minimum Trace with Schäfer–Strimmer covariance shrinkage ($\hat{\mathbf{W}}_{\text{shrink}}$) | Exploits cross-series error correlations while guaranteeing positive-definiteness when $n > T$. |
-| `"mint_nonneg"` | Active-set non-negative Minimum Trace QP ($\tilde{\mathbf{b}}_t \ge \mathbf{0}$) | Guarantees strictly non-negative bottom and upper-level forecasts while maintaining exact coherence. |
+| `"middle_out"` | Anchors on `hierarchy.middle_level` (for example, `["region"]`), sums up to root, and disaggregates down to leaves | Ideal when regional or category forecasts are most reliable. |
+| `"ols"` | Ordinary Least Squares (OLS; $\mathbf{W} = \mathbf{I}_n$) | Unweighted orthogonal projection onto the coherent subspace. |
+| `"wls_struct"` | Structural Weighted Least Squares (WLS; $\mathbf{W} = \text{diag}(\mathbf{S}\mathbf{1}_{n_b})$) | Weights each node by the number of bottom-level series it aggregates; requires no OOF residuals. |
+| `"wls_var"` | Variance-weighted WLS ($\mathbf{W} = \text{diag}(\hat{\sigma}_1^2, \dots, \hat{\sigma}_n^2)$) | Weights each node by its inverse OOF residual variance. |
+| `"mint_shrink"` | Minimum Trace (MinT) with Schäfer–Strimmer covariance shrinkage ($\hat{\mathbf{W}}_{\text{shrink}}$) | Exploits cross-series error correlations while guaranteeing positive-definiteness when $n > T$. |
+| `"mint_nonneg"` | Active-set non-negative Minimum Trace Quadratic Program (QP; $\tilde{\mathbf{b}}_t \ge \mathbf{0}$) | Guarantees strictly non-negative bottom and upper-level forecasts while maintaining exact coherence. |
 | `"cross_temporal_mint"` | Simultaneous cross-sectional ($\mathbf{S}_{\text{cs}}$) and temporal ($\mathbf{S}_{\text{temp}}$) MinT | Guarantees $< 10^{-6}$ discrepancy across both the hierarchy tree and all temporal aggregation buckets simultaneously while keeping pure spatial methods on the leaderboard for head-to-head OOF comparison. |
 
 ---
 
 ## 2. Temporal Hierarchies (`THieF`), `spatial_temporal_weight` & Coherent Sample Paths
 
-Standard single-frequency forecasts often conflict across planning horizons: daily store replenishment models fail to sum to weekly distribution-center plans or monthly financial guidance. Following Athanasopoulos et al. (2017) (*Forecasting with Temporal Hierarchies*, `THieF`) and Di Fonzo & Girolimetto (2023), `scale-forecasting` reconciles forecasts across multiple temporal aggregation factors $k \in \lbrace k_1, \dots, k_M, 1 \rbrace$:
+Single-frequency models often disagree across planning horizons: daily store forecasts fail to sum to weekly distribution plans or monthly financial guidance. Following Temporal Hierarchies for Forecasting (THieF; Athanasopoulos et al. 2017) and cross-temporal reconciliation (Di Fonzo & Girolimetto 2023), `scale-forecasting` reconciles forecasts across multiple temporal aggregation factors $k \in \lbrace k_1, \dots, k_M, 1 \rbrace$.
 
 ### Default Temporal Aggregation Ladders (`default_temporal_aggregations`)
 
-When `hierarchy.reconcile_temporal = true` and `hierarchy.temporal_aggregations` is omitted (`null`), canonical factors are inferred automatically from `data.freq`:
+When `hierarchy.reconcile_temporal = true` and `hierarchy.temporal_aggregations` is `null`, the platform infers standard calendar factors from `data.freq` automatically. The table below lists the default ladder for each frequency:
 
 | Base Frequency (`data.freq`) | Default Coarse Factors (`temporal_aggregations`) | Macro-Cycle $m = \text{lcm}(k)$ | Planning Levels Reconciled |
 | :--- | :--- | :--- | :--- |
@@ -99,7 +103,7 @@ When `hierarchy.reconcile_temporal = true` and `hierarchy.temporal_aggregations`
 
 ### Temporal Projection Methods (`reconcile_temporal_matrix`)
 
-Given the stacked multi-frequency forecast vector $\hat{\mathbf{y}}_{\text{cycle}}$ ordered from $k_{\max}$ down to $k=1$, `reconcile_temporal_matrix` computes the coherent temporal projection $\tilde{\mathbf{y}} = \mathbf{S}_{\text{temp}} \mathbf{G}_{\text{temp}} \hat{\mathbf{y}}_{\text{cycle}}$ across all 9 methods in `VALID_TEMPORAL_METHODS`:
+Given the stacked multi-frequency forecast vector $\hat{\mathbf{y}}_{\text{cycle}}$ ordered from $k_{\max}$ down to $k=1$, `reconcile_temporal_matrix` computes the coherent projection $\tilde{\mathbf{y}} = \mathbf{S}_{\text{temp}} \mathbf{G}_{\text{temp}} \hat{\mathbf{y}}_{\text{cycle}}$. The table below summarizes all 9 temporal methods in `VALID_TEMPORAL_METHODS`:
 
 | Temporal Method | Mathematical Formulation ($\mathbf{G}_{\text{temp}}$ / $\mathbf{W}_{\text{temp}}$) | How It Reconciles Across Time |
 | :--- | :--- | :--- |
@@ -130,13 +134,13 @@ Given the stacked multi-frequency forecast vector $\hat{\mathbf{y}}_{\text{cycle
 
 ## 3. Top-Down Goal-Seek & Smooth Multi-Period Target Allocation (`allocate_target`)
 
-When leadership sets a top-down target (e.g., *"Increase Q4 Total Revenue to `125,000` while locking Region East at `45,000` and keeping every SKU within $[0, 500]$ units"*), proportional scaling violates node locks, breaches capacity bounds, or ignores forecast uncertainty.
+When leadership sets a top-down target—such as *"Increase Q4 Total Revenue to `125,000` while locking Region East at `45,000` and keeping every SKU within $[0, 500]$ units"*—naive proportional scaling breaks node locks, exceeds capacity bounds, and ignores which series are actually uncertain.
 
-`Forecaster.allocate_target` (and standalone `scale_forecasting.allocate_target`) solves the precision-weighted convex Quadratic Program with optional multi-period temporal smoothness regularization (`smoothness_weight`):
+`Forecaster.allocate_target` (and standalone `scale_forecasting.allocate_target`) solves a precision-weighted convex Quadratic Program (QP) with optional multi-period temporal smoothness regularization (`smoothness_weight`):
 
 $$\min_{\mathbf{b} \in \mathbb{R}^{n_b \cdot H}} \frac{1}{2} (\mathbf{b} - \hat{\mathbf{b}})^\top \mathbf{W}^{-1} (\mathbf{b} - \hat{\mathbf{b}}) + \frac{\lambda_{\text{smooth}}}{2} \sum_{i \in \text{bottom}} \sum_{t=2}^{H} \bigl((b_{i,t} - b_{i,t-1}) - (\hat{b}_{i,t} - \hat{b}_{i,t-1})\bigr)^2 \quad \text{s.t.} \quad \mathbf{C}\mathbf{b} = \mathbf{d}, \quad \boldsymbol{\ell} \le \mathbf{b} \le \mathbf{u}$$
 
-where $\mathbf{W}$ weights adjustments by each leaf series' historical forecast uncertainty (`method="mint_shrink"`, `"wls_var"`, `"wls_struct"`, `"ols"`, or `"proportional"`), and `smoothness_weight` ($\lambda_{\text{smooth}} \ge 0$) penalizes abrupt period-over-period step-cliffs when partial-horizon locks or capacity bounds are active:
+Here $\mathbf{W}$ allocates more adjustment to noisier series and less to stable ones (`method="mint_shrink"`, `"wls_var"`, `"wls_struct"`, `"ols"`, or `"proportional"`), while `smoothness_weight` ($\lambda_{\text{smooth}} \ge 0$) avoids abrupt period-over-period step-cliffs when partial locks or capacity bounds are active. The table below documents each goal-seek parameter:
 
 | Parameter | Type | Description |
 | :--- | :--- | :--- |
@@ -153,6 +157,8 @@ If the requested target is mathematically unreachable given `locked_nodes` and `
 ---
 
 ## 4. Declarative `RunConfig` & Python SDK Examples
+
+The JSON example below enables spatial hierarchy levels (`region` and `region`/`category`), Temporal Hierarchies for Forecasting (THieF) buckets `[7, 14, 28]`, automatic cross-temporal blending (`cross_temporal_mint`), Root Mean Squared Scaled Error (`rmsse`) evaluation, and learned Non-Negative Least Squares (`nnls`) ensembling:
 
 ```json
 {

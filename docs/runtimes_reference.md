@@ -1,62 +1,56 @@
 # Compute runtimes & scaling reference
 
-`scale-forecasting` decouples **what** you forecast (`models`, `features`, `backtest`, `hpo`, `hierarchy`, `ensemble`) from **where** it executes (`python_runtime`, `compute`, and `compute.families.<family>`). The same declarative [`RunConfig`](./configuration_reference.md) runs unchanged across **7 cloud compute runtimes** and **5 execution engines**, either uniformly across the entire run or mixed per model family within a single content-addressed `run_id`.
+`scale-forecasting` decouples **what** you forecast (`models`, `features`, `backtest`, `hpo`, `hierarchy`, `ensemble`) from **where** it executes (`python_runtime`, `compute`, and `compute.families.<family>`). That lets the same declarative [`RunConfig`](./configuration_reference.md) run unchanged across **7 cloud compute runtimes** and **5 execution engines** — uniformly for the whole run or mixed per model family under one content-addressed `run_id`.
 
 ---
 
 ## 1. Unified 7-Runtime & Execution Mode Taxonomy
 
+Every runtime declaration maps onto one of five underlying execution kernels. The diagram below traces how `RunConfig` routes Python, AutoML, and SQL families to their kernels and converges on the shared BigQuery registry.
+
 ```mermaid
-flowchart LR
-    subgraph Cfg["Declarative RunConfig"]
-        RC["python_runtime · compute<br/>compute.families.{statistical, ml, deep_learning, automl}"]
-    end
+flowchart TD
+    RC["1. Declarative RunConfig<br/>python_runtime · compute ·<br/>compute.families.*"]
 
-    subgraph Runtimes["7 Compute Runtimes & Execution Modes"]
+    subgraph Py["2a. Python Execution Engines"]
         direction TB
-        R_BQ["bigquery<br/>Serverless SQL"]
-        R_AML["vertex_automl<br/>automl_mode = 'tabular_workflow' | 'training_job'"]
-        R_GCE["gce<br/>Single-VM COS Container<br/>(workers = 1)"]
-        R_VTX["vertex<br/>Vertex AI CustomJob<br/>(workers = 1..N VMs)"]
-        R_GKE["gke<br/>gke_mode = 'job' (Indexed Job Pods)<br/>gke_mode = 'ray' (Ray on GKE)"]
-        R_RAY["ray<br/>ray_mode = 'vertex' (Vertex AI Ray)<br/>ray_mode = 'gke' (Ray on GKE)"]
-        R_SPK["spark<br/>spark_mode = 'serverless'<br/>spark_mode = 'cluster' | 'connect'"]
+        C_VTX["gce · vertex · gke (job)<br/>-> vertex_engine.py<br/>(LPT ThreadPool + BQ Read Shards)"]
+        C_RAY["ray (vertex / gke) · gke (ray)<br/>-> ray_engine.py<br/>(Fractional CPU/GPU Ray Tasks)"]
+        C_SPK["spark (serverless / cluster / connect)<br/>-> spark_engine.py<br/>(applyInPandas Executor Partitions)"]
+        C_VTX ~~~ C_RAY ~~~ C_SPK
     end
 
-    subgraph Kernels["5 Execution Kernels (src/scale_forecasting/engines/)"]
+    subgraph Mgd["2b. Managed AutoML &amp; SQL Engines"]
         direction TB
-        K_BQ["bigquery_engine.py<br/>ML.FORECAST · AI.FORECAST"]
-        K_AML["automl_engine.py<br/>KFP v2 Tabular Workflows + BatchPrediction"]
-        K_VTX["vertex_engine.py<br/>LPT ThreadPool + BQ Storage Read Shards"]
-        K_RAY["ray_engine.py<br/>Fractional CPU/GPU @ray.remote Tasks"]
-        K_SPK["spark_engine.py<br/>applyInPandas Executor Partitions"]
+        C_AML["vertex_automl<br/>(tabular_workflow / training_job)<br/>-> automl_engine.py"]
+        C_BQ["bigquery (automatic for native)<br/>-> bigquery_engine.py<br/>(ML.FORECAST · AI.FORECAST)"]
+        C_AML ~~~ C_BQ
     end
 
-    RC --> R_BQ & R_AML & R_GCE & R_VTX & R_GKE & R_RAY & R_SPK
-    R_BQ --> K_BQ
-    R_AML --> K_AML
-    R_GCE --> K_VTX
-    R_VTX --> K_VTX
-    R_GKE -->|"gke_mode = 'job'"| K_VTX
-    R_GKE -->|"gke_mode = 'ray'"| K_RAY
-    R_RAY --> K_RAY
-    R_SPK --> K_SPK
+    REG["3. Shared BigQuery Registry<br/>5 Registry Tables · 11 Analytical SQL Views"]
+
+    RC --> Py
+    RC --> Mgd
+    Py --> REG
+    Mgd --> REG
 ```
+
+The table below compares all 7 runtimes by mode selector, underlying Google Cloud service, execution kernel, scaling unit, hardware options, startup latency, and best-fit workload.
 
 | Runtime (`runtime`) | Mode Selector | Underlying GCP Service | Execution Kernel | Scaling & Sharding Unit | Supported Hardware & GPUs | Provisioning Latency | Best-Fit Workload |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`bigquery`** | *(automatic for `native` family)* | BigQuery ML (`ARIMA_PLUS`) & BigQuery AI (`AI.FORECAST` TimesFM) | [`bigquery_engine.py`](./api/engines_bigquery_engine.md) | BigQuery serverless SQL slots | Serverless (managed by BigQuery) | **~0 s** | Zero-infrastructure SQL baselines (`arima_plus`, `timesfm`) and post-run SQL ensembling (`compute.ensemble.mode = "bigquery"`). |
-| **`vertex_automl`** | `automl_mode = "tabular_workflow"` *(default)* \| `"training_job"` | Gemini Enterprise / Vertex AI Pipelines (`google-cloud-pipeline-components`) & AutoML Forecasting | [`automl_engine.py`](./api/engines_automl_engine.md) | Managed KFP v2 Stage-1 HPO + Stage-2 Ensemble + `BatchPredictionJob` | CPU shapes (`n1-standard-*`, `c2-standard-*`) or GPU (`T4`, `L4`, `A100`) | **~60–90 s** *(pipeline start)* | Global cross-series AutoML (`vertex_l2l`, `vertex_tide`, `vertex_tft`, `vertex_seq2seq`) with reusable Stage-1 HPO artifacts (`reuse_tuning_from_run_id`) and native baseline-anchored feature attributions. |
-| **`gce`** | *(none — always Single-VM)* | Compute Engine Container-Optimized OS (COS) VM | [`vertex_engine.py`](./api/engines_vertex_engine.md) | Single VM (`workers = 1`) + intra-VM LPT `ThreadPoolExecutor` | Any CPU shape (`e2`, `n2`, `c2`) or GPU (`T4`, `L4`, `A100`, `A100_80GB`) | **~35–50 s** | Fast, low-latency single-VM CPU or GPU runs without cluster or CustomJob queue overhead; enforces triple-redundant zero-orphan VM self-deletion. |
+| **`vertex_automl`** | `automl_mode = "tabular_workflow"` *(default)* \| `"training_job"` | Vertex AI Pipelines (`google-cloud-pipeline-components`) & AutoML Forecasting | [`automl_engine.py`](./api/engines_automl_engine.md) | Managed Kubeflow Pipelines (KFP) v2 Stage-1 Hyperparameter Optimization (HPO) + Stage-2 Ensemble + `BatchPredictionJob` | CPU shapes (`n1-standard-*`, `c2-standard-*`) or GPU (`T4`, `L4`, `A100`) | **~60–90 s** *(pipeline start)* | Global cross-series AutoML (`vertex_l2l`, `vertex_tide`, `vertex_tft`, `vertex_seq2seq`) with reusable Stage-1 HPO artifacts (`reuse_tuning_from_run_id`) and native baseline-anchored feature attributions. |
+| **`gce`** | *(none — always Single-VM)* | Compute Engine (GCE) Container-Optimized OS (COS) VM | [`vertex_engine.py`](./api/engines_vertex_engine.md) | Single VM (`workers = 1`) + intra-VM Longest Processing Time (LPT) `ThreadPoolExecutor` | Any CPU shape (`e2`, `n2`, `c2`) or GPU (`T4`, `L4`, `A100`, `A100_80GB`) | **~35–50 s** | Fast, low-latency single-VM CPU or GPU runs without cluster or CustomJob queue overhead; enforces triple-redundant zero-orphan VM self-deletion. |
 | **`vertex`** | *(none — always CustomJob)* | Vertex AI Training CustomJob (`workerPoolSpecs`) | [`vertex_engine.py`](./api/engines_vertex_engine.md) | `workers = 1..N` VMs (`replica_count`) + intra-VM LPT `ThreadPoolExecutor` | Any CPU shape (`e2`, `n2`, `c2`) or GPU (`T4`, `L4`, `A100`, `A100_80GB`) | **~60–120 s** | Managed serverless multi-VM sharding (`workers > 1`) and dedicated per-model GPU VMs without managing clusters. |
-| **`gke`** | `gke_mode = "job"` *(default)* | Google Kubernetes Engine (`batch/v1` Indexed Job + Node Pool Autoscaler) | [`vertex_engine.py`](./api/engines_vertex_engine.md) | `workers = 1..N` pods (`JOB_COMPLETION_INDEX`) + intra-pod LPT `ThreadPoolExecutor` | Any CPU shape or GPU (`T4`, `L4`, `A100`, `A100_80GB`) via per-family node pools | **~5–15 s** *(warm pool)* / **~60–90 s** *(new node)* | Unified cluster runner for all Python families: fit-for-purpose CPU/GPU node pools per family, fast pod startup, and **independent per-pod GPU exit + node scale-down**. |
-| **`gke`** | `gke_mode = "ray"` | Google Kubernetes Engine (Ephemeral Head/Worker Ray Service + Pods) | [`ray_io.py`](./api/engines_ray_io.md) | Autoscaling Ray worker pods (`min_workers`..`max_workers`) + fractional `@ray.remote` tasks | Any CPU shape or GPU (`T4`, `L4`, `A100`, `A100_80GB`) | **~15–30 s** *(warm pool)* / **~60–90 s** *(new node)* | Fine-grained fractional GPU/CPU Ray task scheduling on a GKE cluster without Vertex AI PersistentResource provisioning wait times. |
+| **`gke`** | `gke_mode = "job"` *(default)* | Google Kubernetes Engine (GKE) (`batch/v1` Indexed Job + Node Pool Autoscaler) | [`vertex_engine.py`](./api/engines_vertex_engine.md) | `workers = 1..N` pods (`JOB_COMPLETION_INDEX`) + intra-pod LPT `ThreadPoolExecutor` | Any CPU shape or GPU (`T4`, `L4`, `A100`, `A100_80GB`) via per-family node pools | **~5–15 s** *(warm pool)* / **~60–90 s** *(new node)* | Unified cluster runner for all Python families: fit-for-purpose CPU/GPU node pools per family, fast pod startup, and **independent per-pod GPU exit + node scale-down**. |
+| **`gke`** | `gke_mode = "ray"` | Google Kubernetes Engine (GKE) (Ephemeral Head/Worker Ray Service + Pods) | [`ray_io.py`](./api/engines_ray_io.md) | Autoscaling Ray worker pods (`min_workers`..`max_workers`) + fractional `@ray.remote` tasks | Any CPU shape or GPU (`T4`, `L4`, `A100`, `A100_80GB`) | **~15–30 s** *(warm pool)* / **~60–90 s** *(new node)* | Fine-grained fractional GPU/CPU Ray task scheduling on a GKE cluster without Vertex AI `PersistentResource` provisioning wait times. |
 | **`ray`** | `ray_mode = "vertex"` *(default)* \| `"gke"` | Vertex AI Ray (`PersistentResource`) or Ray on GKE (`ray_mode = "gke"`) | [`ray_io.py`](./api/engines_ray_io.md) | Autoscaling Ray worker nodes/pods (`min_workers`..`max_workers`) + fractional `@ray.remote` tasks | CPU shapes or GPU (`T4`, `L4`, `A100`, `A100_80GB`) | **~20 s** *(warm cluster)* / **~5–8 min** *(ephemeral Vertex Ray)* | Large mixed-model panels and fractional GPU sharing (`num_gpus < 1.0`) across thousands of series cells. |
 | **`spark`** | `spark_mode = "serverless"` *(default)* \| `"cluster"` \| `"connect"` | Dataproc Serverless Batches, Dataproc GCE Cluster, or Spark Connect | [`spark_io.py`](./api/engines_spark_io.md) | Spark executors (`min_workers`..`max_workers`) + `groupby(ts_id).applyInPandas` | CPU shapes (`serverless`/`cluster`) or GPU (`L4` on `serverless`; `T4`/`L4`/`A100` on `cluster`) | **~45–75 s** *(Serverless)* / **~5 s** *(Connect)* | Massive horizontal per-series fan-out (10,000–1,000,000+ series) for `statistical` and `ml` families. |
 
 > [!TIP]
 > **Two Equivalent Ways to Select Ray on GKE**
-> Whether you think in terms of **infrastructure platform** (`runtime = "gke"`) or **distributed compute framework** (`runtime = "ray"`), `scale-forecasting` normalizes both declarations to the exact same execution path and content-addressed `run_id`:
+> Whether you organize around infrastructure (`runtime = "gke"`) or compute framework (`runtime = "ray"`), `scale-forecasting` normalizes both declarations to the exact same execution path and content-addressed `run_id`:
 > - `{"python_runtime": "gke", "compute": {"gke_mode": "ray"}}`
 > - `{"python_runtime": "ray", "compute": {"ray_mode": "gke"}}`
 
@@ -64,69 +58,71 @@ flowchart LR
 
 ## 2. Four-Level Concurrency & Zero-Idle Scaling Architecture
 
-To achieve the shortest wall-clock time with minimal idle cloud spend, `scale-forecasting` coordinates parallelism across **four hierarchical tiers**—from coarse DAG job isolation down to individual BLAS/OpenMP CPU threads:
+To keep wall-clock time short without paying for idle cloud nodes, `scale-forecasting` coordinates parallelism across **four hierarchical tiers** — from coarse Directed Acyclic Graph (DAG) family isolation down to per-slot native CPU threads.
 
 ```mermaid
-flowchart TB
-    subgraph T1["Tier 1: Family-Level Parallel DAG Jobs (dag.py)"]
-        direction LR
-        J_STAT["statistical Job<br/>(CPU Pool / Runtime)"]
-        J_ML["ml Job<br/>(CPU Pool / Runtime)"]
-        J_DL["deep_learning Job<br/>(GPU Pool / Runtime)"]
-        J_AML["automl Job<br/>(Vertex AI AutoML / Pipelines)"]
-        J_NAT["native Job<br/>(BigQuery SQL)"]
+flowchart TD
+    subgraph T1["Tier 1: Parallel Family DAG Jobs (dag.py)"]
+        J_CPU["statistical &amp; ml Jobs<br/>(Independent CPU Pools)"]
+        J_DL["deep_learning Job<br/>(GPU or CPU Pool)"]
+        J_MGD["automl &amp; native Jobs<br/>(Vertex AutoML · BigQuery SQL)"]
     end
 
-    subgraph T2["Tier 2: Multi-Pod / Multi-VM Sharding & Per-Model GPU Isolation (vertex_engine.py · gke_submit.py)"]
-        direction LR
-        P_LOCAL["Local Models (statistical / ml)<br/>Contiguous BQ Storage Read Shards<br/>ts_id IN [start_id, end_id] across N Pods/VMs"]
-        P_DL["Deep Learning / Global Models (workers: 1 -> K)<br/>1 Dedicated GPU Pod/VM per Model<br/>Independent Pod Exit & Node Scale-Down on GKE"]
+    subgraph T2["Tier 2: Multi-Pod / Multi-VM Sharding"]
+        P_LOCAL["Local Models (statistical / ml)<br/>Contiguous BQ Read Shards<br/>ts_id IN [start_id, end_id]"]
+        P_DL["Deep Learning / Global (1 -> K)<br/>1 Dedicated Pod/VM per Model<br/>Independent GKE Scale-Down"]
     end
 
-    subgraph T3["Tier 3: Intra-Pod / Intra-VM Slot Pool & LPT Scheduling (resources/planner.py)"]
-        direction LR
-        S_POOL["Profile-Driven Slot Concurrency<br/>slots_per_unit = min(cores, memory, device)<br/>ThreadPoolExecutor(max_workers = slots_per_unit)<br/>Longest-Processing-Time-First (order_chunks_lpt)"]
+    subgraph T3["Tier 3: Intra-Node Slot Pool &amp; LPT"]
+        S_POOL["Profile-Driven Slot Concurrency<br/>slots = min(cores, memory, device)<br/>Longest-Processing-Time-First (LPT)"]
     end
 
-    subgraph T4["Tier 4: Intra-Op Thread Pinning, Backtest & HPO Discipline (worker.py · hpo.py · backtest.py)"]
-        direction LR
-        I_THREADS["Strict Thread Pinning<br/>OMP / MKL / OPENBLAS / LightGBM / PyTorch<br/>pinned to slot.cores (zero vCPU thrashing)"]
-        I_BTHPO["Backtest & HPO Discipline<br/>Folds run sequentially per slot (1x memory)<br/>Fleetwide HPO pushes sample_size to BQ Read API"]
+    subgraph T4["Tier 4: Thread Pinning, Backtest &amp; HPO Discipline"]
+        I_THREADS["Strict Thread Pinning<br/>OMP / MKL / OPENBLAS / PyTorch<br/>pinned to slot.cores"]
+        I_BTHPO["Backtest &amp; HPO Discipline<br/>Sequential folds (1x RAM)<br/>Fleetwide HPO read pushdown"]
     end
 
     T1 --> T2 --> T3 --> T4
 ```
 
 ### Tier 1: Family-Level Parallel DAG Dispatch & Fit-for-Purpose Hardware (`dag.py`)
-`plan_dag(cfg)` partitions `cfg.models` by model family (`statistical`, `ml`, `deep_learning`, `automl`, `native`) and dispatches **one independent job per active family in parallel**:
-- **Zero Cross-Family Waiting:** Fast CPU families (`statistical`, `ml`) finish and tear down their CPU VMs, pods, or executors immediately—never sitting idle while `deep_learning` GPU models finish multi-epoch training.
+
+`plan_dag(cfg)` groups `cfg.models` by model family (`statistical`, `ml`, `deep_learning`, `automl`, `native`) and launches **one independent job per active family in parallel**:
+
+- **Zero Cross-Family Waiting:** Fast CPU families (`statistical`, `ml`) finish and tear down their VMs, pods, or executors immediately — never idling while `deep_learning` GPU models run multi-epoch training.
 - **Per-Family Hardware & Runtime Routing (`compute.families.<family>`):** Each family resolves its own `runtime`, `hardware` (`"cpu"` vs `"gpu"`), `gpu_type`, `machine_type`, and `workers` / `min_workers` / `max_workers`.
-- **Single-Cluster Shared GKE Mode:** When multiple families target `runtime = "gke"`, `shared_clusters.py` provisions a single shared GKE cluster (`sf-gke-<hash>`) once before parallel family dispatch, attaches dedicated per-family node pools (`np-statistical`, `np-ml`, `np-deep-learning` with GPUs), and tears the cluster down in a `try ... finally` block once all families complete.
+- **Single-Cluster Shared GKE Mode:** When multiple families target `runtime = "gke"`, `shared_clusters.py` creates one shared Google Kubernetes Engine (GKE) cluster (`sf-gke-<hash>`) before parallel dispatch, attaches dedicated per-family node pools (`np-statistical`, `np-ml`, `np-deep-learning`), and deletes the cluster in a `try ... finally` block once every family finishes.
 
 ### Tier 2: Pod/VM Distribution, Pushdown Sharding & Graceful Per-Model GPU Scale-Down
-Inside each family job, work is distributed across `workers` (pods on `gke` Indexed Jobs, VMs on `vertex` CustomJob, or tasks/executors on `ray` and `spark`):
-- **BigQuery Storage Read Pushdown Sharding (Local Models):** On `vertex` and `gke` (`gke_mode = "job"`), `build_worker_series_range` queries only distinct `ts_id` boundaries and pushes `ts_id >= start_id AND ts_id <= end_id` directly into the BigQuery Storage Read API `row_restriction`. Each pod or VM streams only its contiguous $1/N$ slice of series—eliminating redundant full-table network scans and cuts per-pod RAM by $N\times$.
-- **Automatic Per-Model GPU Pod/VM Expansion (`effective_worker_count`):** When `deep_learning` (or a global panel set) includes $K > 1$ models (e.g., `["tide", "tsmixer", "tft"]`) and `workers` is left at its default `1`, `effective_worker_count` automatically expands `workers` from `1` to $K$. Each worker rank (`idx % world_size == rank`) trains **one model** on the full panel with dedicated GPU memory.
-- **Graceful Per-Node Scale-Down on GKE (`_should_use_worker_barrier`):** On GKE Indexed Jobs (`source == "k8s_indexed_job"`) launched by the orchestrator (`manage_header = False`), pods do **not** block on a rank-0 barrier after writing their predictions to BigQuery. If `tide` (Pod 0) finishes in 2 minutes while `tft` (Pod 1) needs 9 minutes, Pod 0 exits `0` immediately at minute 2, releasing its GPU node so the GKE Cluster Autoscaler (`minNodeCount = 1`, `maxNodeCount = K`) can scale down completed GPU nodes while slower models finish.
+
+Inside each family job, work spreads across `workers` (pods on `gke` Indexed Jobs, VMs on `vertex` CustomJob, or tasks/executors on `ray` and `spark`):
+
+- **BigQuery Storage Read Pushdown Sharding (Local Models):** On `vertex` and `gke` (`gke_mode = "job"`), `build_worker_series_range` reads distinct `ts_id` boundaries and pushes `ts_id >= start_id AND ts_id <= end_id` directly into the BigQuery Storage Read API `row_restriction`. Each worker streams only its contiguous $1/N$ slice, cutting network traffic and per-worker RAM by $N\times$.
+- **Automatic Per-Model GPU Pod/VM Expansion (`effective_worker_count`):** When `deep_learning` (or a global panel set) includes $K > 1$ models (such as `["tide", "tsmixer", "tft"]`) and `workers` stays at `1`, `effective_worker_count` automatically expands `workers` to $K$. Each worker rank trains **one model** on the full panel with dedicated GPU memory.
+- **Graceful Per-Node Scale-Down on GKE (`_should_use_worker_barrier`):** On orchestrator-launched GKE Indexed Jobs (`manage_header = False`), pods exit immediately after writing predictions to BigQuery rather than blocking on a rank-0 barrier. If `tide` finishes at minute 2 while `tft` needs 9 minutes, Pod 0 exits `0` right away so the GKE Cluster Autoscaler can release its GPU node while slower models finish.
 
 ### Tier 3: Intra-Node Slot Concurrency & Longest-Processing-Time-First (`LPT`) Scheduling
-Within each pod or VM, `plan_vertex_pool` sizes the concurrent execution pool from historical telemetry (`forecast_metadata` via `profile.py`) or cold-start heuristics:
-- **Tri-Resource Slot Sizing (`resources/planner.py`):** Computes `slots_per_unit = min(cores_fit, memory_fit, device_fit)` after subtracting host OS/container overhead (`schedulable_cores`, `usable_memory_bytes`, `max_slot_memory_bytes`), bounding `ThreadPoolExecutor(max_workers=slots_per_unit)`.
-- **LPT Tail-Latency Elimination (`order_chunks_lpt`):** Series chunks are sorted in descending order of row count (`len(df)`) before submission to the thread pool, ensuring the longest histories start first and short series pack into the tail rather than causing single-thread stragglers at the end of a run.
+
+Within each pod or VM, `plan_vertex_pool` sizes the concurrent worker pool from measured telemetry (`forecast_metadata` via `profile.py`) or cold-start heuristics:
+
+- **Tri-Resource Slot Sizing (`resources/planner.py`):** Computes `slots_per_unit = min(cores_fit, memory_fit, device_fit)` after subtracting OS and container headroom, bounding `ThreadPoolExecutor(max_workers=slots_per_unit)`.
+- **Longest Processing Time (LPT) Tail-Latency Elimination (`order_chunks_lpt`):** Series chunks sort in descending order of row count (`len(df)`) before dispatch so the longest histories start first and short series pack into the tail instead of leaving a lone straggler thread running at the end.
 
 ### Tier 4: Intra-Op Thread Pinning, Backtesting & HPO Resource Discipline
-To prevent nested multi-threading and memory spikes inside worker slots:
-- **Deterministic BLAS / OpenMP / GBDT / PyTorch Thread Pinning (`intraop_env_vars`):** Before running cells, each worker pins `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS`, `LIGHTGBM_NUM_THREADS`, `XGBOOST_NTHREAD`, and PyTorch `torch.set_num_threads` to `slot.cores` (`1` for local per-series slots; `schedulable_cores` for global panel fits). This guarantees `slots_per_unit × slot.cores <= vCPUs` with zero CPU context-switch thrashing.
-- **Bounded Backtesting Memory (`backtest.py`):** Rolling or expanding cross-validation folds (`backtest.n_folds`) execute sequentially inside a cell's assigned slot, reusing pre-computed feature matrices and streaming out-of-fold (`backtest_oof`) rows in bounded batches so peak RAM stays at $1\times$ a single fold regardless of `n_folds`.
-- **Sample-Pushdown & Single-Threaded HPO (`hpo.py`):**
-  - When `hpo.strategy = "fleetwide"` (default when HPO is enabled), `tune_fleetwide_params` pushes `row_restriction` down to the BigQuery Storage Read API so only the `hpo.sample_size` subset of series is read over the network during tuning, and then broadcasts the winning `params_by_model` dictionary to all workers.
-  - Inside each tuning trial (`strategy = "fleetwide"` or `"per_series"`), Optuna / random / grid evaluation runs with `n_jobs = 1` per slot while parallelism happens *across* series slots—preventing nested `ThreadPool × Optuna` oversubscription.
+
+Two slot-level guardrails prevent nested thread oversubscription and memory spikes:
+
+- **Deterministic Native Thread Pinning (`intraop_env_vars`):** Before fitting cells, each worker pins `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS`, `LIGHTGBM_NUM_THREADS`, `XGBOOST_NTHREAD`, and PyTorch `torch.set_num_threads` to `slot.cores` (`1` for local per-series slots; `schedulable_cores` for global panel fits). That guarantees `slots_per_unit × slot.cores <= vCPUs` with zero CPU thrashing.
+- **Bounded Backtesting Memory (`backtest.py`):** Cross-validation folds (`backtest.n_folds`) execute sequentially inside a cell's slot, reusing precomputed feature matrices and streaming Out-of-Fold (`backtest_oof`) rows in bounded batches so peak RAM stays at $1\times$ a single fold regardless of `n_folds`.
+- **Sample-Pushdown & Single-Threaded Hyperparameter Optimization (HPO) (`hpo.py`):**
+  - Under `hpo.strategy = "fleetwide"` (default when HPO is enabled), `tune_fleetwide_params` pushes `row_restriction` to the BigQuery Storage Read API so only the `hpo.sample_size` tuning subset travels over the network, then broadcasts the winning `params_by_model` dictionary to all workers.
+  - Inside each tuning trial (`fleetwide` or `per_series`), Optuna runs with `n_jobs = 1` per slot while parallelism happens across series slots, avoiding nested `ThreadPool × Optuna` contention.
 
 ---
 
 ## 3. Compute Configuration Parameters (`compute` & `compute.families.<family>`)
 
-Every field below can be set at the top level (`cfg.compute.<field>`) as a run-wide default or overridden per family under `cfg.compute.families.<family>.<field>` (`statistical`, `ml`, `deep_learning`, `automl`):
+Every parameter in the table below can be set at the top level (`cfg.compute.<field>`) as a run-wide default or overridden per family under `cfg.compute.families.<family>.<field>` (`statistical`, `ml`, `deep_learning`, `automl`).
 
 | Field | Type & Allowed Values | Default | Applies To | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -150,10 +146,12 @@ Every field below can be set at the top level (`cfg.compute.<field>`) as a run-w
 ## 4. Per-Runtime Guide & Executable `RunConfig` Examples
 
 ### 4.1. Google Kubernetes Engine (`runtime = "gke"`)
-GKE is the most versatile runtime in `scale-forecasting`: a single GKE cluster can run every Python model family on fit-for-purpose CPU and GPU node pools using either **Kubernetes Indexed Jobs (`gke_mode = "job"`)** or **Ray on GKE (`gke_mode = "ray"`)**.
+
+Google Kubernetes Engine (GKE) is the most flexible runtime in `scale-forecasting`. A single cluster can run every Python model family on fit-for-purpose CPU and GPU node pools using either **Kubernetes Indexed Jobs (`gke_mode = "job"`)** or **Ray on GKE (`gke_mode = "ray"`)**.
 
 #### All-in-One Multi-Family GKE Run (Per-Family Node Pools + Per-Model GPU Scale-Down)
-When `python_runtime = "gke"` with multiple families, `scale-forecasting` provisions (or reuses) one cluster, creates dedicated CPU node pools for `statistical` and `ml` and an autoscaling GPU node pool (`minNodeCount = 1`, `maxNodeCount = K`) for `deep_learning`, auto-expands `deep_learning` from `workers = 1` to `2` pods (1 pod for `tide`, 1 pod for `tsmixer`), and scales down each GPU node as soon as its pod finishes:
+
+When `python_runtime = "gke"` spans multiple families, `scale-forecasting` creates (or reuses) one cluster with dedicated CPU pools for `statistical` and `ml` plus an autoscaling GPU pool for `deep_learning`. It automatically expands `deep_learning` from `workers = 1` to `2` pods (one for `tide`, one for `tsmixer`) and lets each GPU node scale down the moment its pod finishes:
 
 ```json
 {
@@ -334,9 +332,11 @@ Models in the `native` family (`arima_plus`, `timesfm`) always execute directly 
 ```
 
 ### 4.7. Gemini Enterprise / Vertex AI AutoML (`runtime = "vertex_automl"`, `automl_mode = "tabular_workflow" | "training_job"`)
+
 Models in the `automl` family (`vertex_l2l`, `vertex_tide`, `vertex_tft`, `vertex_seq2seq`) execute on `runtime = "vertex_automl"` via [`automl_engine.py`](./api/engines_automl_engine.md):
-- **`automl_mode = "tabular_workflow"` *(default)*:** Compiles and submits a glass-box Kubeflow Pipelines v2 DAG (`google-cloud-pipeline-components`) to Vertex AI Pipelines under `{artifact_root}/{run_id}/tabular_workflow/{model_type}`, stamps `stage_1_tuning_result_artifact_uri` (`forecast_metadata.model_artifact`) and `vertex_model_resource_name` (`forecast_metadata.best_params`) into BigQuery so future runs can warm-start (`reuse_tuning_from_run_id`), and runs `BatchPredictionJob(generate_explanation=True)` to populate both Tier-1 (`fit_diagnostics["feature_attributions"]`) and Tier-2 (`forecast_predictions.explanations`) feature attributions.
-- **`automl_mode = "training_job"`:** Uses the classic managed `aiplatform.AutoMLForecastingTrainingJob` API for single-call black-box AutoML training and batch prediction.
+
+- **`automl_mode = "tabular_workflow"` *(default)*:** Compiles and submits a transparent Kubeflow Pipelines (KFP) v2 Directed Acyclic Graph (DAG) (`google-cloud-pipeline-components`) to Vertex AI Pipelines under `{artifact_root}/{run_id}/tabular_workflow/{model_type}`. It records `stage_1_tuning_result_artifact_uri` (`forecast_metadata.model_artifact`) and `vertex_model_resource_name` (`forecast_metadata.best_params`) in BigQuery so later runs can warm-start (`reuse_tuning_from_run_id`), and runs `BatchPredictionJob(generate_explanation=True)` to populate both Tier-1 and Tier-2 feature attributions.
+- **`automl_mode = "training_job"`:** Uses the classic managed `aiplatform.AutoMLForecastingTrainingJob` API for single-call AutoML training and batch prediction.
 
 ```json
 {

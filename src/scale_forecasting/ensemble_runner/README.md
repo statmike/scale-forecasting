@@ -1,6 +1,6 @@
 # `ensemble_runner` (`src/scale_forecasting/ensemble_runner/`)
 
-BigQuery-backed ensemble execution, microbatch drain, and cross-run ensembling — thin facade.
+This subpackage executes BigQuery-backed ensembling over base-model predictions already stored in the registry. It supports full barrier blends, incremental microbatch draining as model families finish, post-run re-ensembling, and cross-run ensembling across separate `run_id`s.
 
 ```mermaid
 flowchart TD
@@ -16,9 +16,11 @@ flowchart TD
 
 ## Modules in This Subpackage
 
+These four modules separate BigQuery Out-of-Fold (OOF) SQL queries from per-batch stacking and cross-run merging:
+
 | File | Role |
 | :--- | :--- |
-| [`__init__.py`](./__init__.py) | BigQuery-backed ensemble execution, microbatch drain, and cross-run ensembling — thin facade. |
-| [`batch.py`](./batch.py) | Core per-batch ensemble calculation, stacking, scoring, calibration, and write loop. |
-| [`cross_run.py`](./cross_run.py) | Cross-run config merging, synthetic run creation, and CLI entrypoint. |
-| [`queries.py`](./queries.py) | BigQuery OOF/prediction read SQL, ready-series query, and cross-run copy SQL. |
+| [`__init__.py`](./__init__.py) | Public facade exposing barrier/microbatch ensemble execution, re-ensembling, and cross-run blending. |
+| [`batch.py`](./batch.py) | Runs per-batch ensemble calculation, learned stacking, 21-metric scoring, interval calibration, and registry writes. |
+| [`cross_run.py`](./cross_run.py) | Merges configurations across runs, creates synthetic ensemble `run_id` headers, and serves the CLI entrypoint. |
+| [`queries.py`](./queries.py) | Renders BigQuery SQL for reading OOF and future predictions, polling ready series, and copying cross-run cells. |

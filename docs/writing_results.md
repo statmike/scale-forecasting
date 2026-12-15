@@ -1,23 +1,25 @@
 # Writing results — one write path, both table formats
 
-A run produces a lot of rows — per-cell metrics, forecast values, out-of-fold truth, per-job
-telemetry — from many workers at once. This doc explains **how** those rows land in BigQuery and,
-more importantly, **why the write path is the way it is**: a single, deliberately-custom orchestration
-over the BigQuery **Storage Write API**. For the *tables* themselves (every column, every view) see
-[output_schemas.md](./output_schemas.md); this is the reader's companion to
-[reading_source_data.md](./reading_source_data.md).
+A large forecasting run generates millions of rows — per-cell metrics, horizon forecasts, Out-of-Fold (OOF) backtest actuals, and job telemetry — across dozens of parallel workers. This guide explains **how** those rows reach BigQuery and **why** every engine funnels through one deliberately engineered **BigQuery Storage Write API** path.
+
+For the exact columns of every table and view, see [output_schemas.md](./output_schemas.md). For the companion read path, see [reading_source_data.md](./reading_source_data.md).
+
+The diagram below traces results from every worker and driver through `write_cells` into the registry tables and analytical views.
 
 ```mermaid
 flowchart TD
-    subgraph Writers["1. Engine Workers & Drivers"]
+    subgraph Writers["1. Engine Workers &amp; Drivers"]
         direction TB
-        W_PY["Python Engine Workers<br/>Spark Executor (make_group_runner) · Ray Task (make_chunk_runner) · Vertex / GCE / GKE Worker (vertex_engine)"]
-        W_DRV["Managed & Ensemble Drivers<br/>Vertex AutoML Driver (automl_engine) · BigQuery-Native Driver (bigquery_engine) · Ensembler (ensemble_run)"]
+        W_PY["Python Engine Workers<br/>Spark Executor · Ray Task ·<br/>Vertex / GCE / GKE Worker"]
+        W_DRV["Managed &amp; Ensemble Drivers<br/>Vertex AutoML · BigQuery-Native ·<br/>Ensembler (ensemble_run)"]
         W_PY --> W_DRV
     end
-    Cells["2. Unified Result Writer (registry.cells.write_cells)<br/>Batch of CellResult -> Proto-Encoded Default Stream"]
-    Tables["3. BigQuery Registry Tables (Storage Write API + Backoff)<br/>forecast_metadata · forecast_predictions · backtest_oof"]
-    Views["4. Eleven Analytical SQL Views (QUALIFY ROW_NUMBER() = 1 Dedupe-on-Read)<br/>v_model_leaderboard · v_model_leaderboard_comparable · v_backtest_coverage · v_run_summary · v_run_jobs<br/>v_fva_waterfall · v_horizon_decay · v_bias_and_exceptions · v_anomalies · v_feature_attributions · v_executive_sop_summary"]
+
+    Cells["2. Unified Result Writer<br/>registry.cells.write_cells<br/>(CellResult batch -> Proto Default Stream)"]
+
+    Tables["3. BigQuery Registry Tables<br/>Storage Write API + Backoff<br/>forecast_metadata · forecast_predictions ·<br/>backtest_oof"]
+
+    Views["4. 11 Analytical SQL Views<br/>QUALIFY ROW_NUMBER() = 1 Dedupe-on-Read<br/>5 Core Operational + 6 Diagnostic &amp; S&amp;OP Views"]
 
     Writers --> Cells --> Tables --> Views
 ```
@@ -26,75 +28,52 @@ flowchart TD
 
 ## The headline: one write path for both table formats
 
-The BigQuery **Storage Write API** writes **both** native BigQuery tables **and** BigQuery-managed
-Apache Iceberg tables — through the same client, the same proto-encoded append, the same code. So the
-system has exactly **one** result-write path, and it does not care which format the destination is.
-There is **no** separate Iceberg-output writer to build or maintain, now or later.
+The BigQuery **Storage Write API** appends rows to **both** native BigQuery tables **and** BigQuery-managed Apache Iceberg tables through the exact same client and protobuf stream. That gives `scale-forecasting` a single result writer with no separate Iceberg output path to maintain.
 
-(As it happens, the five run-collection tables are themselves always **native** BigQuery — a reseed is
-a clean truncate, and `raw_config`/`quantiles`/`best_params`/`explanations` are the real `JSON` type; see
-[output_schemas.md](./output_schemas.md). The point stands regardless: were a destination Iceberg, the
-same Storage Write API path would write it unchanged.)
+The five registry tables themselves are always **native** BigQuery tables so fields such as `raw_config`, `quantiles`, `best_params`, and `explanations` use the native `JSON` column type and reseeds stay a clean truncate (see [output_schemas.md](./output_schemas.md)). Even if a downstream table uses Iceberg, the same Storage Write API code writes to it unchanged.
 
 ---
 
 ## How results are written
 
-Every engine — Spark, Ray, Vertex `CustomJob`, GCE Single-VM, GKE, Vertex AI AutoML (`vertex_automl`), and the BigQuery-native family — funnels its results through the **same**
-writer, `registry.cells.write_cells`:
+Every runtime — Spark, Ray, Vertex AI `CustomJob`, Compute Engine (GCE) Single-VM, Google Kubernetes Engine (GKE), Vertex AI AutoML (`vertex_automl`), and BigQuery-native — routes output through one helper, `registry.cells.write_cells`:
 
-- **Workers return data, not RPCs.** A cell returns a `CellResult`; the engine hands a batch of them
-  to `write_cells`, which proto-encodes the rows and appends them via the Storage Write API's default
-  stream. Throughput is bounded by **compute** (how many workers are running), not by a tracking
-  server's request rate.
-- **Executor-side, in bulk, once per partition.** The Spark group-runner, Ray chunk-runner, and Vertex/GCE worker runner
-  all call `write_cells` from the **worker**, streaming each bucket/chunk's rows directly to BigQuery.
-  Results never round-trip through the driver, so the write scales with the fan-out.
-- **Streaming, not row inserts, not load jobs.** The default-stream Storage Write API is a
-  high-throughput streaming append — not `INSERT` statements (which don't scale to millions of rows)
-  and not per-write load jobs (which are quota-limited per table per day).
-- **The BigQuery-native family reuses the same encoder.** `arima_plus` (`ARIMA_PLUS` / `ARIMA_PLUS_XREG`) and `timesfm`
-  compute inside BigQuery, but their metrics and predictions are written through the *same*
-  `write_cells` proto path as the Python cells — one write path across all runtimes.
+- **Workers stream batches, not per-row RPCs:** Each fitted cell returns a `CellResult` in memory. The worker hands a batch of cells to `write_cells`, which protobuf-encodes the rows and streams them to the Storage Write API default stream — so write throughput scales with compute rather than a central tracking server's request rate.
+- **Executor-side bulk writes per partition:** Spark group-runners, Ray chunk-runners, and Vertex/GCE/GKE workers each call `write_cells` directly from the worker process. Predictions never collect back through a single driver bottleneck.
+- **Streaming appends, not `INSERT` or load jobs:** The default-stream Storage Write API avoids both slow row-by-row `INSERT` statements and BigQuery's daily per-table load-job quota.
+- **BigQuery-native models use the same encoder:** Even though `arima_plus` and `timesfm` train and forecast inside BigQuery, their metrics and predictions pass through `write_cells` so every engine shares one schema and write contract.
 
 ---
 
 ## Idempotency: append-only + dedupe-on-read
 
-Writes are **append-only**, and the analyst views **dedupe on read**. Every view collapses duplicate
-rows to the latest one per logical key (`QUALIFY ROW_NUMBER() OVER (PARTITION BY … ORDER BY created_at
-DESC) = 1`), and the leaderboard roll-up dedupes to cell grain *before* it aggregates. So:
+Writes are strictly **append-only**, and all 11 analytical views **deduplicate on read**. Each view keeps only the latest row per logical key (`QUALIFY ROW_NUMBER() OVER (PARTITION BY ... ORDER BY created_at DESC) = 1`), and leaderboard rollups deduplicate at cell grain before aggregating.
 
-- A retried worker task that re-appends its cells doesn't corrupt anything — the views collapse the
-  duplicates.
-- A `--force` re-run of the same `run_id` re-appends rows; again, the views return one row per cell.
+This design keeps both task retries and explicit re-runs safe:
 
-Dedupe-on-read is the **permanent** correctness guarantee, not a stopgap. Exactly-once streaming
-would remove *task-retry* duplicates, but it can't remove *run-level* `--force` re-run duplicates —
-those are two legitimate writes under one `run_id` — so the view-side dedupe is required regardless.
-The tables cluster by `run_id`, so the dedupe predicate pushes down per run and stays cheap.
+- A retried worker task that re-appends its cells never corrupts metrics because the views collapse duplicate rows automatically.
+- A `--force` re-run under the same `run_id` appends fresh rows cleanly, and every view returns the latest row per cell.
+
+Dedupe-on-read is a **permanent** architectural guarantee rather than a workaround. Exactly-once streaming would eliminate worker-retry duplicates, but it cannot reconcile two intentional `--force` runs sharing one `run_id` — so view-side deduplication is necessary either way. Because the tables cluster by `run_id`, per-run deduplication prunes tightly and stays inexpensive.
 
 ---
 
 ## Why not the framework-native sinks
 
-The obvious "simpler" alternatives each **regress** at this system's scale, which is why the custom
-orchestration is kept deliberately:
+Built-in Spark and Ray BigQuery connectors look simpler at small scale, but each hits a hard scaling or maintenance limit. The table below explains why `scale-forecasting` keeps its unified Storage Write API path instead.
 
-| Alternative | Why it regresses |
-|-------------|------------------|
-| Ray `Dataset.write_bigquery` | Its BigQuery sink writes via **load jobs** — capped per table per day — so a wide fan-out of many small writes exhausts the quota. The Storage Write API has no such cap. |
-| Ray `Dataset.write_iceberg` | On the pinned Ray version it's alpha/append-only — no better than what the Storage Write API already gives, with a second dependency and code path. |
-| Spark `df.writeStream.format("bigquery")` | Structured-streaming output would force a driver-side collect of the results frame, undoing the executor-side, per-partition write that makes the current path scale. |
+| Alternative | Why it regresses at scale |
+| :--- | :--- |
+| Ray `Dataset.write_bigquery` | Writes through BigQuery **load jobs**, which hit daily per-table job quotas under wide task fan-out. The Storage Write API has no load-job quota cap. |
+| Ray `Dataset.write_iceberg` | Experimental/append-only on the pinned Ray version, adding a second dependency and code path without beating the Storage Write API. |
+| Spark `df.writeStream.format("bigquery")` | Forces driver-side collection or structured-streaming checkpoint management, undoing simple executor-side per-partition writes. |
 
-All three would also add a **second, format- or framework-specific** write path — precisely the thing
-the single Storage-Write-API path avoids.
+Every alternative would also introduce a second framework- or format-specific sink, breaking the single-writer contract shared across all 7 runtimes.
 
 ---
 
 ## See also
 
-- [output_schemas.md](./output_schemas.md) — the tables and views these writes populate, column by
-  column.
-- [reading_source_data.md](./reading_source_data.md) — the read companion (Storage Read API + Arrow).
-- [architecture.md](./architecture.md) — where `write_cells` sits in the engine call tree (Layer 6).
+- [output_schemas.md](./output_schemas.md) — column-by-column reference for all 5 registry tables and 11 analytical SQL views.
+- [reading_source_data.md](./reading_source_data.md) — the companion read path (BigQuery Storage Read API + Apache Arrow).
+- [architecture.md](./architecture.md) — where `write_cells` fits in the overall execution pipeline.

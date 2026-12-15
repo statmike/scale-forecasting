@@ -1,6 +1,6 @@
 # `ensembler` (`src/scale_forecasting/ensembler/`)
 
-Pure ensemble model selection, weighted/learned stacking, OOF blending, and calibration.
+This subpackage implements pure-offline mathematical forecast combination with zero cloud dependencies. It aligns Out-of-Fold (OOF) predictions across base models, fits calculated or learned stacking weights, and calibrates post-blend prediction intervals.
 
 ```mermaid
 flowchart TD
@@ -18,10 +18,12 @@ flowchart TD
 
 ## Modules in This Subpackage
 
+These five files separate model ranking and weight fitting from OOF/future blending and post-blend calibration:
+
 | File | Role |
 | :--- | :--- |
-| [`__init__.py`](./__init__.py) | Pure ensemble model selection, weighted/learned stacking, OOF blending, and calibration. |
-| [`blend.py`](./blend.py) | OOF and future-forecast blending across calculated and learned ensemble strategies. |
-| [`calibration.py`](./calibration.py) | Ensemble OOF empirical bounds and post-blend prediction calibration & rounding. |
-| [`selection.py`](./selection.py) | Model simplicity ranking, variant pruning, inverse-error weights, and similarity smoothing. |
-| [`stacking.py`](./stacking.py) | OOF pivoting, NNLS / Ridge / XGBoost meta-learners, and calculated forecast combination. |
+| [`__init__.py`](./__init__.py) | Public facade exporting pure mathematical blending, stacking, selection, and calibration helpers. |
+| [`blend.py`](./blend.py) | Combines OOF and horizon forecasts across calculated (`mean`, `median`, `inverse_error`) and learned strategies. |
+| [`calibration.py`](./calibration.py) | Computes empirical OOF error bounds and applies post-blend interval calibration and rounding. |
+| [`selection.py`](./selection.py) | Ranks model simplicity, prunes redundant variants, computes inverse-error weights, and applies similarity smoothing. |
+| [`stacking.py`](./stacking.py) | Pivots OOF matrices and fits Non-Negative Least Squares (NNLS), Ridge, and XGBoost meta-learners. |

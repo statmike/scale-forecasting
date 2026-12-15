@@ -1,27 +1,19 @@
 # Output schemas — the registry tables
 
-Every run writes to the same **registry tables** plus a backtest table, and reads back through
-eleven curated views. Every table, view, and column carries a structured BigQuery `OPTIONS(description='...')` from [`src/scale_forecasting/registry/metadata.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/registry/metadata.py) (and `Registry().init()` / `sync_existing_descriptions` automatically backfills missing descriptions onto pre-existing registries created by earlier releases). This page documents the layout of each — what every column collects and how the
-tiers link — so you can query the results directly in SQL, through Looker, or conversationally via the stateful BigQuery Registry `DataAgent` (`Registry.ask()`).
+Every forecast run writes into the same **5 BigQuery registry tables** and exposes its results through **11 analytical SQL views**. Every table, view, and column carries a structured BigQuery `OPTIONS(description='...')` from [`src/scale_forecasting/registry/metadata.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/registry/metadata.py), and `Registry().init()` automatically backfills descriptions onto older registries.
 
-Two facts hold for all of them:
+This guide explains what each table stores, how the tiers join together, and which view answers each operational or Sales and Operations Planning (S&OP) question — whether you query in SQL, visualize in Looker, or chat with the stateful BigQuery Registry `DataAgent` (`Registry.ask()`).
 
-- **Always native BigQuery.** The five run-collection tables are native (never Iceberg), so
-  `raw_config` / `job_telemetry` / `quantiles` / `best_params` / `fit_diagnostics` / `explanations` are the real `JSON` column type and a
-  reseed is a clean `WRITE_TRUNCATE`. (The *input* table is the one that ships in both Iceberg and
-  native — see [configuration_reference.md](./configuration_reference.md).)
-- **Written via the Storage Write API.** Engines return data, not RPCs; results are streamed into
-  these tables in bulk through the BigQuery **Storage Write API** for high-speed updates, so
-  throughput is bounded by compute, not a tracking server's QPS. Writes are **append-only**, and the
-  views **dedupe on read** (idempotency) — re-running the same `run_id` never corrupts a table,
-  it just appends rows the views collapse back to one.
+Two storage choices hold across every table:
 
-The schema below is rendered from a single source of truth,
-[`src/scale_forecasting/registry/ddl.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/registry/ddl.py); the views from
-[`src/scale_forecasting/registry/views.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/registry/views.py).
-`registry.tables.ensure_tables` / `ensure_views` execute exactly what those render.
+- **Always native BigQuery:** The five registry tables are always native (never Apache Iceberg), so `raw_config`, `job_telemetry`, `quantiles`, `best_params`, `fit_diagnostics`, and `explanations` use BigQuery's native `JSON` type and reseeds stay a clean `WRITE_TRUNCATE`. (Only the *source* table ships in both Iceberg and native formats — see [configuration_reference.md](./configuration_reference.md).)
+- **Streamed via the Storage Write API:** Workers stream batches directly through the BigQuery **Storage Write API** instead of making per-row calls to a tracking server, so throughput scales with compute rather than Queries Per Second (QPS). Writes are **append-only**, and all 11 views **deduplicate on read** so retries or `--force` re-runs never corrupt a table.
+
+Every schema below comes from one source of truth: [`src/scale_forecasting/registry/ddl.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/registry/ddl.py) for tables and [`src/scale_forecasting/registry/views.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/registry/views.py) for views. `registry.tables.ensure_tables` and `ensure_views` execute that exact Data Definition Language (DDL).
 
 ## How the tiers link
+
+The diagram below shows how the 5 registry tables feed the 11 analytical SQL views and the opt-in Knowledge Catalog and `DataAgent` layer.
 
 ```mermaid
 flowchart TD
@@ -36,11 +28,11 @@ flowchart TD
     end
 
     subgraph Views["2. 11 Always-On Views ($0 Storage)"]
-        V5["5 Core Operational & Leaderboard Views<br/>v_run_summary · v_run_jobs · v_model_leaderboard<br/>v_model_leaderboard_comparable · v_backtest_coverage"]
-        V6["6 Diagnostic & Executive S&OP Views<br/>v_fva_waterfall · v_horizon_decay · v_bias_and_exceptions<br/>v_anomalies · v_feature_attributions · v_executive_sop_summary"]
+        V5["5 Core Operational &amp; Leaderboard Views<br/>v_run_summary · v_run_jobs<br/>v_model_leaderboard · comparable<br/>v_backtest_coverage"]
+        V6["6 Diagnostic &amp; Executive S&amp;OP Views<br/>v_fva_waterfall · v_horizon_decay<br/>v_bias_and_exceptions · v_anomalies<br/>v_feature_attributions · v_executive_sop_summary"]
     end
 
-    subgraph Semantic["3. Opt-In Knowledge Catalog & DataAgent"]
+    subgraph Semantic["3. Opt-In Knowledge Catalog &amp; DataAgent"]
         KC["Knowledge Catalog Governance<br/>44 Glossary Terms · DataProfile Scans<br/>32 Golden SQL · Strict Allowlist"]
         DA["Stateful BigQuery DataAgent<br/>sf-registry-{dataset}<br/>Studio · ask() · CLI · MCP"]
         KC --> DA
@@ -64,8 +56,7 @@ Everything joins on **`run_id`** (the config digest — see
 
 ## `run_registry` — one row per run
 
-The config *is* the experiment record. This tier stores the whole config verbatim plus how the run
-went. Partitioned by `DATE(created_at)`, clustered by `run_id`.
+The configuration *is* the experiment record. `run_registry` stores the validated `RunConfig` verbatim alongside run status and high-level telemetry, partitioned by `DATE(created_at)` and clustered by `run_id`. The table below lists every column.
 
 | Column | Type | Collects |
 |--------|------|----------|
@@ -88,11 +79,9 @@ went. Partitioned by `DATE(created_at)`, clustered by `run_id`.
 
 ## `run_jobs` — one row per family job
 
-A run resolves into one job per model family (`statistical` / `ml` / `deep_learning` / `automl` / `native`),
-plus the downstream `ensemble` node — each launched in parallel under the shared `run_id`. This tier
-records what each of those jobs actually ran on and how it fared, so a run's DAG is queryable as
-executed. A `--force` re-run appends a higher-`attempt` job under the same `(run_id, family)`.
-Partitioned by `DATE(created_at)`, clustered by `run_id, family`.
+Every run resolves into one parallel job per active model family (`statistical`, `ml`, `deep_learning`, `automl`, `native`) plus the downstream `ensemble` node under one shared `run_id`. `run_jobs` records what each job ran on and how it finished so a run's Directed Acyclic Graph (DAG) is directly queryable in SQL.
+
+A `--force` re-run appends a higher `attempt` row under the same `(run_id, family)`. The table is partitioned by `DATE(created_at)` and clustered by `run_id, family`; its columns are listed below.
 
 | Column | Type | Collects |
 |--------|------|----------|
@@ -110,12 +99,11 @@ Partitioned by `DATE(created_at)`, clustered by `run_id, family`.
 | `started_at`, `ended_at` | `TIMESTAMP` | The job's wall-clock bracket: `started_at` is stamped when the launcher writes the row and starts the job, `ended_at` by `lifecycle.run_job` at exit. Every term of `v_run_summary`'s time ledger is measured on this bracket. |
 | `runtime_seconds` | `FLOAT64` | The launcher's wall around this job, submit → terminal, cluster stand-up included (`lifecycle.run_job`'s monotonic clock). It differs from the bracket only by the row-write latency. |
 | `failure_reason` | `STRING` | Why a `FAILED` row failed, as a token: `CAPACITY_EXHAUSTED` when a family ran out of regions to try ([capacity](./quota_and_scale.md)), `JOB_ID_TAKEN` when the platform already held the job id, `LAUNCHER_EXCEPTION` for anything else that raised — with its type and message under `job_telemetry.$.failure`. NULL on a job that ended well. |
-| `job_telemetry` | `JSON` | Per-job overlay: the family's own `capacity` region walk, the platform handle (`vertex_custom_job` / `gce_instance` / `gke_job`), `platform` (`provision_s` / `execute_s` / `total_wall_s` — the platform's own provision→execute split of the job, from one probe read once it is terminal; Dataproc Serverless and Vertex `CustomJob` families today), `cells`, `settle`, `retry`, `cancel`, `failure`, and — for a GPU family — `device_use`, the verdict on whether the accelerator did anything ([below](#was-the-accelerator-you-paid-for-actually-used)). The platform's DCU and cluster-shape figures are *not* here; they land on the header. Unpacked by `v_run_jobs`. |
+| `job_telemetry` | `JSON` | Per-job overlay: the family's own `capacity` region walk, the platform handle (`vertex_custom_job` / `gce_instance` / `gke_job`), `platform` (`provision_s` / `execute_s` / `total_wall_s` — the platform's own provision→execute split of the job, from one probe read once it is terminal; Dataproc Serverless and Vertex `CustomJob` families today), `cells`, `settle`, `retry`, `cancel`, `failure`, and — for a GPU family — `device_use`, the verdict on whether the accelerator did anything ([below](#was-the-accelerator-you-paid-for-actually-used)). The platform's Data Compute Unit (DCU) and cluster-shape figures are *not* here; they land on the header. Unpacked by `v_run_jobs`. |
 
 ## `forecast_metadata` — one row per (run, series, model) cell
 
-The metrics tier: how each model did on each series, and where its persisted artifact lives.
-Partitioned by `DATE(created_at)`, clustered by `run_id, model_type`.
+`forecast_metadata` holds the metrics tier: every accuracy score, timing probe, calibration decision, and model artifact pointer for each `(ts_id, model_type)` cell. It is partitioned by `DATE(created_at)` and clustered by `run_id, model_type`; the table below lists every column.
 
 | Column | Type | Collects |
 |--------|------|----------|
@@ -128,19 +116,19 @@ Partitioned by `DATE(created_at)`, clustered by `run_id, model_type`.
 | `fold_id` | `INT64` | NULL for the final (full-fit) row; set for a backtest fold's metrics. |
 | `mae`, `rmse`, `mse`, `mape`, `smape`, `wape`, `mase`, `rmsse`, `bias`, `coverage`, `pinball`, `mase_seasonal`, `maape`, `interval_score`, `interval_width`, `ope`, `rmsle`, `msse`, `msis`, `r2`, `cv` | `FLOAT64` | The metric panel — every metric, every run, so choosing a different `decision_metric` never means re-running. Populated only when a backtest produced out-of-fold predictions to score; otherwise NULL. Definitions in [metrics_reference.md](./metrics_reference.md) and [configuration_reference.md](./configuration_reference.md#decision_metric). **These twenty-one are what ships, not the schema's limit:** the column list is generated from the metric registry, so a deployment that adds a metric file gets its column here and the `ADD COLUMN IF NOT EXISTS` to back-fill it — see [adding_a_metric.md](./adding_a_metric.md). |
 | `fit_seconds` | `FLOAT64` | Wall-clock to fit this cell (per-cell fit time — surfaces the straggler cells). |
-| `best_params` | `JSON` | Winning hyperparameters when HPO ran (else NULL). |
-| `model_artifact` | `STRING` | GCS ObjectRef to the persisted model (`persist_models=true`), else NULL. `no_artifact_rate=1.0` in the leaderboard = no cell produced an artifact. |
+| `best_params` | `JSON` | Winning hyperparameters when Hyperparameter Optimization (HPO) ran (else NULL). |
+| `model_artifact` | `STRING` | Cloud Storage ObjectRef to the persisted model (`persist_models=true`), else NULL. `no_artifact_rate=1.0` in the leaderboard = no cell produced an artifact. |
 | `created_at` | `TIMESTAMP` | When the row was written. |
 | `worker_id` | `STRING` | `hostname:pid` of the worker that ran the cell — the trace's lane. |
 | `cell_started_at`, `cell_ended_at` | `TIMESTAMP` | The cell's wall-clock bracket (Gantt/waterfall). |
 | `cpu_seconds` | `FLOAT64` | CPU time the fit consumed, summed across threads. With `fit_seconds` this gives `effective_cores` — how much parallelism the library actually used. |
-| `process_rss_bytes` | `INT64` | The worker process's **absolute** memory high-water while the cell ran — not the cell's increment. This is the number that sizes an executor slot. |
+| `process_rss_bytes` | `INT64` | The worker process's **absolute** Resident Set Size (RSS) memory high-water while the cell ran — not the cell's increment. This is the number that sizes an executor slot. |
 | `peak_gpu_bytes` | `INT64` | Peak device bytes allocated, never zero. **NULL is ambiguous on its own** — it covers no tensor library, a CPU-only build, no device, and `measure="off"` alike. Read it beside `device_used`, which says which. |
 | `intraop_threads` | `INT64` | The native-thread cap in force (`OMP_NUM_THREADS`). Without it `cpu_seconds / fit_seconds` is uninterpretable — under a cap the ratio just reports the cap back. |
 | `n_obs` | `INT64` | Rows fed to the fit — the data signature a later run matches against. |
 | `device_requested` | `STRING` | What the cell was *told* to use: `auto` / `cpu` / `gpu`. Set from the job's provisioned hardware and the family's `hardware`, not from config intent. |
 | `device_available` | `STRING` | What the worker could actually *see*: `cuda` / `cpu` / `unknown`. `unknown` means no tensor library was importable, so nobody asked — a different fact from "there is no card". |
-| `device_used` | `STRING` | Where the fitted weights actually *landed*, read off a parameter tensor: `cuda` / `cpu`. NULL means the model has no device concept (everything but NeuralProphet). |
+| `device_used` | `STRING` | Where the fitted weights actually *landed*, read off a parameter tensor: `cuda` / `cpu`. NULL means the model has no GPU device concept (non-PyTorch CPU models). |
 | `device_name` | `STRING` | The visible device, e.g. `Tesla T4`. NULL when none is. |
 | `cell_status` | `STRING` | How the *cell* went: `ok` or `error`. |
 | `error_class` | `STRING` | Which kind of failure it was, from a fixed vocabulary you can `GROUP BY` (see below). NULL on an `ok` cell. |
@@ -160,32 +148,22 @@ Partitioned by `DATE(created_at)`, clustered by `run_id, model_type`.
 
 ### Why a cell failed, in a word you can group by
 
-A run of a million cells does not fail; some fraction of it does, and the only useful question is
-*of what*. Three thousand rows of `error_detail` will not answer that — every message is phrased by
-whatever library raised it, so counting them counts wording. `error_class` is the same failure
-reduced to one token from a fixed list, which is what makes `GROUP BY error_class` a report:
+At enterprise scale, individual cells fail for different reasons, and raw `error_detail` strings vary by library so grouping by message text only counts phrasing. `error_class` maps every failure to a fixed vocabulary so `GROUP BY error_class` produces an actionable triage report. The table below lists each token and its owner.
 
 | `error_class` | What it means | Whose problem it is |
-|---------------|---------------|---------------------|
-| `OOM` | The worker ran out of memory. | Sizing — a bigger slot or fewer cells per slot. |
-| `CAPACITY` | The platform had no room: quota, stockout, a preflight refusal. | Capacity — retry elsewhere or later. |
-| `TRANSIENT_INFRA` | A 5xx, a reset connection, a deadline. | Nobody's — the same cell would likely succeed on a retry. |
-| `SHORT_HISTORY` | The series did not have enough observations. | **Ours.** A series short enough to defeat a model should have been detected before the fit, not during it. |
-| `CONFIG_REPAIRABLE` | The config asked for something that does not exist, e.g. an unregistered model name. | The config — and it is fixable without touching data or code. |
-| `BAD_DATA` | Duplicate timestamps, a gap, a NaN, a value off the declared frequency. | The source table. |
-| `MODEL_ERROR` | The fit itself failed: no convergence, a singular matrix. | The model/series pairing. |
+| :--- | :--- | :--- |
+| `OOM` | The worker ran Out of Memory (OOM). | Sizing — a bigger slot or fewer cells per slot. |
+| `CAPACITY` | The platform had no room: quota, stockout, or a preflight refusal. | Capacity — retry elsewhere or later. |
+| `TRANSIENT_INFRA` | A 5xx, a reset connection, or a deadline. | Nobody's — the same cell will likely succeed on a retry. |
+| `SHORT_HISTORY` | The series did not have enough observations. | **Ours.** A series short enough to defeat a model should be detected before the fit, not during it. |
+| `CONFIG_REPAIRABLE` | The config asked for something that does not exist, e.g. an unregistered model name. | The config — fixable without touching data or code. |
+| `BAD_DATA` | Duplicate timestamps, a gap, a NaN, or a value off the declared frequency. | The source table. |
+| `MODEL_ERROR` | The fit itself failed: non-convergence or a singular matrix. | The model/series pairing. |
 | `UNKNOWN` | Nothing in the table matched. | Read `error_detail`. |
 
-`UNKNOWN` is a real answer rather than a gap in the table. A classifier that guesses is worse than
-one that admits it does not know: a wrong token sends the reader to the wrong fix, and an honest
-`UNKNOWN` with the text beside it sends them to the message. If a class of failure keeps arriving as
-`UNKNOWN`, that is the signal to add a row — not to widen an existing one.
+`UNKNOWN` is intentional rather than a gap. Guessing the wrong category sends you toward the wrong fix, whereas an explicit `UNKNOWN` points you straight to `error_detail`. When a recurring failure keeps landing in `UNKNOWN`, that is the signal to add a dedicated class.
 
-Classification happens in the worker, at the moment the exception is caught, because that is the
-last point at which the exception *object* exists; by the time the row reaches BigQuery it is a
-string, and the exception's type is the strongest evidence the table has. The vocabulary lives in
-`worker.ERROR_CLASSES`, the one module both Python runtimes share, so a Spark cell and a Ray cell
-classify the same failure identically.
+Classification runs inside the worker at the moment an exception is caught, while the Python exception type is still available. Because the vocabulary lives in `worker.ERROR_CLASSES`, every Python runtime — Spark, Ray, Vertex AI, Compute Engine (GCE), and Google Kubernetes Engine (GKE) — classifies identical failures with the exact same token.
 
 Native (BigQuery) and ensemble rows carry `cell_status = 'ok'` with both error columns NULL. A row
 only exists on those paths because the model was built and forecast — a native failure takes the
@@ -223,15 +201,10 @@ folds rather than from data the model has already seen, so the band is no longer
 construction; and they are bucketed by `horizon_step`, so the band is allowed to widen with distance
 instead of being one width for the whole horizon.
 
-Measured on ten models × 24 series, scored leave-one-fold-out so nothing is graded on the residuals
-it was fitted from: the in-sample band achieved **0.601** coverage against a nominal 0.8, the
-recalibrated band **0.790**. The average is the smaller half of the result. Per-model coverage ran
-from 0.053 to 0.837 before and from 0.755 to 0.821 after — so a column that meant something
-different for every model now means the same thing across the leaderboard, which is what makes
-`coverage` usable as a `decision_metric` at all.
+Measured across ten models × 24 series with leave-one-fold-out scoring, uncalibrated in-sample bands reached only **0.601** coverage against a nominal `0.80`, whereas Out-of-Fold (OOF) recalibrated bands reached **0.790**. Even more important, per-model spread tightened from `0.053–0.837` down to `0.755–0.821`, making `coverage` comparable across every model family on the leaderboard. The table below explains each `interval_calibration` value.
 
 | `interval_calibration` | What you are looking at |
-|---|---|
+| :--- | :--- |
 | `oof-per-step` | Re-estimated per horizon step from out-of-fold residuals. The band widens with distance because the measured error does. |
 | `oof-flat` | Out-of-fold, but too few residuals to resolve per step, so one pooled band covers the horizon. Honest about being flat rather than dressed up as per-step. |
 | `in-sample` | No backtest ran, so the model's own band shipped untouched — whatever `interval_source` says it was. |
@@ -290,8 +263,7 @@ otherwise impossible — `reduced` with `n_folds_achieved` equal to the requeste
 that pair is precisely the signal that the full fold count was bought with fold independence or
 with training history rather than with folds. `backtest_note` says which.
 
-`n_folds_achieved` is what makes a leaderboard readable across a ragged panel: two series with the
-same WAPE are not comparable if one was scored on five folds and the other on one.
+`n_folds_achieved` makes a leaderboard readable across a ragged panel: two series with the same Weighted Absolute Percentage Error (WAPE) are not comparable if one was scored on five folds and the other on one.
 
 Base-model rows fill these whichever engine wrote them — a Python cell and a BigQuery-native cell
 answer the same question the same way. **Ensemble rows are the exception**: they leave all three
@@ -304,14 +276,10 @@ Two columns answer that, and they exist because a metric column cannot answer it
 in-sample number and an honest one look identical once they are sitting side by side under
 `wape`.
 
-The rule the run enforces is one sentence: **the newest fold — the one with the smallest step-back,
-`n_folds - 1` — is never used to fit anything.** Not stacker weights, not `inverse_error` weights,
-not a hyperparameter search. Everything that learns from the backtest learns from the older
-*inner* folds and is then judged on the newest one. Scoring is unaffected; every fold is still
-scored. Only *fitting* is restricted.
+The rule the run enforces is straightforward: **the newest fold (`n_folds - 1`) is never used to fit anything.** Stacker weights, `inverse_error` weights, and Hyperparameter Optimization (HPO) trials all learn exclusively on older *inner* folds and are judged on the newest holdout fold. Scoring itself still covers every fold; only fitting is restricted. The table below shows where this provenance is recorded.
 
 | Column | On which rows | Values |
-|--------|---------------|-------|
+| :--- | :--- | :--- |
 | `ensemble_scoring` | `ensemble_*` rows | `holdout`, `in_sample`, or NULL for `mean`/`median`, which fit nothing |
 | `hpo_scoring` | base-model rows whose params came from a search | `holdout`, `in_sample`, or NULL when no search ran |
 
@@ -334,11 +302,10 @@ actually used its card. `device_requested` is the intent,
 `device_available` is the environment, and `device_used` is the receipt — the three disagree exactly
 when something is wrong.
 
-Each family job also gets a one-line verdict on `run_jobs.job_telemetry.device_use`, drawn from
-these columns on the driver once the job's cells are written:
+Each family job also gets a one-line verdict on `run_jobs.job_telemetry.device_use`, drawn from these columns on the driver once the job's cells finish writing. The table below lists each verdict.
 
 | Verdict | Means |
-|---------|-------|
+| :--- | :--- |
 | `MISSING_DEVICE` | The family asked for a device and no cell reports having run on one. The run is correct and the accelerator was billed for nothing. |
 | `ENGAGED_IDLE` | Cells ran on the device and barely touched it. A cost finding, not a fault — **this is the expected verdict today** (NeuralProphet peaks at 50–78 KB on a 17 GB T4 unless `n_lags > 0`). |
 | `ENGAGED_UTILISED` | Cells ran on the device and used at least 1% of it. |
@@ -355,11 +322,10 @@ family's bar.
 
 ### What the cell paid for, in fits
 
-Three columns, and the reason there are three is that "how many fits did this cost" turns out to be
-two different questions.
+"How many fits did this cell cost?" splits into two separate questions: fits that produced a published forecast versus fits spent exploring hyperparameters. The three columns below keep those totals distinct.
 
 | Column | Counts |
-|--------|--------|
+| :--- | :--- |
 | `n_fits` | Every `.fit()` behind the **published forecast** — the backtest arms plus the final full-history fit. |
 | `train_rows_total` | The training observations those fits saw, summed. |
 | `n_hpo_fits` | What a **per-series** hyperparameter search burned. Those fits ship nothing. |
@@ -370,12 +336,10 @@ folding its fits into `n_fits` would make the ratio mean nothing. A *fleetwide* 
 nothing to either column: it runs once on the driver before any cell exists, so its cost belongs to
 the run rather than to any one row.
 
-**`n_fits` is measured, not derived, and that is the whole point.** The plan-time estimate
-(`Workload.n_fits`, what `plan_run` prints) assumes a fresh fit per fold. Only two of the six refit
-paths actually work that way:
+**`n_fits` is measured rather than derived, which is why it catches refit savings accurately.** Plan-time estimates (`Workload.n_fits`) assume one fresh fit per fold, whereas only two of the six refit paths behave that way. The table below compares actual fits against the plan estimate across schemes.
 
 | Scheme | Three folds cost | The estimate says |
-|--------|------------------|-------------------|
+| :--- | :--- | :--- |
 | `expanding` / `sliding` | 3 fits + 1 final | 4 — agrees |
 | …with `control_arm: true` | 4 + 1 | 4 — one low |
 | `expanding_stale` | 1 + 1 | 4 — two high |
@@ -396,11 +360,7 @@ like a cheap one.
 `fit_diagnostics` is a nullable JSON bag, beside `best_params`, holding whatever the fitting library
 reports about *this* fit: **Tier 1 (`feature_attributions`)** normalized global/series-level driver importance (`{"feature_attributions": {feature_name: float}}` populated by `xgboost`, `lightgbm`, `catboost`, `random_forest`, `regression_lags`, and all 4 `vertex_*` AutoML models), plus `stage_1_tuning_result_artifact_uri` and `vertex_model_resource_name` on `vertex_automl`.
 
-It is deliberately **not** in the metric panel. A scored metric is a pure function of
-`(y_true, yhat, y_train, bounds)` that the framework computes, so it means the same thing for every
-model and a leaderboard can rank on it. A diagnostic is whatever a library happened to expose: it
-exists for some models and not others, and where two models both report an "AIC" the two numbers are
-not on a comparable scale. A leaderboard column built on one would look uniform and not be.
+It is deliberately kept out of the metric panel. Every scored metric is a framework-computed function of `(y_true, yhat, y_train, bounds)` that stays comparable across all 37 models. By contrast, library diagnostics such as Akaike Information Criterion (AIC) differ in definition and scale across libraries, so placing them in a leaderboard column would create false comparability.
 
 The seam is `BaseModel.diagnostics()` (and `BaseModel.feature_attributions()`), which defaults to `{}`. Two guards apply at the worker boundary rather
 than being left to model authors: a key named after a metric is dropped (with a warning naming it),
@@ -439,8 +399,7 @@ one, or to `"none"` to ignore the harvest entirely.
 
 ## `forecast_predictions` — the forecast values
 
-The values tier: one row per (run, series, model, **date**) over the horizon. Partitioned by
-`forecast_date`, clustered by `run_id, ts_id`.
+`forecast_predictions` holds the horizon output: one row per `(run_id, ts_id, model_type, forecast_date)`. It is partitioned by `forecast_date` and clustered by `run_id, ts_id`; the table below lists every column.
 
 | Column | Type | Collects |
 |--------|------|----------|
@@ -461,9 +420,7 @@ The values tier: one row per (run, series, model, **date**) over the horizon. Pa
 
 ## `backtest_oof` — out-of-fold predictions (learned ensembling)
 
-The evidence learned ensembles (`nnls`/`ridge`/`xgb`) train on: the held-out truth vs. each base
-model's prediction, per fold. Written only when `backtest.enabled`. Partitioned by `forecast_date`,
-clustered by `run_id, ts_id`.
+`backtest_oof` stores held-out actuals beside each model's Out-of-Fold (OOF) prediction per backtest fold — the exact evidence learned ensembles such as Non-Negative Least Squares (NNLS), Ridge, and XGBoost train on. It is written whenever `backtest.enabled = true`, partitioned by `forecast_date`, and clustered by `run_id, ts_id`. The table below lists every column.
 
 | Column | Type | Collects |
 |--------|------|----------|
@@ -537,45 +494,28 @@ cutoff says and the ordinal does not. The ensemble joins on `(ts_id, cutoff_date
 
 ## The read surface — eleven views
 
-You rarely query the raw tables. Eleven `CREATE OR REPLACE VIEW`s (`5` core operational views + `6` server-side diagnostic and executive S&OP views) are the curated read surface, and all eleven apply `QUALIFY ROW_NUMBER() = 1` dedupe-on-read. Full operator loop in
-[running_and_reviewing.md](./running_and_reviewing.md).
+In daily use you rarely query the five raw tables directly. Eleven `CREATE OR REPLACE VIEW` definitions — `5` core operational views and `6` diagnostic and executive Sales and Operations Planning (S&OP) views — form the curated read surface, and every view applies `QUALIFY ROW_NUMBER() = 1` dedupe-on-read. See [running_and_reviewing.md](./running_and_reviewing.md) for the full operator query loop.
 
 ### `v_run_summary` — how did each run go, and how efficiently?
 
-One row per run: the scaling knobs (`n_series`, `n_models`, `python_runtime`), the header's own
-`runtime_seconds`, and a **time ledger rolled up from the run's `run_jobs` rows**:
+`v_run_summary` returns one row per run with scaling metadata (`n_series`, `n_models`, `python_runtime`), the header's `runtime_seconds`, and a **time ledger rolled up from `run_jobs`**. The table below explains each time-ledger column.
 
 | Column | Meaning |
 | :--- | :--- |
 | `n_jobs` | Job rows in the ledger — one per family that launched, plus `ensemble` when it ran. |
 | `longest_job_seconds` | The critical-path job: the widest `started_at → ended_at` bracket. |
-| `jobs_seconds` | Every job's bracket added up. Families run in parallel, so this exceeds the run's own wall whenever the DAG overlapped — the "compute-seconds" view of the run. |
+| `jobs_seconds` | Every job's bracket added up. Families run in parallel, so this exceeds the run's own wall whenever the Directed Acyclic Graph (DAG) overlapped — the "compute-seconds" view of the run. |
 | `jobs_span_seconds` | First job start to last job end — the run's job window. |
-| `overhead_seconds` | `jobs_span_seconds − longest_job_seconds`: the wall inside the job window that the slowest family did not account for — the barrier ensemble after the join, the native BigQuery job, family start skew, and under Composer the scheduler's gaps between tasks. |
+| `overhead_seconds` | `jobs_span_seconds − longest_job_seconds`: the wall inside the job window that the slowest family did not account for — the barrier ensemble after the join, the native BigQuery job, family start skew, and under Cloud Composer the scheduler's gaps between tasks. |
 | `overhead_fraction` | `overhead_seconds / jobs_span_seconds`. |
 
-The ledger means the same thing whichever tier finalized the header, which is why it is derived
-from the job rows rather than from header columns: the header's `runtime_seconds` is the launcher's
-wall under `main.run` but the slowest job's under Composer, and the platform wall a Serverless batch
-stamps on the header is one family's, not the run's. Three rules keep it exact. Every term is
-measured on the job rows' own `started_at` / `ended_at` timestamps — not on `runtime_seconds`,
-which the launcher reads off a monotonic clock — so a span always contains its longest member and
-`overhead_seconds` is ≥ 0 by arithmetic. The rows are the **current attempt per family** (the
-highest-`attempt` rule `v_run_jobs` applies) **written after the header row**, so a run resumed
-hours later is not charged the idle time between its launches. And **repair rows are excluded**
-(`family` ending in `_repair`): a repair is filed later under its own token and writes no header,
-so counting it would stretch the span across the gap. A header with no job row in its launch — a
-run that failed before its first family launched, or one written by an older release — carries NULL
-in the ledger and still renders.
+Deriving this ledger from `run_jobs` gives identical semantics across every launch surface (whereas `run_registry.runtime_seconds` reflects the launcher's wall under `main.run` vs. the slowest job under Cloud Composer). Three rules keep the math exact:
 
-Beside the ledger sit the Dataproc Serverless scalars unpacked from the header's `job_telemetry` —
-`executor_instances` / `executor_cores` / `max_executors` / `executor_memory` /
-`executor_memory_overhead`, `dcu_milli_seconds`, `runtime_version` — and the raw `sizing` and
-`capacity` records. The executor columns are the shape the platform was **told** (echoed back off
-the submitted batch); `sizing` is **why** it was that shape. The scalars are written by the run's
-Serverless batches, last to finish wins: exact for a single-family Serverless run, one family's
-answer for a mixed run, NULL for a run that submitted no Serverless batch. The per-family
-runtime/hardware breakdown that composes each run lives in `v_run_jobs`.
+1. Every term uses the job rows' `started_at` and `ended_at` timestamps so `jobs_span_seconds` always encloses `longest_job_seconds` (`overhead_seconds >= 0`).
+2. Only the latest `attempt` per family written after the run header counts, so resuming a run hours later never inflates its ledger with idle time between launches.
+3. Repair rows (`family` ending in `_repair`) are excluded so follow-up repairs never stretch the original run's span.
+
+Beside the ledger sit Dataproc Serverless scalars unpacked from `job_telemetry` (`executor_instances`, `executor_cores`, `max_executors`, `executor_memory`, `executor_memory_overhead`, `dcu_milli_seconds`, `runtime_version`) plus the raw `sizing` and `capacity` JSON payloads. The executor columns show what the platform was **told**, while `sizing` records **why** the sizer picked that shape. The per-family runtime and hardware breakdown lives in `v_run_jobs`.
 
 Each family job of a run writes its own `sizing` entry, so the column holds one object per family:
 
@@ -597,27 +537,11 @@ existed, or one that left the platform's own defaults standing.
 
 ### `v_run_jobs` — what jobs ran, on what runtime/hardware, and how did each fare?
 
-One row per `(run_id, family)` = the run's DAG as executed: the deterministic `job_id`, the
-`attempt`, the resolved `runtime` / `spark_mode` / `hardware` / `gpu_type`, the platform's own
-`system_job_id`, the per-job `status`, its `started_at` / `ended_at` bracket and `runtime_seconds`
-(the launcher's wall around the platform job, submit to terminal — the bracket is what
-`v_run_summary`'s ledger is built from), `provision_seconds` / `execute_seconds` (the platform's own
-split of that wall: how long it took to find and start capacity before any of our code ran, and how
-long the work ran once it had — populated for Dataproc Serverless and Vertex `CustomJob` families,
-whose APIs expose the start transition, NULL for the rest; a long `provision_seconds` beside a short
-`execute_seconds` is the signature of a family that should move runtime, region, or machine shape),
-and `failure_reason` for a row that failed. Out of the
-per-job `job_telemetry` it unpacks `platform` (the three timings above, from one probe read of the
-finished job), `probe_handle` (the platform handle the launcher kept) and
-`capacity` (this family's own region walk, NULL for a job that never had to wait — nearly all of
-them). `device_verdict` is the one word saying whether this row's accelerator did any work, with the
-counts behind it in `device_use` beside it — both NULL for a CPU family, so `WHERE device_verdict
-!= 'ENGAGED_UTILISED'` is the "what did I pay for and not use" query
-([below](#was-the-accelerator-you-paid-for-actually-used)). The platform's DCU and cluster-shape
-figures are not on this row: Serverless telemetry lands on the header, so they read from
-`v_run_summary`. A `--force` re-run appends a higher-`attempt` job under the same `(run_id,
-family)`; the view keeps only the current one (`QUALIFY ROW_NUMBER() … ORDER BY attempt DESC = 1`),
-so the `run_id → current job` map is one row per family.
+`v_run_jobs` returns one row per `(run_id, family)` representing the run's executed Directed Acyclic Graph (DAG). Each row exposes the deterministic `job_id`, `attempt`, resolved `runtime` / `spark_mode` / `hardware` / `gpu_type`, platform `system_job_id`, `status`, `started_at` / `ended_at`, `runtime_seconds`, and `failure_reason`.
+
+For Dataproc Serverless and Vertex AI `CustomJob` families, `provision_seconds` and `execute_seconds` split total wall time into capacity startup versus actual model fitting. A long `provision_seconds` beside a short `execute_seconds` is a clear signal to move runtime, region, or machine shape.
+
+The view also unpacks `platform`, `probe_handle`, `capacity` (any region-fallback walk), `device_verdict`, and `device_use` from `job_telemetry`. Filtering `WHERE device_verdict != 'ENGAGED_UTILISED'` immediately surfaces GPU jobs that paid for an idle card ([above](#was-the-accelerator-you-paid-for-actually-used)). Data Compute Unit (DCU) and cluster-shape totals live on `v_run_summary` instead. When a `--force` re-run adds a higher `attempt`, `v_run_jobs` keeps only the latest attempt per `(run_id, family)`.
 
 ### `v_model_leaderboard` — which model won, per run?
 
@@ -657,9 +581,7 @@ run_id)`. Every series that achieved any fold at all achieved that one, because 
 survivor's original `fold_id` and drops from the oldest end. The fold is derived from the rows
 rather than read from the config on purpose: a view has no config to read.
 
-Second, the error is **pooled, not averaged**: `SUM(|y_true − yhat|) / SUM(|y_true|)` over every
-series at once. That gives one WAPE for the whole panel, instead of the mean of per-series WAPEs
-where a single near-zero series can dominate the average.
+Second, error is **pooled rather than averaged**: `SUM(|y_true − yhat|) / SUM(|y_true|)` across every series at once. That computes one panel-wide Weighted Absolute Percentage Error (WAPE) instead of averaging per-series WAPEs where a single near-zero series can distort the mean.
 
 Columns: `base_model`, `scope_capability`, `training_mode`, `cov_profile`, `is_univariate`,
 `covariates_used`, `model_spec_hash`, `borrowed_from_run_id`, `n_borrowed`, `holdout_fold_id`,
@@ -675,36 +597,36 @@ out-of-fold rows into that same table.
 
 ### `v_fva_waterfall` — did model complexity earn its keep over naive?
 
-One row per `(run_id, stage_order, model_type, ensemble_id)` across six ordered Forecast Value Added stages:
+`v_fva_waterfall` returns one row per `(run_id, stage_order, model_type, ensemble_id)` across six ordered Forecast Value Added (FVA) stages:
 
 - `1_baseline_naive` (`naive_*`)
 - `2_statistical` (`theta`, `auto_theta`, `holtwinters`, `autoets`, `auto_arima`, `sarimax`, `tbats`, `auto_ces`, `stl_bagging`, `ucm`, `kalman`, `prophet`, `croston`, `fft`, `arima_plus`)
 - `3_univariate_ml_dl` (univariate tree, PyTorch, and foundation runs)
 - `4_covariate_ml_dl` (covariate-driven `ml`, `deep_learning`, and `vertex_automl` runs)
 - `5_ensemble` (`ensemble_*` without reconciliation)
-- `6_reconciled` (`*_(bottom_up|wls_struct|mint_shrink|mint_nonneg|thief|cross_temporal_mint)` coherent forecasts)
+- `6_reconciled` (`*_(bottom_up|top_down|middle_out|ols|wls_struct|wls_var|mint_shrink|mint_nonneg|thief|cross_temporal_mint)` coherent forecasts)
 
-Columns: `run_id`, `stage_order`, `stage_name`, `model_type`, `ensemble_id`, `n_series`, `n_points`, `pooled_wape`, `pooled_mae`, `baseline_model`, `baseline_wape`, `fva_wape_delta`, and `fva_relative_lift_pct` (`100 * (baseline_wape - pooled_wape) / baseline_wape`). Positive `fva_relative_lift_pct` proves the stage beat the run's baseline; negative flags complexity that hurt holdout accuracy.
+Columns: `run_id`, `stage_order`, `stage_name`, `model_type`, `ensemble_id`, `n_series`, `n_points`, `pooled_wape`, `pooled_mae`, `baseline_model`, `baseline_wape`, `fva_wape_delta`, and `fva_relative_lift_pct` (`100 * (baseline_wape - pooled_wape) / baseline_wape`). Positive `fva_relative_lift_pct` proves the stage beat the run's baseline; negative values flag complexity that hurt holdout accuracy.
 
 ### `v_horizon_decay` — how fast do accuracy and interval coverage degrade by lead time?
 
-One row per `(run_id, model_type, ensemble_id, horizon_step)` over deduplicated `backtest_oof` rows: `n_series`, `n_points`, `pooled_wape`, `pooled_mae`, `signed_bias`, `empirical_coverage` (fraction of actuals inside `[yhat_lower, yhat_upper]`), and `mean_interval_width`. Use it to compare Day-1 operational accuracy against Week-2/Week-4 planning horizons without re-running models.
+`v_horizon_decay` returns one row per `(run_id, model_type, ensemble_id, horizon_step)` over deduplicated `backtest_oof` rows. It exposes `n_series`, `n_points`, `pooled_wape`, `pooled_mae`, `signed_bias`, `empirical_coverage` (fraction of actuals inside `[yhat_lower, yhat_upper]`), and `mean_interval_width` so you can compare Day-1 operational accuracy against Week-2 or Week-4 planning horizons without re-running models.
 
 ### `v_bias_and_exceptions` — which series need human planner attention right now?
 
-One row per `(run_id, ts_id, model_type, ensemble_id)` holding the series-level planner triage queue: `sbc_class`, `cell_status`, `n_oof_points`, `mean_actual`, `mean_forecast`, `signed_bias`, `mad`, `wape`, `mase`, `staleness_gap`, Trigg's `tracking_signal` (`SUM(yhat - y_true) / MAD`, flagging persistent directional drift when `|tracking_signal| > 4.0`), `is_exception`, and `exception_reason` (`CELL_FIT_ERROR`, `CHRONIC_OVER_FORECAST`, `CHRONIC_UNDER_FORECAST`, `WORSE_THAN_NAIVE`, `STALE_REFIT_DRIFT`, or `OK`).
+`v_bias_and_exceptions` returns one row per `(run_id, ts_id, model_type, ensemble_id)` to form a series-level planner triage queue. It includes Syntetos–Boylan Classification (`sbc_class`), `cell_status`, `n_oof_points`, `mean_actual`, `mean_forecast`, `signed_bias`, Mean Absolute Deviation (`mad`), Weighted Absolute Percentage Error (`wape`), Mean Absolute Scaled Error (`mase`), `staleness_gap`, Trigg's `tracking_signal` (`SUM(yhat - y_true) / MAD`, flagging persistent drift when `|tracking_signal| > 4.0`), `is_exception`, and `exception_reason` (`CELL_FIT_ERROR`, `CHRONIC_OVER_FORECAST`, `CHRONIC_UNDER_FORECAST`, `WORSE_THAN_NAIVE`, `STALE_REFIT_DRIFT`, or `OK`).
 
 ### `v_anomalies` — which historical dates were extreme demand spikes or stockout dips?
 
-One row per anomalous `(run_id, ts_id, model_type, ensemble_id, forecast_date, fold_id)` in `backtest_oof` where `|residual_zscore| >= 2.5` or `outside_interval = TRUE`: `y_true`, `yhat`, `yhat_lower`, `yhat_upper`, `residual`, `residual_zscore`, `outside_interval`, and `anomaly_type` (`POSITIVE_SPIKE` or `NEGATIVE_DIP`).
+`v_anomalies` returns one row per anomalous `(run_id, ts_id, model_type, ensemble_id, forecast_date, fold_id)` in `backtest_oof` where `|residual_zscore| >= 2.5` or `outside_interval = TRUE`. Columns include `y_true`, `yhat`, `yhat_lower`, `yhat_upper`, `residual`, `residual_zscore`, `outside_interval`, and `anomaly_type` (`POSITIVE_SPIKE` or `NEGATIVE_DIP`).
 
 ### `v_feature_attributions` — which covariates drove the forecast?
 
-Unified unnested view of **Tier 1** global/series driver weights (`forecast_metadata.fit_diagnostics.feature_attributions`, `attribution_scope = 'global_fit'`, `n_horizon_steps = NULL`) and **Tier 2** per-horizon-step local contributions (`forecast_predictions.explanations.attributions`, `attribution_scope = 'horizon_local'`) across `run_id`, `ts_id`, `model_type`, `attribution_scope`, `feature_name`, `mean_attribution`, `mean_abs_attribution`, and `n_horizon_steps`.
+`v_feature_attributions` unifies **Tier 1** global/series driver weights (`forecast_metadata.fit_diagnostics.feature_attributions`, `attribution_scope = 'global_fit'`, `n_horizon_steps = NULL`) and **Tier 2** per-horizon-step local contributions (`forecast_predictions.explanations.attributions`, `attribution_scope = 'horizon_local'`). Each row reports `run_id`, `ts_id`, `model_type`, `attribution_scope`, `feature_name`, `mean_attribution`, `mean_abs_attribution`, and `n_horizon_steps`.
 
 ### `v_executive_sop_summary` — one-row executive S&OP scorecard per run
 
-Joins `run_registry`, `backtest_oof`, `forecast_predictions`, `forecast_metadata`, and `run_jobs` into a single executive row per `run_id` (also readable directly in Python via `Registry.sop_summary_df()` and `Forecaster.sop_summary_df()`): `run_id`, `created_at`, `status`, `source_table`, `n_series`, `n_models`, `runtime_seconds`, `champion_model`, `champion_pooled_wape`, `champion_pooled_mae`, `baseline_wape`, `fva_relative_lift_pct`, `horizon_start_date`, `horizon_end_date`, `total_forecast_units`, `mean_interval_width`, `n_exception_series`, `exception_rate`, and `n_gpu_waste_jobs`.
+`v_executive_sop_summary` joins all five registry tables into a single executive Sales and Operations Planning (S&OP) row per `run_id`, also accessible in Python through `Registry.sop_summary_df()` and `Forecaster.sop_summary_df()`. Columns include `run_id`, `created_at`, `status`, `source_table`, `n_series`, `n_models`, `runtime_seconds`, `champion_model`, `champion_pooled_wape`, `champion_pooled_mae`, `baseline_wape`, `fva_relative_lift_pct`, `horizon_start_date`, `horizon_end_date`, `total_forecast_units`, `mean_interval_width`, `n_exception_series`, `exception_rate`, and `n_gpu_waste_jobs`.
 
 ---
 

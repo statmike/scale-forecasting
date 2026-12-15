@@ -1,31 +1,39 @@
 # AI Agents, BigQuery Registry `DataAgent`, Portable Skills & Built-in MCP Server
 
-`scale-forecasting` is engineered as an **agent-first repository**. Whether you use **BigQuery Studio**, **Google Antigravity (`agy` CLI & IDE)**, **Claude Code**, **Cursor**, **VS Code GitHub Copilot (Agent Mode)**, **Windsurf**, **OpenAI Codex CLI**, or an LLM ingestion pipeline, the platform exposes its entire configuration contract (`RunConfig`), all **37 models**, **21 metrics**, **7 compute runtimes**, **5 execution paths**, and **live BigQuery registry conversational analytics** as structured, environment-aware tools and drift-locked reference surfaces.
+AI coding agents and analytics copilots struggle when they have to guess config fields, available model packages, or BigQuery table schemas from stale documentation. `scale-forecasting` solves this by compiling its configuration schema, catalogs, Model Context Protocol (MCP) tools, and BigQuery `DataAgent` directly from live Python code—and enforcing zero drift in pre-commit tests.
+
+Whether you use **BigQuery Studio**, **Google Antigravity (`agy` CLI & IDE)**, **Claude Code**, **Cursor**, **VS Code GitHub Copilot (Agent Mode)**, **Windsurf**, **OpenAI Codex CLI**, or a Large Language Model (LLM) retrieval pipeline, the platform exposes its `RunConfig` contract, all **37 models**, **21 metrics**, **7 compute runtimes**, **5 execution paths**, and **live BigQuery registry conversational analytics** as structured, environment-aware tools.
 
 ```mermaid
 flowchart TD
-    subgraph Truth["Single Source of Truth (Python Code & Registries)"]
-        T1["config.py (RunConfig + 14 Blocks) · auto_policy.py · benchmarks.py (20 DGPs + 9 Public)"]
-        T2["models/* (37) · metrics/* (21) · resources/catalog.py · registry/views.py (11 Views)"]
-        T3["configs/*.json (21 Demo + 42 Smokes) · registry/metadata.py · bq_agent/*"]
+    subgraph Truth["1. Single Source of Truth (Python Code)"]
+        T1["config.py (RunConfig + 14 Blocks)<br/>auto_policy.py · benchmarks.py<br/>(20 DGPs + 9 Public)"]
+        T2["models/* (37) · metrics/* (21)<br/>resources/catalog.py<br/>registry/views.py (11 Views)"]
+        T3["configs/*.json (21 Demo + 42 Smokes)<br/>registry/metadata.py · bq_agent/*"]
     end
 
-    subgraph Surfaces["Five Agent-First Surfaces"]
-        S1["1. Portable Skill & skills.sh CLI<br/>npx skills add statmike/scale-forecasting · skills/scale-forecasting/SKILL.md + .agents/skills/"]
-        S2["2. Built-In MCP Server (7 Resources, 14 Tools)<br/>python -m scale_forecasting.mcp (plugin.json · mcp_config.json · .mcp.json)"]
-        S3["3. Stateful BigQuery DataAgent & Knowledge Catalog<br/>scale_forecasting.bq_agent (44 Glossary Terms · DataScans · 32 Golden SQL Queries)"]
-        S4["4. JSON Schema (Draft 2020-12)<br/>docs/schemas/run_config.schema.json (IDE Autocomplete via $schema)"]
-        S5["5. LLM Context Indexes<br/>docs/llms.txt & docs/llms-full.txt (Single-File RAG / Context Bundle)"]
+    subgraph Surfaces["2. Five Agent-First Surfaces"]
+        S1["1. Portable Skill & skills.sh CLI<br/>skills/scale-forecasting/SKILL.md<br/>npx skills add statmike/scale-forecasting"]
+        S2["2. Built-In MCP Server<br/>python -m scale_forecasting.mcp<br/>(7 Resources · 14 Tools)"]
+        S3["3. BigQuery DataAgent & Catalog<br/>scale_forecasting.bq_agent<br/>(44 Glossary Terms · 32 Golden SQL)"]
+        S4["4. JSON Schema (Draft 2020-12)<br/>docs/schemas/run_config.schema.json<br/>(IDE Autocomplete via $schema)"]
+        S5["5. LLM Context Indexes<br/>docs/llms.txt & docs/llms-full.txt<br/>(Single-File Context Bundle)"]
+        S1 --> S4
+        S2 --> S5
+        S3 --> S5
     end
 
-    subgraph Guard["Automated Pre-Commit & CI Tripwires"]
-        G1["make agent-surfaces (agent_surfaces.py --write/--check)"]
-        G2["test_agent_surfaces.py (Zero-Drift & Schema Validation)"]
-        G3["test_mcp_server.py & test_bq_agent.py (In-Process + Subprocess + Fake Session Tests)"]
+    subgraph Guard["3. Pre-Commit & CI Drift Tripwires"]
+        G1["make agent-surfaces<br/>agent_surfaces.py --write / --check"]
+        G2["test_agent_surfaces.py<br/>Zero-Drift & Schema Validation"]
+        G3["test_mcp_server.py & test_bq_agent.py<br/>In-Process · Subprocess · Fake Session"]
     end
 
-    Truth -->|"Introspected by agent_surfaces.py, mcp.py & bq_agent"| Surfaces
-    Surfaces -->|"Verified on every commit"| Guard
+    T1 --> S1
+    T2 --> S2
+    T3 --> S3
+    S4 --> G1 & G2
+    S5 --> G2 & G3
 
     classDef data fill:#E8F0FE,stroke:#4285F4,stroke-width:2px,color:#174EA6
     classDef config fill:#FEF7E0,stroke:#F9AB00,stroke-width:2px,color:#7A5A00
@@ -41,12 +49,14 @@ flowchart TD
 
 ## 1. Quickstart by AI Agent Client
 
-Every agent surface works out of the box on a base `pip install scale-forecasting` (or `pip install -e .`) installation — **zero extra MCP or web-server dependencies are required** — and the portable skill can also be installed into **any external repository** in one command from [**skills.sh (`statmike/scale-forecasting`)**](https://skills.sh/statmike/scale-forecasting):
+Every agent surface works on a bare `pip install scale-forecasting` (or `pip install -e .`) install with **zero extra MCP or web-server dependencies**. You can also install the portable skill into any external repository in one command from [**skills.sh (`statmike/scale-forecasting`)**](https://skills.sh/statmike/scale-forecasting):
 
 ```bash
 # Install the portable Agent Skill into any project (Antigravity, Claude Code, Cursor, Copilot, Codex, Windsurf):
 npx skills add statmike/scale-forecasting
 ```
+
+The table below shows how each major coding-agent client discovers the skill, rules, and Model Context Protocol (MCP) server automatically or globally:
 
 | AI Agent Environment | Automatic Workspace Discovery (In-Repo) | Global / Plugin Registration |
 | :--- | :--- | :--- |
@@ -115,8 +125,8 @@ claude mcp add scale-forecasting -- python3 -m scale_forecasting.mcp
 - *"Run the Glass-Box Auto-Forecaster with `autofocus=True` on `dgp_04_true_vs_decoy_covs`, show me the Step 0 Data Profile, the 4-anchor Baseline Value Ladder, and the 7-Question Practitioner Assessment (`practitioner_assessment`)."*
 - *"Run `run_playground` on `cold_start_short_history` or `regime_shift_volatility_drift` with `include_aci=True`, `include_tail_risk=True`, `optimize_inventory_params={'max_budget': 25000.0}`, and `optimize_scenario_params={'objective': 'gross_profit'}`."*
 - *"Build a validated `RunConfig` for daily retail sales in `my_project.retail.sales` with `promo_flag` as a future covariate, comparing `auto_arima`, `lightgbm@monotone`, and `tft` with an `nnls` stacked ensemble, routing `deep_learning` to an `L4` GPU on Vertex AI CustomJob."*
-- *"Dry-run `configs/ensemble_demo.json`, show me the per-family DAG and deterministic `run_id`, and emit a Cloud Composer 3 Airflow DAG with surgical retry enabled."*
-- *"Inspect the live BigQuery registry with `doctor`, review the latest completed run's leaderboard, online ACI coverage (`include_aci=True`), copula VaR/CVaR tail risk (`include_tail_risk=True`), portfolio inventory replenishment (`optimize_inventory_params`), and preview a surgical `--retry` plan for any failed cells."*
+- *"Dry-run `configs/ensemble_demo.json`, show me the per-family Directed Acyclic Graph (DAG) and deterministic `run_id`, and emit a Cloud Composer 3 Airflow DAG with surgical retry enabled."*
+- *"Inspect the live BigQuery registry with `doctor`, review the latest completed run's leaderboard, online Adaptive Conformal Inference (ACI) coverage (`include_aci=True`), copula Value at Risk (VaR) and Conditional Value at Risk (CVaR) tail risk (`include_tail_risk=True`), portfolio inventory replenishment (`optimize_inventory_params`), and preview a surgical `--retry` plan for any failed cells."*
 
 ---
 
@@ -136,7 +146,7 @@ from scale_forecasting.agent_surfaces import probe_environment
 report = probe_environment()
 ```
 
-`probe_environment()` performs pure local inspection (zero network calls, zero heavy imports) and reports:
+`probe_environment()` performs pure local inspection (zero network calls, zero heavy imports) and reports five dimensions, including Application Default Credentials (ADC) and Compute Engine (GCE) metadata status:
 
 | Inspection Dimension | What It Checks | How Agents Use It |
 | :--- | :--- | :--- |
@@ -150,7 +160,7 @@ report = probe_environment()
 
 ## 3. Portable Agent Skill (`skills/scale-forecasting/`)
 
-The [`skills/scale-forecasting/`](https://github.com/statmike/scale-forecasting/tree/main/skills/scale-forecasting) directory follows the open [Agent Skills (`SKILL.md`) specification](https://agentskills.io) with **Progressive Disclosure** so agents keep a small baseline context and load deep reference tables only when needed:
+The [`skills/scale-forecasting/`](https://github.com/statmike/scale-forecasting/tree/main/skills/scale-forecasting) directory follows the open [Agent Skills (`SKILL.md`) specification](https://agentskills.io) with **Progressive Disclosure** so agents keep a small baseline context and load deep reference tables only when needed. The table below maps each file in the skill bundle to its code source of truth:
 
 | File | Role | Source of Truth |
 | :--- | :--- | :--- |
@@ -163,13 +173,15 @@ The [`skills/scale-forecasting/`](https://github.com/statmike/scale-forecasting/
 
 ## 4. Built-In MCP Server (`scale_forecasting.mcp`)
 
-[`scale_forecasting.mcp`](./api/mcp.md) implements a self-contained JSON-RPC 2.0 Model Context Protocol server over `stdio` supporting both newline-delimited JSON and `Content-Length` framed streams. Package logs are routed strictly to `stderr` so `stdout` carries only clean JSON-RPC frames.
+[`scale_forecasting.mcp`](./api/mcp.md) implements a self-contained JSON-RPC 2.0 Model Context Protocol (MCP) server over `stdio` supporting both newline-delimited JSON and `Content-Length` framed streams. Package logs route strictly to `stderr` so `stdout` carries only clean JSON-RPC frames.
 
 ### 7 Read-Only MCP Resources (`resources/list` & `resources/read`)
 
+Clients can read these seven live, zero-drift catalog and schema resources without invoking any compute:
+
 | Resource URI | MIME Type | Contents |
 | :--- | :--- | :--- |
-| `forecast://environment` | `application/json` | Live `probe_environment()` report (extras, models, `SF_*` env vars, ADC, path readiness). |
+| `forecast://environment` | `application/json` | Live `probe_environment()` report (extras, models, `SF_*` env vars, Application Default Credentials (ADC), path readiness). |
 | `forecast://schema/run-config` | `application/schema+json` | Full Draft 2020-12 JSON Schema for `RunConfig` and all nested blocks. |
 | `forecast://catalog/models` | `application/json` | All 37 models with family, runtime, package, extra, covariate flags, explainability, and local availability. |
 | `forecast://catalog/metrics` | `application/json` | All 21 evaluation metrics (16 point + 5 interval) with direction and requirements. |
@@ -179,20 +191,22 @@ The [`skills/scale-forecasting/`](https://github.com/statmike/scale-forecasting/
 
 ### 14 MCP Tools (`tools/list` & `tools/call`)
 
+The table below lists all 14 MCP tools, whether they require `[gcp]` or `--allow-launch`, and what each tool returns (including Data-Generating Processes (DGPs), Directed Acyclic Graph (DAG) planning, Adaptive Conformal Inference (ACI), Value at Risk (VaR) / Conditional Value at Risk (CVaR), Frisch–Waugh–Lovell (FWL) partialling, and Mixed-Integer Linear Program (MILP) clearance optimization):
+
 | Tool Name | Requires `[gcp]`? | Requires `--allow-launch`? | Purpose |
 | :--- | :---: | :---: | :--- |
 | `probe_environment` | No | No | Inspect installed extras, available models, `SF_*` variables, `.env.infra`, ADC, 5-path readiness, and Auto-Forecaster tiers/benchmarks (`20` synthetic DGPs + `9` public benchmarks). |
 | `list_catalog` | No | No | Query models (with optional `family` and `available_only` filters), metrics, runtimes, GPUs, extras, views, shipped configs, `benchmarks` (`20` DGPs including `cold_start_short_history` and `regime_shift_volatility_drift`), or `auto_tiers` (exposure tiers & scale regimes). |
 | `inspect_config_schema` | No | No | Inspect the top-level `RunConfig` overview or drill into a specific section/class (`compute`, `backtest`, `FamilyCompute`, etc.). |
 | `validate_and_dry_run` | No | No | Validate a `RunConfig` (dict, JSON string, or file path), compute deterministic `run_id`, estimate workload and approximate `duration_estimate` (`p50`/`p90` wall-clock + USD), resolve per-family DAG nodes, and check local model extras. |
-| `run_playground` | No | No | Run a real Python model on deterministic synthetic panel data via `worker.run_cell` with optional 3-fold backtesting, workbench diagnostics (`include_fva`, `include_horizon_decay`, `include_bias_report`, `include_exceptions`, `include_inventory_policy`, `include_promo_elasticity`, `temporal_reconciliation_method`, `allocate_target`, `scenarios`), Track L/Q risk & prescriptive optimization (`include_tail_risk`, `copula_type` in `("auto", "gaussian", "student_t", "iman_conover", "empirical")`, `include_aci`, `optimize_inventory_params`, `optimize_scenario_params`, `include_clearance`, `optimize_clearance_params`, `include_contract_volume`, `optimize_contract_volume_params`), and Track P similarity diagnostics (`include_similarity`, `similarity_method`, `include_substitutes`, `include_emerging_trends`). |
-| `plan_execution` | Mode-dependent | Only `stage_only` | Plan or emit execution artifacts: `dry_run` (with `duration_estimate`), `emit_airflow` (with `--with-retry`), `feasibility` (live BQ panel + live-calibrated `duration_estimate`), `quota` (live GCP quotas), or `stage_only` (uploads to GCS). |
+| `run_playground` | No | No | Run a real Python model on deterministic synthetic panel data via `worker.run_cell` with optional 3-fold backtesting, workbench diagnostics (`include_fva`, `include_horizon_decay`, `include_bias_report`, `include_exceptions`, `include_inventory_policy`, `include_promo_elasticity`, `temporal_reconciliation_method`, `allocate_target`, `scenarios`), tail-risk & prescriptive optimization (`include_tail_risk`, `copula_type` in `("auto", "gaussian", "student_t", "iman_conover", "empirical")`, `include_aci`, `optimize_inventory_params`, `optimize_scenario_params`, `include_clearance`, `optimize_clearance_params`, `include_contract_volume`, `optimize_contract_volume_params`), and multi-lens similarity diagnostics (`include_similarity`, `similarity_method`, `include_substitutes`, `include_emerging_trends`). |
+| `plan_execution` | Mode-dependent | Only `stage_only` | Plan or emit execution artifacts: `dry_run` (with `duration_estimate`), `emit_airflow` (with `--with-retry`), `feasibility` (live BigQuery panel + live-calibrated `duration_estimate`), `quota` (live Google Cloud quotas), or `stage_only` (uploads to Cloud Storage). |
 | `inspect_registry` | Yes | No | Read-only live BigQuery registry inspection: `doctor`, `recent_runs` (`v_run_summary`), `probe_run` (live runtime reconciliation), or `retry_preview` (surgical cell repair table). |
 | `review_run` | Yes | No | Full data-science, risk, and supply-chain evaluation of a `run_id` (`review_run` + `calibration_report` + optional workbench diagnostics including `include_inventory_policy`, `include_promo_elasticity`, `temporal_reconciliation_method`, `allocate_target`, `include_tail_risk`, `copula_type` in `("auto", "gaussian", "student_t", "iman_conover", "empirical")`, `include_aci`, `optimize_inventory_params`, `optimize_scenario_params`, `include_clearance`, `optimize_clearance_params`, `include_contract_volume`, `optimize_contract_volume_params`, `include_similarity`, `similarity_method`, `include_substitutes`, `include_emerging_trends`): champion models, ensemble lift, leaderboard, online ACI coverage, copula VaR/CVaR tail risk, portfolio inventory replenishment, lifecycle markdown & clearance schedules, vendor contract volume schedules, prescriptive price/promo calendars, and digital-twin similarity diagnostics. |
 | `launch_or_repair_run` | Yes | **Yes** | Safety-gated execution and repair: `run` (launch multi-family DAG), `retry` (submit surgical repair), `settle` (repair stale job rows), `cancel` (stop cloud jobs), or `close_runs`. |
-| `build_auto_config` | Only for BQ table | No | Synthesize a glass-box `RunConfig` and `ConfigBlueprint` (`Forecaster.build_config`) across the 4 exposure tiers (`first_light`, `wide_field`, `deep_sky`, `deep_field`) and 5 `n_series` scale regimes; returns Step 0 `profile_table`, `rationale`, `baseline_models`, `duration_estimate`, and optional emitted Airflow DAG. |
+| `build_auto_config` | Only for BigQuery table | No | Synthesize a glass-box `RunConfig` and `ConfigBlueprint` (`Forecaster.build_config`) across the 4 exposure tiers (`first_light`, `wide_field`, `deep_sky`, `deep_field`) and 5 `n_series` scale regimes; returns Step 0 `profile_table`, `rationale`, `baseline_models`, `duration_estimate`, and optional emitted Airflow DAG. |
 | `run_auto_forecast` | Only for cloud run | Only for cloud run | Execute `Forecaster.auto()` with optional multi-branch `autofocus=True` tournament (including Branch 2c `cold_start_analog_transfer`) across any of the 20 synthetic DGP benchmarks, local CSV/Parquet files, or BigQuery tables; returns Step 0 `profile_table`, `autofocus_ledger`, `baseline_value` ladder, `hierarchy_value`, `model_comparison`, and the **7-Question `practitioner_assessment`**. |
-| `compute_time_series_similarity` | Only for BQ table | No | Compute 7-lens time-series similarity (`hybrid`, `physics_attractor`, `spectral_phase`, `elastic_dtw`, `minirocket`, `structural_signature`, `foundation_latent`), silhouette-optimal behavioral clusters (`cluster_by_similarity_df`), 2D phase-space & econometric embeddings (`embed_series_df`), SKU substitutes (`recommend_substitutes_df`), emerging trend breakouts (`detect_emerging_trends_df`), and top-$k$ digital-twin analog lookup (`query_ts_id`, `mode` in `("full_history", "launch_prefix", "recent_window", "substitutes", "emerging_trends")`) across any of the 20 synthetic DGP benchmarks, local CSV/Parquet files, or BigQuery tables. |
+| `compute_time_series_similarity` | Only for BigQuery table | No | Compute 7-lens time-series similarity (`hybrid`, `physics_attractor`, `spectral_phase`, `elastic_dtw`, `minirocket`, `structural_signature`, `foundation_latent`), silhouette-optimal behavioral clusters (`cluster_by_similarity_df`), 2D phase-space & econometric embeddings (`embed_series_df`), SKU substitutes (`recommend_substitutes_df`), emerging trend breakouts (`detect_emerging_trends_df`), and top-$k$ digital-twin analog lookup (`query_ts_id`, `mode` in `("full_history", "launch_prefix", "recent_window", "substitutes", "emerging_trends")`) across any of the 20 synthetic DGP benchmarks, local CSV/Parquet files, or BigQuery tables. |
 | `optimize_inventory_clearance` | No | No | Solve lifecycle markdown & perishable expiry clearance MILP (`mode="clearance"`, monotone discount ladder, FWL covariate partialling, digital-twin elasticity borrowing, shelf/warehouse `target_space_freed` constraint, bottom-up `hierarchy_rollup`) or vendor contract volume & tiered rebate / Take-or-Pay optimization (`mode="contract_volume"`, `contract_tiers`, `min_contract_volume`, `risk_aversion_lambda`, `cvar_alpha`). |
 | `ask_forecast_registry` | Only for `bigquery_agent` / `probe` / `ensure` | Only for `run_scans=True` | Probe Conversational Analytics & **Knowledge Catalog** readiness (`mode="probe"`), provision/refresh the BigQuery `DataAgent` & Business Glossary (`mode="ensure"`), ask a stateful multi-turn natural-language forecasting question (`mode="auto"` or `mode="bigquery_agent"`, defaulting to the latest `COMPLETED` run and auto-refreshing `source_table` scope when needed), or query an offline synthetic benchmark (`mode="offline"` / `"offline_playground"`). |
 
@@ -210,9 +224,9 @@ In addition to local coding agents and MCP clients, [`scale_forecasting.bq_agent
 
 1. **Strict Allowlisted Object Scope:** `discover_registry_scope` attaches **only** the 5 canonical `REGISTRY_TABLE_NAMES`, the 11 canonical `VIEW_NAMES`, and verified `source_table`s discovered from `run_registry.raw_config` (`$.data.source_table`) — never calling dataset-wide `list_tables`, so ephemeral `_sf_automl_*` staging tables and unrelated user tables in the same dataset are strictly excluded.
 2. **Self-Documenting Registry & Upgrade Backfill:** All source tables, registry tables, and 11 analytical views carry table- and column-level `OPTIONS(description='...')` at creation (`ddl.py`, `views.py`), and `Registry().init()` / `ensure_registry_agent()` automatically backfills missing descriptions onto pre-existing registries created by earlier releases (`sync_existing_descriptions`).
-3. **Knowledge Catalog Business Glossary, DataProfile Scans & 32 Golden SQL Queries:** Syncs 44 forecasting domain terms (`WAPE`, `MASE`, `MSIS`, `FVA`, `Trigg's Tracking Signal`, `SBC`, `THieF`, `snapshot_millis`, etc.) via Knowledge Catalog `EntryLink`s (`<= 8` links per object), optionally triggers Knowledge Catalog `DataScan` profile jobs (`catalogPublishingEnabled=True`), and embeds 32 verified Golden SQL queries plus explicit `SchemaRelationship` join edges in `publishedContext`.
+3. **Knowledge Catalog Business Glossary, DataProfile Scans & 32 Golden SQL Queries:** Syncs 44 forecasting domain terms (Weighted Absolute Percentage Error (`WAPE`), Mean Absolute Scaled Error (`MASE`), Mean Scaled Interval Score (`MSIS`), Forecast Value Added (`FVA`), Trigg's Tracking Signal, Syntetos–Boylan Classification (`SBC`), Temporal Hierarchies for Forecasting (`THieF`), `snapshot_millis`, and more) via Knowledge Catalog `EntryLink`s (`<= 8` links per object), optionally triggers Knowledge Catalog `DataScan` profile jobs (`catalogPublishingEnabled=True`), and embeds 32 verified Golden SQL queries plus explicit `SchemaRelationship` join edges in `publishedContext`.
 4. **Non-Raising Check-and-Run Readiness Probe (`probe_bq_agent_access`):**
-   - `reg.probe_bq_agent()`, `forecaster.probe_bq_agent()`, CLI `python -m scale_forecasting.bq_agent --probe`, and MCP `ask_forecast_registry(mode="probe")` check whether `geminidataanalytics.googleapis.com` and `dataplex.googleapis.com` (**Knowledge Catalog**) are enabled and reachable **without raising**. When disabled or unconfigured, `status.ready` is `False` and `status.setup_hint` provides exact `gcloud services enable ...` instructions, allowing notebooks and CI pipelines to run pure-SQL scorecards (`reg.sop_summary_df()`) unconditionally and execute conversational cells only when ready.
+   - `reg.probe_bq_agent()`, `forecaster.probe_bq_agent()`, CLI `python -m scale_forecasting.bq_agent --probe`, and MCP `ask_forecast_registry(mode="probe")` check whether `geminidataanalytics.googleapis.com` and `dataplex.googleapis.com` (**Knowledge Catalog**) are enabled and reachable **without raising**. When disabled or unconfigured, `status.ready` is `False` and `status.setup_hint` provides exact `gcloud services enable ...` instructions, allowing notebooks and CI pipelines to run pure-SQL Sales and Operations Planning (S&OP) scorecards (`reg.sop_summary_df()`) unconditionally and execute conversational cells only when ready.
 5. **Default-to-Latest-`COMPLETED`-Run & Multi-Surface Access:**
    - **BigQuery Studio UI:** Open **BigQuery Studio → Agents** and chat directly with `scale-forecasting Registry Agent (<dataset>)`.
    - **Python SDK (`Registry` / `Forecaster` / `RunResult` / `PlaygroundRun` / `BakeOff`):**
@@ -226,7 +240,7 @@ In addition to local coding agents and MCP clients, [`scale_forecasting.bq_agent
          receipt = reg.ensure_bq_agent(sync_glossary=True, run_scans=False)
          r1 = reg.ask("Which model won on the latest completed run and what was its pooled WAPE?")
          r2 = reg.ask("Now show me the FVA waterfall stages for that same run.", conversation_id=r1.conversation_id)
-         hist = Forecaster.from_run_id("track-p-p2-live-sim-hierarchy-3mode-01dd2c1edab7").ask(
+         hist = Forecaster.from_run_id("<your-historical-run-id>").ask(
              "Compare all models on this historical run by pooled_wape."
          )
      else:
@@ -280,6 +294,8 @@ LIMIT 50;
 ```
 
 #### B. Explainability, Anomalies, Historical `run_id` Pinning, Cross-Run S&OP & `snapshot_millis` Lineage
+
+The table below shows six additional verified analytical patterns spanning feature attributions, historical run pinning, Out-of-Fold (OOF) anomalies, executive Sales and Operations Planning (S&OP) scorecards, lineage, and direct MCP tool calls:
 
 | Analytical Pattern | SDK / MCP Call | Live Verified Behavior & SQL Target |
 | :--- | :--- | :--- |

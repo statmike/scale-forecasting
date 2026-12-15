@@ -1,38 +1,41 @@
 # `report` (`src/scale_forecasting/report/`)
 
-Self-contained executive HTML and JSON forecast report generator.
+This subpackage builds self-contained interactive HTML and JSON forecast reports (`export_report` and `python -m scale_forecasting.report`). Reports bundle inline SVG charts, diagnostic tables, and an embedded series explorer with zero external CDN dependencies so stakeholders can open them offline in any browser.
 
 ```mermaid
 flowchart TD
-    subgraph In["Data Extraction & Payload"]
+    subgraph In["1. Data Extraction & Payload"]
         E1["extractors.py"]
         E2["payload.py"]
         E1 --> E2
     end
-    subgraph Render["Charts & HTML Assembly"]
+    subgraph Render["2. Charts & HTML Assembly"]
         R1["svg_charts.py"]
         R2["html_renderer.py"]
         R1 --> R2
     end
-    subgraph Entry["Export & CLI Entrypoints"]
+    subgraph Entry["3. Export & CLI Entrypoints"]
         X1["exporter.py"]
         X2["cli.py · __main__.py"]
         X3["__init__.py (Public Facade)"]
         X1 --> X2
         X1 --> X3
     end
-    In --> Render --> Entry
+    E2 --> R1
+    R2 --> X1
 ```
 
 ## Modules in This Subpackage
 
+These eight modules separate frame extraction and metric summarization from SVG rendering, HTML assembly, and CLI export:
+
 | File | Role |
 | :--- | :--- |
-| [`__init__.py`](./__init__.py) | Public facade re-exporting `build_report_payload`, `render_html_report`, `export_report`, and lazy `main`. |
-| [`__main__.py`](./__main__.py) | Module CLI entrypoint (`python -m scale_forecasting.report`). |
-| [`cli.py`](./cli.py) | Standalone CLI demo runner isolated above `playground`. |
-| [`exporter.py`](./exporter.py) | Single-pass HTML and optional JSON report exporter. |
-| [`extractors.py`](./extractors.py) | Target frame extraction, JSON sanitization, and explorer series builders. |
-| [`html_renderer.py`](./html_renderer.py) | Script-safe JSON injection, HTML table builders, CSS/JS templates, and report page assembly. |
-| [`payload.py`](./payload.py) | Executive report payload, diagnostic rollups, and KPI summarization. |
-| [`svg_charts.py`](./svg_charts.py) | Standalone inline SVG renderers for FVA waterfalls and horizon decay curves. |
+| [`__init__.py`](./__init__.py) | Public facade exporting `build_report_payload`, `render_html_report`, `export_report`, and lazy `main`. |
+| [`__main__.py`](./__main__.py) | Package launcher delegating `python -m scale_forecasting.report` to `cli.py`. |
+| [`cli.py`](./cli.py) | Standalone CLI demo runner generating sample reports without cloud dependencies. |
+| [`exporter.py`](./exporter.py) | Writes self-contained HTML reports and optional JSON payloads in a single pass. |
+| [`extractors.py`](./extractors.py) | Extracts tidy forecast frames, sanitizes JSON payloads, and builds per-series explorer datasets. |
+| [`html_renderer.py`](./html_renderer.py) | Handles script-safe JSON injection, HTML tables, inline CSS/JS templates, and full page assembly. |
+| [`payload.py`](./payload.py) | Aggregates executive report summaries, diagnostic rollups, and Key Performance Indicator (KPI) cards. |
+| [`svg_charts.py`](./svg_charts.py) | Renders dependency-free inline SVG Forecast Value Added (FVA) waterfalls and horizon decay curves. |

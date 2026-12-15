@@ -1,32 +1,36 @@
 # `workbench` (`src/scale_forecasting/workbench/`)
 
-Unified analytical, prescriptive, and reporting workbench mixins.
+This subpackage assembles the Forecaster Workbench mixins shared across `Forecaster`, `PlaygroundRun`, and `BakeOff`. Splitting diagnostics, prescriptive solvers, similarity, and reporting into focused mixins keeps the top-level SDK classes lean while exposing one consistent analytical API locally and over BigQuery runs.
 
 ```mermaid
 flowchart TD
-    INIT["__init__.py (Public Facade)"]
-    M0["diagnostics_mixin.py"]
-    M1["optimization_mixin.py"]
-    M2["playground_commercial.py"]
-    M3["playground_similarity.py"]
-    M4["prescriptive_mixin.py"]
-    M5["reporting_mixin.py"]
-    M3 --> M2
-    M0 --> INIT
-    M1 --> INIT
-    M2 --> INIT
-    M4 --> INIT
-    M5 --> INIT
+    subgraph Core["1. Core Analytical & Prescriptive Mixins"]
+        M0["diagnostics_mixin.py<br/>FVA · bias · decay · scenarios"]
+        M4["prescriptive_mixin.py<br/>THieF · goal-seek · elasticity · NPI"]
+        M1["optimization_mixin.py<br/>ACI · copula · inventory · pricing"]
+    end
+
+    WB["2. WorkbenchMixin + reporting_mixin.py<br/>Anomalies · HTML report · S&OP · chat"]
+
+    PG1["3. playground_similarity.py<br/>7-lens similarity & substitutes"]
+    PG2["4. playground_commercial.py<br/>Clearance · contracts · assortment"]
+
+    INIT["5. __init__.py<br/>WorkbenchMixin & PlaygroundWorkbenchMixin"]
+
+    M0 & M4 & M1 --> WB
+    WB --> PG1 --> PG2 --> INIT
 ```
 
 ## Modules in This Subpackage
 
+These seven files organize the workbench methods by domain so each mixin depends only on its underlying pure subpackage:
+
 | File | Role |
 | :--- | :--- |
-| [`__init__.py`](./__init__.py) | Unified analytical, prescriptive, and reporting workbench mixins. |
-| [`diagnostics_mixin.py`](./diagnostics_mixin.py) | FVA, horizon decay, bias, rollup, inventory policy, and scenario workbench methods. |
-| [`optimization_mixin.py`](./optimization_mixin.py) | ACI, copula trajectories, tail risk, inventory/scenario optimization, and realized scoring. |
-| [`playground_commercial.py`](./playground_commercial.py) | Commercial clearance, contract volume, assortment, prepack, and rebalancing Playground methods. |
-| [`playground_similarity.py`](./playground_similarity.py) | Similarity, clustering, analog search, and substitute workbench methods for Playground. |
-| [`prescriptive_mixin.py`](./prescriptive_mixin.py) | Temporal reconciliation, goal-seek, monotonicity, promo elasticity, and cold-start methods. |
-| [`reporting_mixin.py`](./reporting_mixin.py) | Anomalies, change-points, exceptions, HTML report export, S&OP, and BQ Agent chat methods. |
+| [`__init__.py`](./__init__.py) | Composes `WorkbenchMixin` and `PlaygroundWorkbenchMixin` from the domain mixins below. |
+| [`diagnostics_mixin.py`](./diagnostics_mixin.py) | Binds Forecast Value Added (FVA), horizon decay, Trigg bias, temporal rollups, inventory policy, and scenario simulations. |
+| [`optimization_mixin.py`](./optimization_mixin.py) | Binds Adaptive Conformal Inference (ACI), copula trajectories, tail risk, portfolio inventory, pricing optimization, and realized scoring. |
+| [`playground_commercial.py`](./playground_commercial.py) | Binds offline clearance markdown, contract volume, assortment delisting, pre-pack, and rebalancing solvers onto `PlaygroundRun`. |
+| [`playground_similarity.py`](./playground_similarity.py) | Binds 7-lens similarity, analog clustering, launch matching, and substitute search onto `PlaygroundRun`. |
+| [`prescriptive_mixin.py`](./prescriptive_mixin.py) | Binds Temporal Hierarchies (THieF), Goal-Seek target allocation, `@monotone`, promo elasticity, and New Product Introduction (NPI) cold-start transfer. |
+| [`reporting_mixin.py`](./reporting_mixin.py) | Binds anomaly/change-point detection, exception queues, HTML report export, Sales and Operations Planning (S&OP) summaries, and BigQuery `DataAgent` chat. |

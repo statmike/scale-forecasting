@@ -77,7 +77,7 @@ flowchart TD
 
 ## Persona Map — 5 enterprise personas & entry surfaces
 
-Different practitioners enter `scale-forecasting` at different layers while sharing the **exact same `RunConfig`, `run_id`, and BigQuery registry**:
+Different roles enter `scale-forecasting` at different layers while sharing the **exact same `RunConfig`, `run_id`, and BigQuery registry**. Use the map below to jump straight to the tools, notebooks, and zoom levels that fit your work:
 
 ```mermaid
 flowchart TD
@@ -93,7 +93,7 @@ flowchart TD
         P_EX --> D_SOP
     end
 
-    HUB["Shared Platform Contract<br/>Validated RunConfig · Deterministic run_id · 5-Table / 11-View Registry"]
+    HUB["Shared Platform Contract<br/>Validated RunConfig · Deterministic run_id<br/>5-Table / 11-View BigQuery Registry"]
 
     subgraph BAND_BOT["Cloud Infrastructure, FinOps & MLOps Roles"]
         P_CA["4. Cloud Architect & FinOps<br/>VPC/IAM · Iceberg · cost"]
@@ -121,6 +121,8 @@ flowchart TD
     class P_ML,D_OPS route
 ```
 
+Each row below maps a persona (including Hyperparameter Optimization (HPO), Sales and Operations Planning (S&OP), Linear / Mixed-Integer Linear Programming (LP/MILP), and Model Context Protocol (MCP) surfaces) to its primary entrypoints and notebooks:
+
 | Persona | Key Entrypoints (SDK / CLI / SQL) | Recommended Notebooks | Zoom Levels to Read First |
 | :--- | :--- | :--- | :--- |
 | **1. Data Scientist & Quant Forecaster** | `playground.bakeoff()`, `Forecaster.auto(..., autofocus=True)`, `Forecaster.evolve()`, `variant_matrix()`, `@register` plugins | [`00`](./notebooks/00_model_playground.ipynb), [`05`](./notebooks/05_covariates_and_global_models.ipynb), [`07`](./notebooks/07_hpo_backtesting_and_ensembles.ipynb), [`09`](./notebooks/09_custom_models_and_metrics.ipynb), [`11`](./notebooks/11_auto_forecaster_and_autofocus.ipynb) | [Level 2](#level-2--stage-1a-authoring-auto-compiling-ablating--evolving-a-runconfig), [Level 5](#level-5--stage-2b-forecasting-science-inside-the-worker-5a5e), [Level 7](#level-7--stage-3b-the-forecaster-workbench--6-pillars--prescriptive-solvers) |
@@ -133,11 +135,11 @@ flowchart TD
 
 ## Level 1 — Stage 0: Two-Stage Cloud Deployment, 100k Seeding & Zero-Rebuild Code Delivery
 
-Before the first cloud forecast runs, `scale-forecasting` separates **immutable dependency substrates** from **instant-iteration Python source code**:
+Before the first cloud forecast runs, `scale-forecasting` separates **immutable dependency substrates** from **fast-iterating Python source code**:
 
-1. **Pure-Core Packaging (`13` Extras in `pyproject.toml`):** Base `pip install scale-forecasting` installs **zero Google Cloud SDKs**; `[gcp]` is the single home of every Google client, composed cleanly into `spark`, `ray`, `submit`, and the 6 `models-*` extras.
-2. **Two-Stage Terraform (`terraform/bootstrap` + `12` Modules in `terraform/main`):** Provisions remote state, APIs, private VPC/PSC-I networking, least-privilege service accounts, GCS buckets, BigQuery + BigLake Apache Iceberg tables, Artifact Registry container + packed worker `venv`, Colab Enterprise `sf-main` runtime template, budget alerts, and an automated **100,000-series seed batch** (`seed_spark.py` across 5 archetypes).
-3. **Zero-Rebuild Code Delivery (`code_delivery.py`):** `src/scale_forecasting/` is **never baked into the Docker image** (`test_code_delivery.py`). Submitters zip `src/` and upload it per run, so local edits or new 1-file model plugins execute on the very next cloud job in seconds without rebuilding containers.
+1. **Pure-Core Packaging (`13` Extras in `pyproject.toml`):** Base `pip install scale-forecasting` installs **zero Google Cloud SDKs**. The `[gcp]` extra is the single home of every Google client, composed cleanly into `spark`, `ray`, `submit`, and the 6 `models-*` extras.
+2. **Two-Stage Terraform (`terraform/bootstrap` + `12` Modules in `terraform/main`):** Provisions remote state, APIs, private Virtual Private Cloud (VPC) and Private Service Connect Interface (PSC-I) networking, least-privilege service accounts, Cloud Storage buckets, BigQuery + BigLake Apache Iceberg tables, the shared Artifact Registry container and packed worker `venv`, the Colab Enterprise `sf-main` runtime template, budget alerts, and an automated **100,000-series seed batch** (`seed_spark.py` across 5 archetypes).
+3. **Zero-Rebuild Code Delivery (`code_delivery.py`):** `src/scale_forecasting/` is **never baked into the Docker image** (`test_code_delivery.py`). Submitters zip `src/` and upload it per run, so local edits or new 1-file model plugins execute on the next cloud job in seconds without rebuilding containers.
 
 ```mermaid
 flowchart TD
@@ -160,7 +162,7 @@ flowchart TD
         SEED --> ZIP
     end
 
-    READY["Ready Cloud Substrate (Zero Idle Compute at Rest)"]
+    READY["Ready Cloud Substrate<br/>(Zero Idle Compute at Rest)"]
 
     EXT_PKG & TF3 & ZIP --> READY
 
@@ -171,6 +173,8 @@ flowchart TD
     class SEED,READY data
     class ZIP route
 ```
+
+The traceability table below links each deployment block to its source modules, guides, and verification tests:
 
 | Diagram Block | Source Modules | Guides & Notebooks | Tests & Smokes |
 | :--- | :--- | :--- | :--- |
@@ -183,11 +187,11 @@ flowchart TD
 
 ## Level 2 — Stage 1A: Authoring, Auto-Compiling, Ablating & Evolving a `RunConfig`
 
-Zooming into **`Create a Config File (JSON)`**: whether hand-authored across the **12 root `RunConfig` fields**, compiled automatically by the **Glass-Box Auto-Forecaster** (`Forecaster.build_config()` / `Forecaster.auto()` — calibrated offline with AlphaEvolve across `20` synthetic DGPs and `9` public benchmarks, running with **0 runtime LLM calls**), or mutated via opt-in **`Forecaster.evolve()`**, every path produces the **exact same validated `RunConfig`**, expands `<base_model>@<tag>` ablation variants (`variant_matrix()`), and hashes to a **deterministic `<slug>-<12hex>` `run_id`**.
+Zooming into **`Create a Config File (JSON)`**: every experiment starts from the same validated **12-field `RunConfig`** regardless of how it is produced. You can write it by hand, compile it with the **Glass-Box Auto-Forecaster** (`Forecaster.build_config()` / `Forecaster.auto()`, evolved offline with AlphaEvolve across `20` synthetic Data-Generating Processes (DGPs) and `9` public benchmarks with **zero runtime LLM calls**), or refine blocks with opt-in **`Forecaster.evolve()`**. All three paths expand `<base_model>@<tag>` ablation variants (`variant_matrix()`) and hash to a deterministic `<slug>-<12hex>` `run_id`.
 
 ```mermaid
 flowchart TD
-    SRC["Source Panel & Covariates<br/>BigQuery · Iceberg · DataFrame · 29 Benchmarks"]
+    SRC["Source Panel & Covariates<br/>BigQuery · Iceberg · DataFrame<br/>29 Synthetic & Public Benchmarks"]
 
     subgraph A["Path A · Hand-Crafted"]
         SCHEMA["JSON Schema<br/>run_config.schema.json"]
@@ -208,8 +212,8 @@ flowchart TD
         EV --> GUARD
     end
 
-    VALID["Frozen Validated RunConfig (extra='forbid')"]
-    RUNID["Deterministic run_id (slug-12hex · Strips Plumbing)"]
+    VALID["Frozen Validated RunConfig<br/>(strict extra='forbid')"]
+    RUNID["Deterministic run_id (slug-12hex)<br/>Strips operational plumbing"]
 
     SRC --> MANUAL & PROF & EV
     MANUAL & AF & GUARD --> VALID --> RUNID
@@ -222,6 +226,8 @@ flowchart TD
     class GUARD,RUNID route
 ```
 
+The table below maps each configuration, profiling, evolution, and identity block (including Syntetos–Boylan Classification (SBC) profiling and Abstract Syntax Tree (AST) evolution guards) to its modules and tests:
+
 | Diagram Block | Source Modules | Guides & Notebooks | Tests & Smokes |
 | :--- | :--- | :--- | :--- |
 | **12-Block `RunConfig`, Schema & `@tag` Ablations** | [`config.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/config.py), [`agent_surfaces.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/agent_surfaces.py) | [configuration_reference.md](./configuration_reference.md), [forecaster_workbench.md](./forecaster_workbench.md) | [`test_config.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/unit/test_config.py), [`test_config_coverage.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/unit/test_config_coverage.py), [`test_phase_g5_variants_and_borrowing.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/unit/test_phase_g5_variants_and_borrowing.py) |
@@ -233,11 +239,11 @@ flowchart TD
 
 ## Level 3 — Stage 1B: The 5 Execution Paths, Preflight & Duration/Cost Predictor
 
-Zooming into **`Launch & Orchestrate`**: one `RunConfig` executes identically across **5 launch paths** with zero code forks — backed by offline wall-clock/cost estimation (`predict_run_duration`), read-only cloud `--feasibility` and `--quota` checks, and staged native CLI emission (`--stage-only`).
+Zooming into **`Launch & Orchestrate`**: one `RunConfig` runs identically across **5 launch paths** with zero code forks. Before compute launches, offline duration and cost prediction (`predict_run_duration`), read-only cloud `--feasibility` and `--quota` checks, and staged native CLI emission (`--stage-only`) let you verify a run safely.
 
 ```mermaid
 flowchart TD
-    CFG["Validated RunConfig + Deterministic run_id"]
+    CFG["Validated RunConfig<br/>+ Deterministic run_id"]
 
     subgraph LOCAL_BAND["Local & Preflight Paths (1–2)"]
         OFF["Path 1 · Offline Sandbox<br/>playground · dry_run<br/>predict_run_duration"]
@@ -252,7 +258,7 @@ flowchart TD
         AIR["Path 5 · Composer 3<br/>--emit-airflow DAG<br/>open -> run -> close"]
     end
 
-    JL["Shared Cloud Spine (job_launch.py + lifecycle.py)<br/>run_registry Header · Pinned snapshot_millis · Per-Family run_jobs"]
+    JL["Shared Cloud Spine (job_launch.py + lifecycle.py)<br/>run_registry Header · Pinned snapshot_millis<br/>Per-Family run_jobs"]
 
     CFG --> OFF & PRE
     LOCAL_OUT -.->|"Promote"| MAIN
@@ -270,6 +276,8 @@ flowchart TD
     class LOCAL_OUT decision
 ```
 
+The table below maps each of the five execution paths (from local sandbox through Directed Acyclic Graph (DAG) submission and Model Context Protocol (MCP) dispatch) to its modules and tests:
+
 | Diagram Block | Source Modules | Guides & Notebooks | Tests & Smokes |
 | :--- | :--- | :--- | :--- |
 | **Path 1 — Pure-Offline Sandbox & Duration Predictor** | [`playground.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/playground/__init__.py), [`launch_plan.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/launch_plan.py), [`profiling/duration.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/profiling/duration.py) | [getting_started.md](./getting_started.md), [cost_estimates.md](./cost_estimates.md), [Notebook 00](./notebooks/00_model_playground.ipynb) | [`test_playground.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/unit/test_playground.py), [`test_core_install.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/unit/test_core_install.py), [`test_launch_plan.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/unit/test_launch_plan.py) |
@@ -282,11 +290,13 @@ flowchart TD
 
 ## Level 4 — Stage 2A: Parallel Per-Family Routing, Sizing, GPU Audit & 7 Cloud Runtimes
 
-Zooming into **`Parallel Family DAG Router -> 2. Zero-Idle Compute on Google Cloud`**: `dag.plan_dag` fans active families out concurrently (`statistical`, `ml`, `deep_learning`, `automl`, `native`) so fast CPU batches tear down immediately without idling behind GPU trainers. `resources/` sizes pools across `CPU`, `T4`, `L4`, `A100`, and `A100_80GB`; `capacity.py` + `compute_fallback.py` walk regions on stockouts; workers read `snapshot_millis`-pinned Arrow slices directly via Storage Read API `row_restriction` (`order_chunks_lpt`); and `device_audit.py` stamps `device_verdict` (`ENGAGED_UTILISED` vs. unused GPU warning) onto `run_jobs`.
+Zooming into **`Parallel Family DAG Router -> 2. Zero-Idle Compute on Google Cloud`**: `dag.plan_dag` dispatches active model families in parallel (`statistical`, `ml`, `deep_learning`, `automl`, `native`) so fast CPU jobs tear down immediately rather than waiting on GPU trainers.
+
+Before launch, `resources/` sizes compute pools across `CPU`, `T4`, `L4`, `A100`, and `A100_80GB`, while `capacity.py` and `compute_fallback.py` handle regional stockouts. Workers read `snapshot_millis`-pinned Arrow slices via BigQuery Storage Read API `row_restriction` using Longest Processing Time first (LPT) ordering (`order_chunks_lpt`), and `device_audit.py` stamps `device_verdict` (`ENGAGED_UTILISED` vs. unused GPU warning) onto `run_jobs`.
 
 ```mermaid
 flowchart TD
-    SRC_PIN["BigQuery Source Panel (Pinned snapshot_millis)<br/>Storage Read API Arrow Streams · [start_id, end_id] Pushdown"]
+    SRC_PIN["BigQuery Source Panel (Pinned snapshot_millis)<br/>Storage Read API Arrow Streams<br/>[start_id, end_id] Pushdown"]
     DAG["Parallel Family Router & Sizer (37 Models Total)<br/>dag.plan_dag · ResourceSlot · Regional Fallback"]
 
     subgraph LANE_PY["Lane 1 · Python Families -> 5 Runtimes"]
@@ -308,7 +318,7 @@ flowchart TD
         F_NAT --> RT_BQ
     end
 
-    AUDIT["Telemetry & GPU Audit (device_audit.py)<br/>Stamps Sizing, Timing & GPU device_verdict onto run_jobs"]
+    AUDIT["Telemetry & GPU Audit (device_audit.py)<br/>Stamps Sizing, Timing & GPU device_verdict<br/>onto run_jobs"]
 
     SRC_PIN --> DAG
     DAG --> F_PY & F_AML & F_NAT
@@ -322,6 +332,8 @@ flowchart TD
     class RT_DIST,RT_SHARD,RT_AM,RT_BQ compute
 ```
 
+The table below traces the Directed Acyclic Graph (DAG) router, Compute Engine (GCE) / Google Kubernetes Engine (GKE) / Spark / Ray / Vertex AI engines, and live smoke configs:
+
 | Diagram Block | Source Modules | Guides & Notebooks | Tests & Smokes |
 | :--- | :--- | :--- | :--- |
 | **Family DAG, Sizing, Fallback & GPU Audit** | [`dag.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/dag.py), [`router.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/router.py), [`shared_clusters.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/shared_clusters.py), [`capacity.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/capacity.py), [`compute_fallback.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/compute_fallback.py), [`device_audit.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/device_audit.py), [`resources/`](https://github.com/statmike/scale-forecasting/tree/main/src/scale_forecasting/resources) | [choosing_a_runtime.md](./choosing_a_runtime.md), [quota_and_scale.md](./quota_and_scale.md), [cost_estimates.md](./cost_estimates.md) | [`test_dag.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/unit/test_dag.py), [`test_resources.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/unit/test_resources.py), [`test_capacity.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/unit/test_capacity.py), [`test_compute_fallback.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/unit/test_compute_fallback.py), [`test_device_audit.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/unit/test_device_audit.py), [`10_mixed_runtimes.json`](https://github.com/statmike/scale-forecasting/blob/main/configs/smokes/10_mixed_runtimes.json) |
@@ -333,7 +345,7 @@ flowchart TD
 
 ## Level 5 — Stage 2B: Forecasting Science Inside the Worker (`5A`–`5E`)
 
-Zooming inside an executing task: **the unit of work is byte-identical across laptop, Spark, Ray, Vertex, GCE, and GKE**. The vertical spine below shows the end-to-end execution order inside every run, and sub-diagrams **`5A`–`5E`** unpack our entire forecasting methodology:
+Zooming inside an executing task: **the unit of work is byte-identical across laptop, Spark, Ray, Vertex AI, Compute Engine (GCE), and Google Kubernetes Engine (GKE)**. The vertical flow below outlines the end-to-end execution sequence inside each run (covering Syntetos–Boylan Classification (SBC), New Product Introduction (NPI) cold-start transfer, Hyperparameter Optimization (HPO), Adaptive Conformal Inference (ACI), and Temporal Hierarchies (`THieF`)), and sub-diagrams **`5A`–`5E`** unpack each layer in detail:
 
 ```mermaid
 flowchart TD
@@ -351,14 +363,14 @@ flowchart TD
         W1 --> W2 --> W3
     end
 
-    WRITE_W["Storage Write API Append (Base Predictions, OOF & Metadata)"]
+    WRITE_W["Storage Write API Append<br/>(Base Predictions, OOF & Metadata)"]
 
     subgraph POST_W["3. Coherence & Consensus"]
         P1["9 Reconciliation Methods<br/>Spatial · THieF · cross_temporal_mint"]
         P2["8 Ensemble Strategies<br/>In-Run · reensemble · ensemble_runs"]
     end
 
-    WRITE_POST["Storage Write API Append -> 5 Registry Tables"]
+    WRITE_POST["Storage Write API Append<br/>-> 5 Registry Tables"]
 
     F3 & W3 --> WRITE_W --> P1 & P2 --> WRITE_POST
 
@@ -370,7 +382,7 @@ flowchart TD
 
 ### 5A. All 37 models, 5 model families & the 31 `<model>@<tag>` variant modifiers
 
-Every model inherits from [`BaseModel`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/models/base_model.py), declares its covariate flags (`supports_future_covariates`, `supports_past_covariates`, `supports_static_covariates`), training modes (`local`, `global`, `hybrid`), GPU affinity (`gpu_useful`), fast origin updates (`recondition`), and 2-tier explainability (`feature_attributions` + horizon-step `explain`), and composes orthogonally with **31 `@tag` modifiers**:
+Every model inherits from [`BaseModel`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/models/base_model.py), declares its covariate flags (`supports_future_covariates`, `supports_past_covariates`, `supports_static_covariates`), training modes (`local`, `global`, `hybrid`), GPU affinity (`gpu_useful`), fast origin updates (`recondition`), and two-tier explainability (`feature_attributions` + horizon-step `explain`). Any registered model composes orthogonally with **31 `@tag` modifiers**:
 
 ```mermaid
 flowchart TD
@@ -565,6 +577,8 @@ flowchart TD
     class E_SCOPE,E_CALC,E_STACK decision
 ```
 
+The table below traces sub-diagrams **`5A`–`5E`** to their Python modules, reference guides, notebooks, and tests:
+
 | Diagram Block | Source Modules | First-Visual Reference Guides & Notebooks | Tests & Smokes |
 | :--- | :--- | :--- | :--- |
 | **`5A` — 37 Models, 5 Families & 31 `@tag` Modifiers** | [`models/`](https://github.com/statmike/scale-forecasting/tree/main/src/scale_forecasting/models), [`models/base_model.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/models/base_model.py), [`config.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/config.py) | [models_reference.md](./models_reference.md), [adding_a_model.md](./adding_a_model.md), [Notebook 00](./notebooks/00_model_playground.ipynb), [Notebook 09](./notebooks/09_custom_models_and_metrics.ipynb) | [`test_models_contract.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/unit/test_models_contract.py), [`test_worker_model_matrix.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/unit/test_worker_model_matrix.py), [`test_phase_g5_variants_and_borrowing.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/unit/test_phase_g5_variants_and_borrowing.py), [`21_full_catalogue.json`](https://github.com/statmike/scale-forecasting/blob/main/configs/smokes/21_full_catalogue.json) |
@@ -652,6 +666,8 @@ flowchart TD
     class SQL_DIRECT decision
 ```
 
+The table below maps the always-on BigQuery registry tables, 11 analytical SQL views (including Sales and Operations Planning (S&OP) scorecards), and opt-in Knowledge Catalog and `DataAgent` layers to their implementation and test suites:
+
 | Diagram Block | Source Modules | Guides & Notebooks | Tests & Smokes |
 | :--- | :--- | :--- | :--- |
 | **5 Registry Tables & Self-Documenting Metadata** | [`registry/ddl.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/registry/ddl.py), [`registry/metadata.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/registry/metadata.py), [`registry/tables.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/registry/tables.py) | [output_schemas.md](./output_schemas.md), [api/registry_ops.md](./api/registry_ops.md) | [`test_ddl.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/unit/test_ddl.py), [`test_bq_agent.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/unit/test_bq_agent.py), [`ddl_deployment.sql`](https://github.com/statmike/scale-forecasting/blob/main/tests/unit/snapshots/ddl_deployment.sql) |
@@ -663,7 +679,7 @@ flowchart TD
 
 ## Level 7 — Stage 3B: The Forecaster Workbench — 6 Pillars & Prescriptive Solvers
 
-Zooming into **`Forecaster Workbench`** ([`workbench.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/workbench/__init__.py)): **every diagnostic, causal decomposition, similarity search, copula simulator, and LP/MILP optimizer runs identically on both live cloud `Forecaster` objects and zero-GCP `playground.bakeoff()` results**, turning forecasts into auditable commercial and supply-chain decisions:
+Zooming into **`Forecaster Workbench`** ([`workbench.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/workbench/__init__.py)): every diagnostic, causal decomposition, similarity search, copula simulator, and Linear / Mixed-Integer Linear Programming (LP/MILP) optimizer runs identically on both live cloud `Forecaster` objects and zero-cloud `playground.bakeoff()` results. Together, these six pillars turn forecasts into auditable commercial and supply-chain decisions — covering Forecast Value Added (FVA), Adaptive Conformal Inference (ACI), Value at Risk / Conditional Value at Risk (`VaR`/`CVaR`), Goal-Seek Quadratic Programming (QP), and Reorder Point / Safety Stock (`ROP`/`SS`) policies:
 
 ```mermaid
 flowchart TD
@@ -683,7 +699,7 @@ flowchart TD
         WB4 --> WB5 --> WB6
     end
 
-    REPORT["12-Tab Self-Contained HTML & JSON Report (export_report)"]
+    REPORT["12-Tab Self-Contained HTML & JSON Report<br/>(export_report)"]
 
     IN_WB --> WB1 & WB4
     WB3 & WB6 --> REPORT
@@ -695,6 +711,8 @@ flowchart TD
     class WB1,WB2,WB3 compute
     class WB4,WB5,WB6,REPORT decision
 ```
+
+The table below maps all six Forecaster Workbench pillars to their methods, source modules, guides, and verification suites:
 
 | Workbench Pillar & Key Methods | Source Modules | Guides & Notebooks | Tests & Smokes |
 | :--- | :--- | :--- | :--- |
@@ -711,13 +729,13 @@ flowchart TD
 
 Zooming into **AI Agent Integration, Day-2 Operations, and Repository Drift Guards**:
 
-1. **5 Repository AI Agent Surfaces + 5 Conversational `DataAgent` Surfaces:** Connects IDE/CLI coding agents (**Google Antigravity `agy`**, **Claude Code**, **Cursor**, **VS Code Copilot**, **Windsurf**) via `SKILL.md` (`npx skills add statmike/scale-forecasting`), the pure-Python `stdio` **MCP server (`7` resources, `14` tools)**, `run_config.schema.json`, and `llms.txt` / `llms-full.txt` — while exposing the BigQuery `DataAgent` across **5 chat surfaces** (BigQuery Studio UI, check-and-run SDK/Notebooks `probe_bq_agent` + `ask()`, CLI `--ask`, MCP `ask_forecast_registry`, and `output.ensure_bq_agent = true`).
-2. **Day-2 Lifecycle & Surgical Repair:** Live cloud probes (`probes/`) reconcile mid-flight batch/cluster/pod states, while `retry_run` re-fits **only failed or missing `(ts_id, model)` cells** without recomputing healthy ones.
-3. **3-Tier Test & Automated Drift-Lock Gate:** Pre-commit/pre-push hooks (`make hooks`), 12-case pathological torture & SQL-injection suites, live `@gcp`/`@spark`/`@ray` + 13-notebook headless Colab acceptance, and the 42-smoke live infrastructure harness keep code, schemas, and docs permanently aligned.
+1. **5 Repository AI Agent Surfaces + 5 Conversational `DataAgent` Surfaces:** Connects IDE and CLI coding agents (**Google Antigravity `agy`**, **Claude Code**, **Cursor**, **VS Code Copilot**, **Windsurf**) via `SKILL.md` (`npx skills add statmike/scale-forecasting`), the pure-Python `stdio` **Model Context Protocol (MCP) server (`7` resources, `14` tools)**, `run_config.schema.json`, and `llms.txt` / `llms-full.txt`. Simultaneously exposes the BigQuery `DataAgent` across **5 chat surfaces**: BigQuery Studio UI, check-and-run Python SDK/Notebooks (`probe_bq_agent` + `ask()`), CLI `--ask`, MCP `ask_forecast_registry`, and `output.ensure_bq_agent = true`.
+2. **Day-2 Lifecycle & Surgical Repair:** Live cloud probes (`probes/`) reconcile mid-flight batch, cluster, and pod states. When individual series fail, `retry_run` re-fits **only failed or missing `(ts_id, model)` cells** without recomputing healthy ones.
+3. **3-Tier Test & Automated Drift-Lock Gate:** Pre-commit and pre-push hooks (`make hooks`), 12-case pathological torture and SQL-injection suites, live `@gcp`/`@spark`/`@ray` and 13-notebook headless Colab acceptance tests, and the 42-smoke live infrastructure harness keep code, schemas, and documentation permanently aligned.
 
 ```mermaid
 flowchart TD
-    CORE_SRC["Canonical Python Registries & Governed BigQuery Dataset"]
+    CORE_SRC["Canonical Python Registries<br/>& Governed BigQuery Dataset"]
 
     subgraph AGENTS["1. AI & Chat Surfaces"]
         AG_REPO["5 Repo Agent Surfaces<br/>skills.sh · SKILL.md · Schema<br/>MCP (7 Resources, 14 Tools)<br/>llms.txt · plugin.json"]
@@ -747,6 +765,8 @@ flowchart TD
     class OP1,OP2,T_OFF,T_LIVE route
 ```
 
+The traceability table below maps each agent surface, Day-2 operations module, and Continuous Integration (CI) verification harness to its source code and tests:
+
 | Diagram Block | Source Modules | Guides & Notebooks | Tests & Smokes |
 | :--- | :--- | :--- | :--- |
 | **5 Repository AI Agent Surfaces & MCP** | [`agent_surfaces.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/agent_surfaces.py), [`mcp.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/mcp.py) (`scale_forecasting.mcp`), [`skills/scale-forecasting/SKILL.md`](https://github.com/statmike/scale-forecasting/blob/main/skills/scale-forecasting/SKILL.md), [`plugin.json`](https://github.com/statmike/scale-forecasting/blob/main/plugin.json) | [agent_and_mcp_guide.md](./agent_and_mcp_guide.md), [api/agent_surfaces.md](./api/agent_surfaces.md), [api/mcp.md](./api/mcp.md) | [`test_agent_surfaces.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/unit/test_agent_surfaces.py), [`test_mcp_server.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/unit/test_mcp_server.py) |
@@ -759,6 +779,8 @@ flowchart TD
 ## Appendix — Zoom index & auto-synced repository inventory
 
 ### Progressive zoom index
+
+Use the index below to jump directly to any architectural stage in this walkthrough:
 
 | System Stage | Section | What Is Unpacked |
 | :--- | :--- | :--- |

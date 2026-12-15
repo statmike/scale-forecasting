@@ -1,132 +1,78 @@
 # Running a forecast and reviewing it
 
-This is the end-to-end path: submit a run, watch it land, review which model won, and (optionally)
-re-ensemble it — all from the config you wrote (see the
-[configuration reference](./configuration_reference.md)). No image rebuild is ever part of this loop;
-your `src/` ships at submit time (see [editing code without rebuilding](./editing_code_without_rebuilding.md)).
+Running a production forecast in `scale-forecasting` follows one repeatable loop: preflight your config offline, launch all active model families in parallel, monitor progress, review accuracy and explanations, and optionally re-ensemble or tidy the registry.
+
+No container image rebuild ever sits in this loop because your `src/` code ships at submit time (see [editing code without rebuilding](./editing_code_without_rebuilding.md)). Every config knob referenced here is documented in the [configuration reference](./configuration_reference.md).
+
+The flowchart below outlines the six stages of a run from preflight through registry management.
 
 ```mermaid
 flowchart TD
     S1["1. Preflight<br/>--dry-run / --feasibility"] --> S2["2. Submit<br/>main.run / Forecaster.run"]
-    S2 --> S3["3. Watch & Probe<br/>monitor_run / --probe"]
-    S3 --> S4["4. Review, Explain, Decompose & Simulate<br/>review_run / attributions_df / promo_elasticity_df / simulate_scenarios / calibration_report"]
+    S2 --> S3["3. Watch &amp; Probe<br/>monitor_run / --probe"]
+    S3 --> S4["4. Review, Explain &amp; Simulate<br/>review_run · attributions_df<br/>promo_elasticity_df · calibration_report"]
     S4 --> S5["5. Re-ensemble (Optional)<br/>ensemble_run"]
     S4 --> S6["6. Manage Registry<br/>registry.ops"]
 ```
 
 ## Prerequisites
 
-- A deployed environment (see [deploying on GCP](./deploying_on_gcp.md)) — or point at any project
-  where the registry tables exist.
-- The `SF_*` identity in your environment (the same identity every writer uses):
+You need a deployed environment (see [deploying on GCP](./deploying_on_gcp.md)) — or any project containing the registry tables — plus the `SF_*` environment variables summarized below.
 
-  | Variable | Required | Default | Meaning |
-  |----------|----------|---------|---------|
-  | `SF_PROJECT_ID` | yes | — | GCP project. |
-  | `SF_CONNECTION` | yes | — | BigLake connection ref, `project.region.name`. |
-  | `SF_WAREHOUSE_URI` | yes | — | GCS warehouse root, `gs://<bucket>/warehouse`. |
-  | `SF_DATASET_ID` | no | `scale_forecasting` | Dataset holding the **source** panel (and, by default, the registry). |
-  | `SF_REGISTRY_DATASET_ID` | no | `SF_DATASET_ID` | Dataset holding the **registry** — set it only to split the two. |
-  | `SF_REGION` | no | `us-central1` | Region. |
-  | `SF_LOG_LEVEL` | no | `INFO` | Log level for every `python -m scale_forecasting.<module>` command. The package itself attaches no handlers (library convention: one `NullHandler`, records propagate), so inside Airflow or a notebook the host's logging configuration applies instead. |
+| Variable | Required | Default | Meaning |
+| :--- | :--- | :--- | :--- |
+| `SF_PROJECT_ID` | yes | — | Google Cloud project ID. |
+| `SF_CONNECTION` | yes | — | BigLake connection ref, `project.region.name`. |
+| `SF_WAREHOUSE_URI` | yes | — | Cloud Storage warehouse root, `gs://<bucket>/warehouse`. |
+| `SF_DATASET_ID` | no | `scale_forecasting` | Dataset holding the **source** panel (and, by default, the registry). |
+| `SF_REGISTRY_DATASET_ID` | no | `SF_DATASET_ID` | Dataset holding the **registry** — set it only to split the two. |
+| `SF_REGION` | no | `us-central1` | Google Cloud region. |
+| `SF_LOG_LEVEL` | no | `INFO` | Log level for every `python -m scale_forecasting.<module>` command. The package attaches only a `NullHandler`, so Airflow or notebook host logging applies when imported as a library. |
 
-  `SF_REGISTRY_DATASET_ID` exists because the registry and the source panel have different
-  lifetimes. The registry is churn — you clear it, you keep several of them side by side, you tear
-  one down after an experiment. The source panel is a Spark seed job over millions of rows that you
-  rebuild rarely and never by accident. Leaving the variable unset keeps both in one dataset, which
-  is what every deployment does until it wants otherwise.
+`SF_REGISTRY_DATASET_ID` lets you separate disposable experiment registries from your long-lived source panel. Leaving it unset keeps both in one dataset, while setting it also scopes persisted model artifacts under `<warehouse>/artifacts/<project>/<registry-dataset>/<run_id>/` so separate registries clean up independently.
 
-  Setting it also fixes the **artifact root**: model objects live under
-  `<warehouse>/artifacts/<project>/<registry-dataset>/<run_id>/`, so two registries can share a
-  warehouse bucket and still be cleaned up independently. `project.dataset` is a
-  guaranteed-unique registry key — BigQuery allows exactly one `run_registry` per dataset — so
-  the path is self-describing: read an object's prefix and you know which registry owns the run.
+Every value comes straight from `terraform output` in `terraform/main` — export them directly without copy-pasting:
 
-  Every value comes straight from `terraform output` in `terraform/main`. After a fresh apply, wire
-  them into your environment directly — no manual copy-paste:
+```bash
+cd terraform/main
+export SF_PROJECT_ID="$(terraform output -raw project_id)"
+export SF_CONNECTION="$(terraform output -raw iceberg_connection)"
+export SF_WAREHOUSE_URI="$(terraform output -raw warehouse_uri)"
+export SF_DATASET_ID="$(terraform output -raw dataset_id)"
+export SF_REGION="us-central1"   # or your deploy region
+```
 
-  ```bash
-  cd terraform/main
-  export SF_PROJECT_ID="$(terraform output -raw project_id)"
-  export SF_CONNECTION="$(terraform output -raw iceberg_connection)"
-  export SF_WAREHOUSE_URI="$(terraform output -raw warehouse_uri)"
-  export SF_DATASET_ID="$(terraform output -raw dataset_id)"
-  export SF_REGION="us-central1"   # or your deploy region
-  ```
+Those five variables are enough to **review** runs. **Submitting** Spark/Dataproc jobs from a bare shell (Cloud Shell, Continuous Integration (CI), or a local terminal) also requires four batch-infrastructure variables read by `BatchInfra.resolve()`:
 
-  The five above are all **reviewing** needs. **Submitting** a run needs a little more, depending on
-  which runtime the run targets — also straight from `terraform output`:
+```bash
+export SF_CODE_BUCKET="$(terraform output -raw code_bucket)"
+export SF_CONTAINER_IMAGE="$(terraform output -raw runtime_image_repo):latest"
+export SF_COMPUTE_SA="$(terraform output -raw compute_sa)"
+export SF_SUBNETWORK_URI="$(terraform output -raw subnetwork_uri)"
+# optional — only the Dataproc-*cluster* path reads this:
+export SF_VENV_ARCHIVE="$(terraform output -raw venv_archive_uri)"
+```
 
-  - **Spark / Dataproc** (the CLI, and notebooks `03` / `08`) resolves its batch infra from four more
-    vars (`BatchInfra.resolve()` reads them; a bare shell that skips them fails with
-    `missing required environment variable SF_CODE_BUCKET`):
+`SF_GPU_IMAGE` is omitted on purpose: GPU Dataproc clusters boot the stock image and install the driver via init action. Export `SF_GPU_IMAGE` only from live `terraform output` if you opted into `build_gpu_image = true` — never reuse a stale image URI from an older deployment.
 
-    ```bash
-    export SF_CODE_BUCKET="$(terraform output -raw code_bucket)"
-    export SF_CONTAINER_IMAGE="$(terraform output -raw runtime_image_repo):latest"
-    export SF_COMPUTE_SA="$(terraform output -raw compute_sa)"
-    export SF_SUBNETWORK_URI="$(terraform output -raw subnetwork_uri)"
-    # optional — only the Dataproc-*cluster* path reads this:
-    export SF_VENV_ARCHIVE="$(terraform output -raw venv_archive_uri)"
-    ```
+For **Ray on Vertex AI** (`04_ray_on_vertex_gpu`), the notebook calls `RayInfra.from_terraform_outputs()` automatically when the Terraform directory is reachable. Deployed Colab Enterprise templates and Cloud Composer already bake every required `SF_*` variable into their runtime environment.
 
-    `SF_GPU_IMAGE` is deliberately not in that list. GPU clusters boot the stock image and install
-    the driver at create time, which is the supported path; the pre-baked image is opt-in
-    (`build_gpu_image = true`) and its `gpu_image_uri` output does not exist unless you built one.
-    Export it only if you did — and only from the live `terraform output`, never a value carried
-    over from a previous deploy, because a stale image URI fails cluster create with
-    `Selected software image version … can no longer be used to create new clusters`.
+> **No Terraform state handy?** Default deployments name resources deterministically from `project_id` and `region`. You can derive the full `SF_*` block without Terraform state using the convention snippets in [workshop.md Phase 1](./workshop.md#phase-1--seed-100k-benchmark-runs-background--optional) or [operations.md §3](./operations.md#3-re-run-a-config-short-runs-only).
 
-  - **Ray on Vertex** (notebook `04`) reads `compute_sa`, `code_bucket`, and (for the private path)
-    `network_attachment_id` — notebook `04` calls `RayInfra.from_terraform_outputs()` itself, so on a
-    machine with the Terraform dir reachable it needs no extra exports.
-
-  The Spark/Dataproc path (`03` / `08` / the CLI) resolves its infra from the `SF_*` env only — it
-  does **not** auto-read `terraform output` — so export the four `SF_*` vars above before launching
-  from a bare shell (Cloud Shell, CI, a local kernel). The deployed Colab templates and Composer bake
-  them in, so a one-click or Composer run never needs this step.
-
-  > **No Terraform state handy?** These values are also **deterministic from your `project_id` +
-  > `region`** — the deployment names everything by convention — so a Cloud Shell session with neither
-  > the Terraform directory nor its state can still derive the full `SF_*` set (including the
-  > batch-infra and Ray extras) from those two variables. The copy-paste convention block lives in the runbooks that need
-  > it offline: [workshop.md Phase 1](./workshop.md#phase-1--seed-100k-benchmark-runs-background--optional)
-  > (demo) and [operations.md §3](./operations.md#3-re-run-a-config-short-runs-only) (rework). Only
-  > override defaults (dataset/bucket/connection/subnet names) break the convention — then read the
-  > exact `terraform output` values instead.
-
-- For submitting and reviewing, install the client deps: the `[gcp]` extra carries every Google
-  Cloud client (BigQuery, Storage, Dataproc, Vertex AI), which launches on every runtime except Ray.
-  The lean, disk-light choice for a thin client like Cloud Shell is the `[submit]` extra —
-  `uv sync --extra submit` — `[gcp]` plus Ray's job client, with **no** pyspark (pyspark's ~300MB of
-  JARs are only needed for the interactive Spark Connect path, not for launching batches). Use
-  `[spark]` only when you also want that interactive Connect session or a local Spark session. A
-  bare `uv sync` from a clone already includes `[gcp]` through the dev group; see
-  [runtime_dependencies.md](./runtime_dependencies.md#dependency-extras) for the full table. The
-  runtime image itself is code-free — see the note above.
+Install the matching client extras before submitting or reviewing. The `[gcp]` extra carries every Google Cloud client needed for all non-Ray runtimes; the leanest choice for Cloud Shell or CI is `uv sync --extra submit` (`[gcp]` plus Ray's job client, without PySpark's ~300 MB JARs). Add `[spark]` only for interactive Spark Connect or local Spark; see [runtime_dependencies.md](./runtime_dependencies.md#dependency-extras) for the full extras table.
 
 ## Notebooks and kernels
 
-The notebooks run from a local kernel — most are pure **orchestration** of the Dataproc / Ray /
-BigQuery work (with ADC for auth), so a local clone drives cloud compute directly. Register the
-project kernel once:
+All 13 notebooks work from a local Jupyter kernel — ten orchestrate cloud compute via Application Default Credentials (ADC), while three run fully offline. Register the project kernel once:
 
 ```bash
 uv sync                                                          # core + dev group ([gcp] clients, ipykernel, matplotlib)
 uv run python -m ipykernel install --user --name scale-forecasting --display-name "scale-forecasting (uv)"
 ```
 
-Five notebooks need **no** cluster and run locally or read-only: `00_model_playground.ipynb` (pure
-`worker.run_cell` / `run_panel_model` + offline `.sop_summary_df()` / `.ask()`), `09_custom_models_and_metrics.ipynb` (custom 1-file plugins),
-`11_auto_forecaster_and_autofocus.ipynb` (Glass-Box Auto-Forecaster, `autofocus`, and evolutionary search),
-`10_registry_operations_and_scale.ipynb` (registry doctor, live probes, and a cross-platform review of every completed run in the registry, needing only the `SF_*` env + ADC), and `12_conversational_analytics_and_knowledge_catalog.ipynb` (the 11 self-documenting SQL views, **Knowledge Catalog** Business Glossary & DataProfile scans, and stateful multi-turn BigQuery `DataAgent` Q&A with safe `probe_bq_agent()` check-and-run). The workflow notebooks `01`–`08` configure, explain, submit, live-monitor (`forecaster.run_live()`), and review runs across BigQuery, GCE, Vertex AI, GKE, Vertex AI AutoML, Spark, and Ray.
+Five notebooks need **no** cloud cluster: `00_model_playground.ipynb` (offline sandbox), `09_custom_models_and_metrics.ipynb` (custom 1-file plugins), `11_auto_forecaster_and_autofocus.ipynb` (offline Glass-Box Auto-Forecaster and evolutionary search), `10_registry_operations_and_scale.ipynb` (read-only registry doctor and cross-run comparison using `SF_*` + ADC), and `12_conversational_analytics_and_knowledge_catalog.ipynb` (11 SQL views, Knowledge Catalog Business Glossary, DataProfile scans, and stateful BigQuery `DataAgent` Q&A). Notebooks `01`–`08` configure, launch, live-monitor (`forecaster.run_live()`), and review runs across BigQuery, Compute Engine (GCE), Vertex AI, Google Kubernetes Engine (GKE), Vertex AI AutoML, Spark, and Ray.
 
-**Python-version note.** The project pins Python **3.11** on every surface (why: Vertex Ray
-client↔cluster parity and the Dataproc packed-venv — see [version_matrix.md](./version_matrix.md)).
-Notebook `03`'s interactive Spark Connect path holds that parity too, and documents a **remote-batch**
-escape hatch (`main.run(cfg)` with no injected session) — the *identical* engine on-cluster, same
-`run_id`, same results. For the full per-notebook version mapping (local and on Colab Enterprise) and
-the runtime template Terraform ships, see [notebook_runtimes.md](./notebook_runtimes.md).
+Every cloud surface stays pinned to Python **3.11** to preserve Vertex AI Ray and Spark Connect parity (see [version_matrix.md](./version_matrix.md)). For per-notebook extras and Colab Enterprise template details, see [notebook_runtimes.md](./notebook_runtimes.md).
 
 ## 1. Check the config offline first
 
@@ -155,9 +101,9 @@ none. So there is one planning flag that reads BigQuery:
 python -m scale_forecasting.main --config configs/explode_demo.json --feasibility
 ```
 
-It runs a single `SELECT ts_id, COUNT(*) … GROUP BY ts_id` against the source table and prints:
+It runs a single `SELECT ts_id, COUNT(*) … GROUP BY ts_id` against the source table and prints a feasibility summary:
 
-```
+```text
 feasibility: 1000 series x 4 models = 4000 cells
   fits: 15640 (19,477,760 training rows) = 3.862 whole-history fits per cell
   3 of 3 folds: 970 series (97.0%) — all folds
@@ -186,9 +132,7 @@ saying so and you still get your plan and your `run_id`.
 
 ## 2. Submit the run
 
-The one entrypoint that runs the **whole config** is `main.run` — it plans the DAG (one job per model
-family) and launches every family in parallel under one `run_id`, each on its resolved runtime, then
-the ensemble node:
+`main.run` is the unified entry point for any config. It compiles the Directed Acyclic Graph (DAG) — one job per active model family — launches every family in parallel on its resolved runtime under one `run_id`, and then runs the downstream ensemble node:
 
 ```bash
 python -m scale_forecasting.main --config configs/explode_demo.json
@@ -229,14 +173,7 @@ after the engine finishes, so poll briefly. The run header:
 SELECT * FROM `PROJECT.DATASET.v_run_summary` WHERE run_id = 'YOUR_RUN_ID';
 ```
 
-`v_run_summary` is one row per run: `status`, `python_runtime`, `n_series`/`n_models`, the
-header's `runtime_seconds`, and a time ledger rolled up from the run's job rows —
-`longest_job_seconds` (the critical-path family), `jobs_seconds` (every job's wall added up),
-`jobs_span_seconds` (first job start to last job end), and `overhead_seconds` /
-`overhead_fraction` (the span the slowest job did not account for: the barrier ensemble, the native
-job, start skew, Composer's gaps). `dcu_milli_seconds` and the executor columns are the Dataproc
-Serverless echo, NULL for a run that submitted no Serverless batch. Column by column:
-[output_schemas.md](./output_schemas.md#v_run_summary--how-did-each-run-go-and-how-efficiently).
+`v_run_summary` returns one row per run with status, scaling counts, and a time ledger rolled up from `run_jobs`: `longest_job_seconds` (critical path), `jobs_seconds` (sum of family walls), `jobs_span_seconds` (first start to last end), and `overhead_seconds` / `overhead_fraction`. Dataproc Serverless Data Compute Unit (`dcu_milli_seconds`) and executor columns appear alongside the ledger (NULL when no Serverless batch ran). See [output_schemas.md](./output_schemas.md#v_run_summary--how-did-each-run-go-and-how-efficiently) for column details.
 
 For the **per-family** breakdown — which family ran on which runtime/hardware, its platform job id,
 status, and per-job wall-clock — query `v_run_jobs` (one row per `(run_id, family)`, plus the
@@ -283,14 +220,10 @@ For the full operational picture — the six verdicts and how to read them, sett
 the verdict, cancelling safely, and what a cancelled run keeps — see
 [troubleshooting.md § In-flight runs](./troubleshooting.md#in-flight-runs--probe-settle-cancel).
 
-**Did the accelerator you paid for do anything?** Every `FamilyProgress` also carries
-`device_verdict`, the one field on the monitor that is about *cost* rather than progress. It is
-`None` for a CPU family and for a GPU family until its job finishes, because the audit runs on the
-driver once the cells are written; after that it is one of three words, which `plot_progress` prints
-at the end of the family's bar:
+**Did the accelerator you paid for do anything?** Every `FamilyProgress` also reports `device_verdict` once a GPU family finishes writing its cells. The table below explains each verdict shown on `plot_progress`.
 
 | `device_verdict` | On the bar | Means |
-|---|---|---|
+| :--- | :--- | :--- |
 | `MISSING_DEVICE` | `no gpu` | the family bought a device and **no** cell ran on one — a real fault, and the regression detector for the whole GPU contract |
 | `ENGAGED_IDLE` | `gpu idle` | cells ran on the device and barely touched it. Correct run, wasted money |
 | `ENGAGED_UTILISED` | `gpu used` | cells ran on the device and used a real share of it |
@@ -319,7 +252,7 @@ ORDER BY mean_wape;
 - `n_cells` / `no_artifact_rate` — coverage and failure signal (a model failing every cell —
   e.g. a missing native lib — shows as `no_artifact_rate = 1.0`).
 - `median_fit_seconds` — per-cell fit time (the per-model straggler signal).
-- `mean_wape` / `mean_mae` — the decision metrics, populated where a backtest ran.
+- `mean_wape` / `mean_mae` — Weighted Absolute Percentage Error (WAPE) and Mean Absolute Error (MAE), populated whenever a backtest ran.
 
 For the data-science view without hand-writing SQL, `review.review_run(run_id)` (also
 `Forecaster.review_run()`) returns a `RunReview`: every model best-first in the run's own
@@ -437,19 +370,14 @@ After reviewing which model won and how its intervals calibrated, you can inspec
    Works universally across all **37 models** and ensembles, decomposing historical actuals and future predictions into trend, regime level shift, seasonal cycle, and exogenous covariate ridge attribution.
 3. **Promo & Price Elasticity Decomposition & 5-Stage What-If (`Forecaster.promo_elasticity_df()`, `Forecaster.plot_promo_elasticity()`, & `Forecaster.simulate_scenarios()`):**
    Partitions Tier 2 per-step SHAP/linear attributions into `baseline_demand`, `promo_lift_units`, `price_elasticity_units`, `other_covariate_units`, and `autoregressive_calendar_units` (`total_forecast_units == sum of 5 buckets`), flags causality violations (`causality_violation_flag`), and runs 5-stage counterfactual what-if scenarios (`price_col`, `unit_cost_col`, `holding_cost_rate`, `stockout_penalty_rate`, `lead_time_periods`, `safety_stock_quantile`).
-4. **Lifecycle Markdown Clearance & Vendor Contract Volume MILP (`Forecaster.optimize_clearance_df()`, `Forecaster.plot_clearance_schedule()`, & `Forecaster.optimize_contract_volume_df()`):**
-   Translates reconciled / ensemble forecasts, Frisch–Waugh–Lovell covariate-adjusted or Double-ML price elasticities, and Track P digital-twin similarity priors into a monotone markdown ladder with perishable expiry deadlines, warehouse space reclamation targets (`target_space_freed`), and all-units vendor rebate / Take-or-Pay contract volume plans (with bottom-up `hierarchy_rollup_df` and Copula / Online ACI `CVaR` downside buffers).
+4. **Lifecycle Markdown Clearance & Vendor Contract Volume Mixed-Integer Linear Program (MILP) (`Forecaster.optimize_clearance_df()`, `Forecaster.plot_clearance_schedule()`, & `Forecaster.optimize_contract_volume_df()`):**
+   Translates reconciled or ensemble forecasts, Frisch–Waugh–Lovell covariate-adjusted or Double-ML price elasticities, and multi-modal digital-twin similarity priors into a monotone markdown ladder with perishable expiry deadlines, warehouse space reclamation targets (`target_space_freed`), and all-units vendor rebate or Take-or-Pay contract volume plans (with bottom-up `hierarchy_rollup_df` and Copula / Online Adaptive Conformal Inference (ACI) Conditional Value at Risk (`CVaR`) downside buffers).
 
-These views read from the underlying registry tables (`run_registry`, `run_jobs`, `forecast_metadata`,
-`forecast_predictions`, `backtest_oof`). To query the raw values — the forecast points themselves, or
-per-fold OOF truth — see [output_schemas.md](./output_schemas.md) for every column and how the tiers
-join.
+These views read from the five underlying registry tables (`run_registry`, `run_jobs`, `forecast_metadata`, `forecast_predictions`, `backtest_oof`). To query individual forecast points or Out-of-Fold (OOF) backtest rows directly, see [output_schemas.md](./output_schemas.md).
 
 ## 5. Re-ensemble a completed run (optional)
 
-You don't have to re-run the base models to try a different consensus. `ensemble_run` reads an
-already-completed run's base predictions and scores new `ensemble_*` pseudo-models onto the same
-leaderboard:
+You do not need to re-fit base models to test a new ensemble strategy. `ensemble_run` reads a completed run's predictions and scores fresh `ensemble_*` pseudo-models onto the same leaderboard:
 
 ```bash
 python -m scale_forecasting.ensemble_run \
@@ -458,27 +386,17 @@ python -m scale_forecasting.ensemble_run \
   --strategies mean,median,inverse_error
 ```
 
-- `--run-id` is the **base run** whose forecasts get blended (defaults to the config's own
-  `make_run_id`). Pass it explicitly to ensemble a run computed under a different config revision.
-- `--strategies` overrides the config's ensemble block (comma-separated; a bad name fails validation
-  with a clear error). Omit it to use the config's own `ensemble.strategies`.
-- Each distinct ensemble config lands a distinct `ensemble_id`, so several ensembles coexist under
-  one `run_id` on the leaderboard instead of overwriting each other. Re-running the *same* config is
-  idempotent (append-only + dedupe-on-read).
+- `--run-id` names the base run whose forecasts get blended (defaults to the config's `make_run_id`).
+- `--strategies` overrides the config's ensemble list (comma-separated; invalid names fail validation clearly).
+- Each distinct ensemble configuration receives its own `ensemble_id`, so multiple consensus methods coexist on one leaderboard without overwriting each other.
 
-Learned strategies (`nnls`/`ridge`/`xgb`) need the base run to have had `backtest.enabled` (they fit
-on the OOF); calculated ones (`mean`/`median`/`inverse_error`) don't.
+Learned stackers — Non-Negative Least Squares (`nnls`), Ridge (`ridge`), and XGBoost (`xgb`) — require `backtest.enabled = true` on the base run because they fit on Out-of-Fold (OOF) predictions; simple combiners (`mean`, `median`, `inverse_error`) do not.
 
-When the base run was backtested, each ensemble also writes its own blended out-of-fold rows back
-into `backtest_oof` under its `ensemble_id` — which is what puts it on
-`v_model_leaderboard_comparable` beside the models it blends. The reads that feed the blend filter
-to the run's base models, so re-ensembling never folds a previous consensus into the next one.
+When the base run was backtested, each ensemble also writes blended OOF rows back into `backtest_oof` under its `ensemble_id` so it appears directly on `v_model_leaderboard_comparable`. Because `ensemble_run` filters input rows to base models only, re-ensembling never blends an older consensus into a new one.
 
 ## 6. Managing the registry
 
-Runs accumulate. `registry.ops` is the operator surface over the one registry your `SF_*`
-environment points at — eight verbs, reachable identically from the CLI, the SDK (`Registry`), and a
-notebook:
+Over time, experiment runs accumulate in BigQuery and Cloud Storage. `registry.ops` exposes eight maintenance verbs over the registry your `SF_*` environment points to — identically via CLI, the `Registry` Python class, or a notebook:
 
 ```bash
 python -m scale_forecasting.registry.ops doctor          # read-only: what's in here, what's wrong
@@ -494,16 +412,18 @@ print(reg.doctor())
 reg.drop_run("abc123", yes=True)
 ```
 
+The table below summarizes all eight registry operations verbs.
+
 | Verb | What it does |
-|------|--------------|
-| `init` | Create this registry's five tables + eleven analytical SQL views (idempotent) and backfill any missing or outdated table, view, and column `OPTIONS(description='...')` onto pre-existing registries. Point `SF_REGISTRY_DATASET_ID` at a fresh dataset and this stands up a second registry. Does **not** touch the source panel. |
-| `doctor` | Read-only report: per-table row counts, runs still marked `RUNNING`, and artifact prefixes with no `run_registry` row. Touches nothing. |
-| `close-runs` | Finalize abandoned `RUNNING` headers to the status their own job rows already imply. Deletes nothing. Names no runs = every stuck header. |
-| `drop-run` | Delete named run(s) from every tier — GCS artifacts, BQML `sf_model_*` objects, then registry rows. Takes as many ids as you like. |
-| `sweep-orphans` | Delete artifact prefixes under *this* registry's root that have no `run_registry` row. |
-| `reap-clusters` | Delete Vertex Ray clusters belonging to *this* registry whose run has already finished. |
-| `snapshot` | BigQuery table snapshots of the five registry tables — `--into` another dataset, `--expiration-days` for a TTL. |
-| `export` | Dump the registry to GCS as Parquet (default) or newline-delimited JSON. |
+| :--- | :--- |
+| `init` | Create this registry's five tables and eleven analytical SQL views (idempotent) and backfill missing table, view, and column `OPTIONS(description='...')` onto pre-existing registries. Point `SF_REGISTRY_DATASET_ID` at a fresh dataset to stand up a separate registry without touching the source panel. |
+| `doctor` | Read-only health check: per-table row counts, runs still marked `RUNNING`, and artifact prefixes with no `run_registry` row. |
+| `close-runs` | Finalize abandoned `RUNNING` headers to the status implied by their job rows without deleting data. |
+| `drop-run` | Delete named run(s) from every tier — Cloud Storage artifacts, BigQuery ML `sf_model_*` objects, then registry rows. |
+| `sweep-orphans` | Delete artifact prefixes under *this* registry's root that have no matching `run_registry` row. |
+| `reap-clusters` | Delete Vertex AI Ray clusters belonging to *this* registry whose run has already finished. |
+| `snapshot` | Take BigQuery table snapshots of all five registry tables (`--into` another dataset, `--expiration-days` for a Time to Live (TTL)). |
+| `export` | Export the registry to Cloud Storage as Parquet (default) or newline-delimited JSON. |
 
 `drop-run` and `sweep-orphans` are **previews by default** — they print the exact runs, object
 counts and byte totals they would touch and change nothing until you add `--yes`. They also refuse
@@ -592,8 +512,10 @@ Two things you won't find here:
 
 ## Quick reference — entrypoints
 
+The table below lists every `python -m scale_forecasting.<module>` CLI entry point and what it does.
+
 | Command | Purpose |
-|---------|---------|
+| :--- | :--- |
 | `python -m scale_forecasting.main --config C [--dry-run]` | Orchestrate one run — a job per family in parallel (Spark / Ray / Vertex / GCE / GKE / Vertex AI AutoML ∥ BigQuery) under one `run_id`. |
 | `python -m scale_forecasting.main --config C --feasibility` | Plan without running, then read the source panel's series lengths and report what this run's fold geometry does to it: cost multiplier, fold-coverage histogram, and the `min_train` that would fix it. Implies `--dry-run`. |
 | `python -m scale_forecasting.main --config C --quota` | Read this run's capacity meters in every candidate region: what they allow, what they would clamp, and what a quota increase would buy in wall clock. Reads only. See [Quota and scale](quota_and_scale.md#4-which-quotas-and-where). |

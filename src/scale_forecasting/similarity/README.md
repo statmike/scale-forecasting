@@ -1,6 +1,6 @@
 # `similarity` (`src/scale_forecasting/similarity/`)
 
-Multi-modal 7-lens time-series similarity, clustering, analog search, substitutes, and trend detection.
+This subpackage computes multi-modal 7-lens time-series similarity (`hybrid`, `physics_attractor`, `spectral_phase`, `elastic_dtw`, `minirocket`, `structural_signature`, and `foundation_latent`) over forecasting panels. Its similarity matrices power analog clustering, cold-start launch matching, Stock Keeping Unit (SKU) substitute recommendations, emerging trend detection, and similarity-pooled global models (`@similarity_global`).
 
 ```mermaid
 flowchart TD
@@ -33,13 +33,15 @@ flowchart TD
 
 ## Modules in This Subpackage
 
+Each module below handles one stage of kernel math, trajectory or metadata lenses, scalable matrix assembly, or downstream search:
+
 | File | Role |
 | :--- | :--- |
-| [`__init__.py`](./__init__.py) | Multi-modal 7-lens time-series similarity, clustering, analog search, substitutes, and trend detection. |
-| [`clustering_and_search.py`](./clustering_and_search.py) | Similarity clustering, silhouette scoring, kinematic analog search, and 2D similarity plots. |
-| [`contracts.py`](./contracts.py) | Similarity method aliases, constants, and SimilarityMatrixResult dataclass. |
-| [`kernels.py`](./kernels.py) | Panel series extraction, z-score normalization, PSD projection, and RBF kernels. |
-| [`lenses_trajectory.py`](./lenses_trajectory.py) | Physics attractor, spectral phase, elastic DTW, MiniROCKET, structural, and foundation lenses. |
-| [`multimodal.py`](./multimodal.py) | Multimodal text n-gram LSA, external embedding, Gower attribute, and hierarchy LCA similarity. |
-| [`pairwise_matrix.py`](./pairwise_matrix.py) | Spectral 2D embedding, canopy Nystrom approximation, and multi-lens similarity matrix engine. |
-| [`substitutes_and_trends.py`](./substitutes_and_trends.py) | Inventory-aware stockout substitute recommendation and lead-lag emerging trend detection. |
+| [`__init__.py`](./__init__.py) | Public facade exporting similarity matrix builders, clustering, analog search, substitutes, and trend detectors. |
+| [`clustering_and_search.py`](./clustering_and_search.py) | Runs spectral clustering, silhouette selection, kinematic analog search, and 2D similarity map plots. |
+| [`contracts.py`](./contracts.py) | Defines lens aliases, similarity constants, and the `SimilarityMatrixResult` dataclass. |
+| [`kernels.py`](./kernels.py) | Extracts normalized panel arrays, projects Positive Semi-Definite (PSD) matrices, and computes Radial Basis Function (RBF) kernels. |
+| [`lenses_trajectory.py`](./lenses_trajectory.py) | Implements physics attractor, spectral phase, elastic Dynamic Time Warping (DTW), MiniROCKET, structural, and foundation lenses. |
+| [`multimodal.py`](./multimodal.py) | Computes text $n$-gram Latent Semantic Analysis (LSA), external embedding, Gower attribute, and hierarchy Lowest Common Ancestor (LCA) similarity. |
+| [`pairwise_matrix.py`](./pairwise_matrix.py) | Builds multi-lens pairwise similarity matrices with canopy Nyström approximation and 2D spectral embeddings. |
+| [`substitutes_and_trends.py`](./substitutes_and_trends.py) | Recommends inventory-aware stockout substitutes (`recommend_substitutes_df`) and detects lead-lag emerging trends. |

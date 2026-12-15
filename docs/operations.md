@@ -1,19 +1,33 @@
 # Operations runbook — rework an already-deployed environment
 
-The [deploy](https://github.com/statmike/scale-forecasting/blob/main/terraform/README.md) and [demo](./workshop.md) runbooks assume a **fresh** setup.
-This doc is the **rework** path: you've already deployed, and now you need to **re-apply Terraform**
-(pick up a code/infra change), **clear the BigQuery registry** (clean slate for a re-run), or
-**re-run** a config. Everything here runs from **[Cloud Shell](https://console.cloud.google.com/?cloudshell=true)** —
-short, interactive tasks that fit a thin client. Long, multi-hour runs belong on a persistent VM
-instead ([§4 — Long runs on a persistent VM](#4-long-runs-on-a-persistent-vm-when-a-run-outlasts-cloud-shell)).
+The [deploy](https://github.com/statmike/scale-forecasting/blob/main/terraform/README.md) and [demo](./workshop.md) runbooks assume a fresh setup. Use this runbook once your environment is already live and you need to **re-apply Terraform**, **clear or prune the BigQuery registry**, or **re-run a forecast config**.
+
+Short interactive tasks run straight from **[Cloud Shell](https://console.cloud.google.com/?cloudshell=true)**. Multi-hour runs belong on a persistent Compute Engine (GCE) virtual machine instead ([§4](#4-long-runs-on-a-persistent-vm-when-a-run-outlasts-cloud-shell)).
+
+The flowchart below maps the four operational paths after an initial Cloud Shell disk check.
 
 ```mermaid
 flowchart TD
-    Op["Already-Deployed Environment"] --> D0["§0 Check Cloud Shell Disk Hygiene (~5 GB)"]
-    D0 --> P1["§1 Infra / Template Change<br/>terraform init + plan + apply"]
-    D0 --> P2["§2 Clear Registry<br/>2a: TRUNCATE output tables<br/>2b: registry.ops drop-run<br/>2c: Full dataset teardown"]
-    D0 --> P3["§3 Short Re-run (<1h)<br/>Cloud Shell + uv sync --extra submit"]
-    D0 --> P4["§4 Multi-Hour Run<br/>Persistent GCE VM via IAP + tmux"]
+    Op["Already-Deployed Environment"]
+    D0["§0 Check Cloud Shell Disk Hygiene (~5 GB)"]
+
+    subgraph Maint["Environment &amp; Registry Maintenance"]
+        direction TB
+        P1["§1 Infra / Template Change<br/>terraform init + plan + apply"]
+        P2["§2 Clear Registry<br/>2a: TRUNCATE · 2b: drop-run<br/>2c: Full dataset teardown"]
+        P1 ~~~ P2
+    end
+
+    subgraph Exec["Forecast Re-Runs"]
+        direction TB
+        P3["§3 Short Re-run (&lt;1h)<br/>Cloud Shell + uv sync --extra submit"]
+        P4["§4 Multi-Hour Run<br/>Persistent GCE VM via IAP + tmux"]
+        P3 ~~~ P4
+    end
+
+    Op --> D0
+    D0 --> Maint
+    D0 --> Exec
 ```
 
 ---
@@ -45,9 +59,7 @@ df -h $HOME                                     # confirm the space came back
 
 1. **Terraform needs no Python** — don't run `uv sync` for a Terraform-only task. `terraform` +
    `gcloud` are the only tools.
-2. **If you do need Python, use the thin client:** `uv sync --extra submit` (Dataproc + Ray submit
-   clients, **no pyspark**). A bare `uv sync` pulls pyspark's ~300 MB of JARs and refills the disk —
-   only notebook 01's interactive Connect path needs those, and that runs in Colab, not here.
+2. **If you do need Python, use the thin client:** `uv sync --extra submit` (Dataproc + Ray submit clients, **no PySpark**). A bare `uv sync` pulls PySpark's ~300 MB of JARs and refills Cloud Shell's home directory — only `03_spark_serverless_and_connect`'s interactive Connect path needs those, and that runs in Colab Enterprise, not here.
 
 > **A multi-hour re-run? Don't do it in Cloud Shell.** Cloud Shell idles out (~20 min) and hard-caps
 > a session (~12 h); a dropped tab SIGHUPs the orchestrator that finalizes the run-registry header.
@@ -256,18 +268,11 @@ process. The Ray *cluster* survives server-side, but the **orchestrator** (`main
 the jobs and **finalizes the run-registry header** (`COMPLETED`/`FAILED`) — kill it and the header is
 stranded `RUNNING` even though the work finished.
 
-The fix is a **persistent GCE VM** that owns the orchestrator process. You drive it entirely from
-Cloud Shell — create it, SSH into it, launch under `tmux`, and detach. The VM keeps running when Cloud
-Shell disconnects; reattach any time to watch. The VM is a thin **driver**, not compute — the fan-out
-happens on the Ray cluster — so a small `e2-standard-4` is plenty.
+The fix is a **persistent Compute Engine (GCE) VM** that owns the orchestrator process. You control it from Cloud Shell — create it, SSH in over Identity-Aware Proxy (IAP), launch under `tmux`, and detach. Because the VM is only a thin driver while fan-out happens on the Ray or Spark cluster, an `e2-standard-4` is plenty.
 
-> **Everything below runs in [Cloud Shell](https://console.cloud.google.com/?cloudshell=true).** Set
-> the same `PROJECT` / `REGION` you deployed with.
+> **Everything below runs in [Cloud Shell](https://console.cloud.google.com/?cloudshell=true).** Set the same `PROJECT` and `REGION` you deployed with.
 
-**1. One-time: allow IAP to SSH the VM.** The deploy's VPC has **no external IPs** (Cloud NAT for
-egress only; many orgs deny external IPs by policy), so you reach the VM over
-[IAP TCP forwarding](https://cloud.google.com/iap/docs/using-tcp-forwarding), which tunnels SSH from
-IAP's range `35.235.240.0/20`. Add the firewall rule that permits it (idempotent — skip if it exists):
+**1. One-time: allow Identity-Aware Proxy (IAP) to SSH the VM.** The deployment's Virtual Private Cloud (VPC) assigns **no external IPs** (using Cloud Network Address Translation (NAT) for outbound egress only), so you connect through [IAP TCP forwarding](https://cloud.google.com/iap/docs/using-tcp-forwarding) from IAP's `35.235.240.0/20` range. Add this idempotent firewall rule once:
 
 ```bash
 PROJECT=gcp-scale-forecasting   # ← your project_id
@@ -281,13 +286,9 @@ gcloud compute firewall-rules create scale-forecasting-allow-iap-ssh \
   || echo "rule already exists — continuing"
 ```
 
-You also need `roles/iap.tunnelResourceAccessor` on the project (the deploy grants the runner SA the
-data roles; this is a *human* role, like the submitter roles — see
-[Human users](./deploying_on_gcp.md#human-users-running-jobs--notebooks)).
+You also need `roles/iap.tunnelResourceAccessor` on the project (the deployment grants the runner Service Account (SA) the data roles; this is a *human* Identity and Access Management (IAM) role — see [Human users](./deploying_on_gcp.md#human-users-running-jobs--notebooks)).
 
-**2. Create the VM** — on the deploy's subnet, **no external IP**, running **as the runner SA** so its
-ADC already carries every data/compute permission a run needs (no keys). `cloud-platform` scope lets
-the SA's roles do the gating:
+**2. Create the VM** on the deployment's subnet with **no external IP**, attached to `scale-forecasting-runner` so its Application Default Credentials (ADC) inherit every data and compute permission without static keys:
 
 ```bash
 gcloud compute instances create sf-runner \
@@ -407,8 +408,7 @@ WHERE run_id LIKE 'all-families-10k-full-%'
 GROUP BY run_id;
 ```
 
-`v_run_summary` flips the header to `COMPLETED` when the orchestrator finalizes it. Because this config
-has **backtest on**, its accuracy columns (`mean_wape`, …) *are* populated.
+`v_run_summary` flips the header to `COMPLETED` once the orchestrator finalizes it. Because this config enables backtesting, accuracy columns such as Weighted Absolute Percentage Error (`mean_wape`) are populated automatically.
 
 > **If the tmux viewer traps you** (you attached and can't get out): don't restart Cloud Shell — from
 > a **second** SSH session run `tmux detach-client -t ray100k` to free the stuck viewer from outside,

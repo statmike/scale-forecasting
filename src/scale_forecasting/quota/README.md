@@ -1,6 +1,6 @@
 # `quota` (`src/scale_forecasting/quota/`)
 
-Quota preflight metrics, reconciliation, per-runtime demands, and operator report.
+This subpackage inspects live regional Google Cloud CPU and GPU quotas before a run launches and advises safe worker or executor clamps. Checking quota headroom up front avoids launching Directed Acyclic Graph (DAG) nodes that would stall waiting on unavailable regional capacity.
 
 ```mermaid
 flowchart TD
@@ -20,10 +20,12 @@ flowchart TD
 
 ## Modules in This Subpackage
 
+These five files separate live Service Usage API readers from pure demand calculations, clamping advice, and operator reports:
+
 | File | Role |
 | :--- | :--- |
-| [`__init__.py`](./__init__.py) | Quota preflight metrics, reconciliation, per-runtime demands, and operator report. |
-| [`demands.py`](./demands.py) | Per-runtime quota demand builders, preflight checks, and executor clamps (Layer 2). |
-| [`metrics.py`](./metrics.py) | Quota metric definitions, Service Usage v1beta1 reader, and status constants (Layer 2). |
-| [`reconcile.py`](./reconcile.py) | Pure quota reconciliation, clamping advisor, and attachment region filters (Layer 2). |
-| [`report.py`](./report.py) | High-level operator quota preflight report across all planned DAG nodes (Layer 5). |
+| [`__init__.py`](./__init__.py) | Public facade exporting quota readers, demand calculators, clamping advisors, and preflight reports. |
+| [`demands.py`](./demands.py) | Translates planned runtime shapes into concrete CPU and GPU quota demands and safe executor clamps. |
+| [`metrics.py`](./metrics.py) | Defines Google Cloud quota metric descriptors, Service Usage `v1beta1` readers, and status constants. |
+| [`reconcile.py`](./reconcile.py) | Pure quota reconciliation, clamping advisor, and regional network-attachment filters. |
+| [`report.py`](./report.py) | Builds the high-level operator quota preflight report spanning every planned DAG node (`--quota`). |

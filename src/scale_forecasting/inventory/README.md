@@ -1,6 +1,6 @@
 # `inventory` (`src/scale_forecasting/inventory/`)
 
-Multi-SKU portfolio inventory, pre-pack allocation, and store rebalancing — thin facade.
+This subpackage turns probabilistic demand forecasts into executable multi-Stock Keeping Unit (SKU) replenishment plans, integer pre-pack allocations, and lateral store transfers. It combines closed-form Lagrangian frontiers with sparse Mixed-Integer Linear Program (MILP) solvers for discrete operational constraints.
 
 ```mermaid
 flowchart TD
@@ -28,13 +28,15 @@ flowchart TD
 
 ## Modules in This Subpackage
 
+These eight modules separate shared SKU parameter schemas from portfolio optimization, lot sizing, pre-packs, and rebalancing:
+
 | File | Role |
 | :--- | :--- |
-| [`__init__.py`](./__init__.py) | Multi-SKU portfolio inventory, pre-pack allocation, and store rebalancing — thin facade. |
-| [`contracts.py`](./contracts.py) | Inventory, pre-pack, and rebalancing column schemas and result dataclasses. |
-| [`frontier.py`](./frontier.py) | Efficient budget/service-level frontier sweep and plotting. |
-| [`lot_sizing.py`](./lot_sizing.py) | Sparse discrete MOQ, case-pack, and fixed-order-cost MILP solver (P0-25). |
-| [`policy_inputs.py`](./policy_inputs.py) | Normal-loss primitives, SKU parameter resolution, and copula trajectory extraction. |
-| [`portfolio.py`](./portfolio.py) | Multi-SKU constrained Newsvendor / CVaR portfolio optimizer (1D Lagrange + discrete MILP). |
-| [`prepacks.py`](./prepacks.py) | Compositional simplex size-curve estimation, leaf filtering, and integer pre-pack MILP. |
-| [`rebalancing.py`](./rebalancing.py) | Lateral store-to-store inventory rebalancing sparse MILP. |
+| [`__init__.py`](./__init__.py) | Public facade exporting portfolio inventory, frontier plotting, pre-pack allocation, and store rebalancing solvers. |
+| [`contracts.py`](./contracts.py) | Defines input/output column schemas and immutable result dataclasses for all inventory optimizers. |
+| [`frontier.py`](./frontier.py) | Sweeps budget-vs.-service-level trade-offs and plots efficient replenishment frontiers. |
+| [`lot_sizing.py`](./lot_sizing.py) | Sparse MILP solver enforcing discrete Minimum Order Quantity (MOQ), case-pack multiples, and fixed order costs. |
+| [`policy_inputs.py`](./policy_inputs.py) | Computes normal-loss primitives, resolves SKU cost parameters, and extracts joint copula demand trajectories. |
+| [`portfolio.py`](./portfolio.py) | Multi-SKU constrained Newsvendor and Conditional Value at Risk (CVaR) optimizer combining 1D Lagrange and discrete MILP. |
+| [`prepacks.py`](./prepacks.py) | Estimates compositional simplex size curves, filters aggregate nodes, and solves integer pre-pack allocation MILPs. |
+| [`rebalancing.py`](./rebalancing.py) | Sparse MILP optimizer recommending profitable lateral store-to-store inventory transfers. |

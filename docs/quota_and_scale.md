@@ -1,64 +1,49 @@
 # Quota and scale
 
-**How much GCP quota do you need to forecast N series?** This page answers that with numbers
-measured on real runs, not with a rule of thumb.
+**How much Google Cloud quota do you need to forecast N series?** This page answers that question using timings measured on live cloud runs rather than rules of thumb.
 
-The short version: **this product is quota-bound long before it is architecture-bound.** A default
-GCP project gives you enough headroom to run tens of thousands of series comfortably. Past that,
-every additional unit of parallelism is a quota request, and nothing in a config file can substitute
-for one. The point of this page is to let you file that request *before* you discover you needed it,
-with a number you can defend.
+The core takeaway: **this platform hits Google Cloud quota limits long before it hits architectural limits.** A default Google Cloud project handles tens of thousands of series comfortably; past that, additional speed comes from raising regional vCPU or GPU quota rather than tweaking config flags. Use the numbers below to request the right quota *before* a large run needs it.
 
 ---
 
 ## 1. The arithmetic
 
-Three quantities, and everything follows from them.
+Three simple equations govern every run's wall-clock time and quota footprint. The diagram below traces how cell count and model family placement map onto each Google Cloud quota pool.
 
 ```mermaid
-flowchart LR
-    Workload["Series × Models<br/>= Cells"] --> Fits["Cells × (Folds + 1)<br/>= Total Fits"]
-    Fits --> Split{"Family Placement<br/>(compute.families)"}
-    Split -->|"Spark, GCE Single-VM & GKE"| GCE["Compute Engine Quota<br/>CPUS · NVIDIA_*_GPUS"]
-    Split -->|"Ray (Vertex), Vertex CustomJob & Vertex AutoML"| VTX["Vertex AI Quota<br/>custom_model_training_cpus<br/>custom_model_training_nvidia_*_gpus"]
-    Split -->|"BigQuery-native"| BQS["BigQuery Slots<br/>(Zero VM / GPU Quota)"]
+flowchart TD
+    Workload["1. Workload<br/>Series × Models = Cells"]
+    Fits["2. Backtest Multiplier<br/>Cells × (Folds + 1) = Total Fits"]
+    Split{"3. Family Placement<br/>(compute.families)"}
+
+    GCE["Compute Engine Quota<br/>Spark · GCE · GKE<br/>(CPUS · NVIDIA_*_GPUS)"]
+    VTX["Vertex AI Quota<br/>Ray · Vertex CustomJob · AutoML<br/>(custom_model_training_*)"]
+    BQS["BigQuery Slots<br/>BigQuery-Native SQL<br/>(Zero VM / GPU Quota)"]
+
+    Workload --> Fits --> Split
+    Split --> GCE & VTX & BQS
 ```
 
-**Cells.** The unit of work is one *cell* — one model fitted to one series.
+**Cells.** The basic unit of work is one *cell* — one model fitted to one time series:
 
-```
+```text
 cells = series x models
 fits  = cells x (folds + 1)
 ```
 
-10,000 series with 6 models is 60,000 cells. **The `+ 1` is the one people miss.** Each backtest fold
-is a fit on truncated history, and then the model is fitted once more on *all* of it to produce the
-forecast you actually ship. So `n_folds: 2` is three fits per cell, not two — and it costs about
-three times a no-backtest run, not twice.
+For example, 10,000 series × 6 models equals 60,000 cells. **The `+ 1` is easy to overlook:** every backtest fold fits on truncated history, and then the model fits one final time on the full history to produce the published forecast. Setting `n_folds: 2` therefore runs three fits per cell — roughly triple the work of a no-backtest run.
 
-Measured, on the same config with and without backtesting (`all_families_10k` vs
-`all_families_10k_full`, 2026-09-04/05): the deep-learning family went **6,582 s → 18,372 s, 2.79x**.
-Watch that number; it is the one that sets your bill and your wall clock.
+On live runs comparing the same 10,000-series config with and without two backtest folds (`all_families_10k` vs `all_families_10k_full`), the deep-learning family climbed from **6,582 s to 18,372 s (`2.79x`)**. It lands just below `3.0x` because fold fits see shorter history prefixes; `--feasibility` calculates that exact multiplier for your panel as `full_fit_equivalents` (`2.94` on four years of daily history at two folds). Use `folds + 1` to size your fleet and `full_fit_equivalents` to estimate spend. Folds never multiply the **cell** count; see [the configuration reference](configuration_reference.md#computeprofile--measured-compute-profiling).
 
-It came in under 3.0 for a reason worth knowing: a fold fits on *truncated* history, so the fold
-fits are cheaper than the final one. `--feasibility` prices that exactly for your own panel and
-reports it as `full_fit_equivalents` — 2.94 rather than 3.0 on four years of daily history at two
-folds. Use `folds + 1` to size a fleet and the equivalents figure to forecast a bill. Folds never
-multiply the **cell** count; see
-[the configuration reference](configuration_reference.md#computeprofile--measured-compute-profiling).
+**Throughput.** Because cells are independent, throughput scales linearly with fleet size:
 
-**Throughput.** Cells are independent, so they run in parallel and throughput is linear in the size
-of the fleet. What matters is throughput *per node*, measured end to end:
-
-```
+```text
 wall clock = cells / (nodes x cells-per-minute-per-node)
 ```
 
-**Quota.** Nodes come out of a regional CPU allowance, and GPU nodes additionally out of a
-per-accelerator allowance. Those two numbers are the ceiling on `nodes`, and therefore on how fast
-any of this can go.
+**Quota.** Worker nodes draw from regional vCPU allowances, and GPU nodes additionally draw from per-accelerator allowances:
 
-```
+```text
 vCPUs needed = (worker nodes x vCPUs per worker) + vCPUs for the head/driver node
 ```
 
@@ -66,86 +51,50 @@ vCPUs needed = (worker nodes x vCPUs per worker) + vCPUs for the head/driver nod
 
 ## 2. What one node actually delivers
 
-Measured, not estimated. Every row below is the same shape — 100,000 series x 4 models = 400,000
-cells on Ray, 20 x `n1-standard-8` workers — and the anchor is `ray-100k-3fbc82fe3b6d`, the run the
-[validation ledger](validation.md) currently holds for that config. Its predecessor
-`ray-100k-dcc77a9d1e9b` is **superseded**, and is shown alongside it to illustrate the impact of
-per-core vs per-node slot scheduling ([§5](#5-cores-are-the-unit-and-it-took-a-bug-to-find-out)).
+Every row in the table below measures the same 400,000-cell workload (100,000 series × 4 models on Ray across 20 × `n1-standard-8` workers). The current anchor is `ray-100k-3fbc82fe3b6d` from the [validation ledger](validation.md); its superseded predecessor illustrates the throughput jump from per-core slot scheduling ([§5](#5-cores-are-the-unit-and-it-took-a-bug-to-find-out)).
 
 | Run | Cells | Wall clock | Cells/min | Per node |
-|---|---|---|---|---|
+| :--- | :--- | :--- | :--- | :--- |
 | 2026-09-03, pre-fix (superseded run) | 400,000 | 19,069 s (5 h 18 m) | 1,259 | 63 |
 | 2026-09-05, post-fix (superseded run) | 400,000 | 6,290 s (1 h 45 m) | 3,816 | 191 |
 | **2026-09-10, current architecture (`ray-100k-3fbc82fe3b6d`)** | 400,000 | **7,405 s (2 h 3 m)** | **3,241** | **162** |
 
-So for a mixed statistical + ML workload on 8-vCPU nodes:
+For a mixed `statistical` + `ml` workload on 8-vCPU nodes, plan at the conservative end of the measured range:
 
-> **160–190 cells per minute per 8-vCPU node, and plan at ~162** — about 20 per vCPU per minute.
+> **160–190 cells per minute per 8-vCPU node — plan at ~162** (roughly 20 cells per vCPU per minute).
 
-**Use the low end of that range, not the middle and not the top.** The last two rows are the same
-config on the same hardware, and they are 18% apart. That spread is what an
-autoscaled pool does: the fleet starts at `ray_cpu_min_nodes` and climbs toward
-`ray_cpu_max_nodes`, so how much of a run is spent below full width differs from attempt to attempt.
-Neither number is wrong. There is simply no single number here, and a plan built on the fastest
-attempt anyone ever observed will come up short.
+The 18 % spread between the last two rows comes from autoscaler ramp-up (`ray_cpu_min_nodes` climbing toward `ray_cpu_max_nodes`). Planning on the low end (`162`) keeps your schedule realistic across runs.
 
-All three rows are total cells over total wall clock, which is the figure that plans a run. On
-2026-09-05 the pool held **139–140 of its 140 cores busy** for its hour and three quarters, with up
-to 38,000 tasks queued behind it.
-
-Per-cell fit times behind that figure, from the 2026-09-05 run:
+The table below breaks down per-cell fit times across the four models in that run (on ~4 years of daily history).
 
 | Model | Family | Avg fit | p95 fit |
-|---|---|---|---|
+| :--- | :--- | :--- | :--- |
 | `holtwinters` | statistical | 0.41 s | 0.49 s |
 | `theta` | statistical | 0.42 s | 0.87 s |
 | `xgboost` | ml | 0.75 s | 0.88 s |
 | `sarimax` | statistical | 1.68 s | 2.41 s |
 
-**Your mileage will vary with the model mix, and `sarimax` is the reason.** It is 4x the cost of
-`theta` on the same data. A `theta`-only run is much faster per cell than the table above; a run
-dominated by `sarimax` is slower. Series length matters too — these were ~4 years of daily
-observations.
+Your throughput shifts with the model mix: `sarimax` takes 4x longer per cell than `theta` on identical data, and longer series histories take proportionally longer.
 
-**Deep learning is a different regime entirely.**
-`neuralprophet` measures at **21–65 s/fit** against sub-second statistical models — 50x or more.
-What it does *not* need is a GPU. At the shipped `n_lags=0` configuration the model is a few hundred
-parameters of trend and Fourier seasonality, so it allocates about **87 KB of device memory** —
-0.0005 % of a 16 GiB T4 — and spends **93–99.6 % of its wall clock saturating a single CPU core**.
-Two head-to-head A/B runs measured what that costs, and the CPU arm was not merely as fast as
-the GPU arm; it was **faster**. The comparison is worked through in
-[§3](#deep-learning-is-on-a-separate-much-lower-ceiling).
+**Deep learning runs in a much slower regime.** `neuralprophet` measures **21–65 s per fit** — roughly 50x slower than sub-second statistical models. At its default `n_lags=0` setting, it uses only a few hundred parameters, allocates about **87 KB of GPU memory** (`0.0005 %` of a 16 GiB T4), and spends **93–99.6 % of wall clock on a single CPU core**. Controlled A/B runs showed CPU nodes outperforming GPU nodes on identical configs ([§3](#deep-learning-is-on-a-separate-much-lower-ceiling)).
 
-Both deep-learning anchors on this page are therefore **per node**, never per device:
+The table below compares measured `neuralprophet` throughput per `n1-standard-8` node (30,000 fits across 12 nodes, end-to-end wall clock).
 
 | `n1-standard-8` node (7 usable cores) | `neuralprophet` fits/min per node | Measured on |
-|---|---|---|
+| :--- | :--- | :--- |
 | **CPU** | **10.1** | `neuralprophet-ab-cpu-f4bfff3b39e9` (2026-09-11) |
 | GPU, one T4 attached | 7.9 | `neuralprophet-ab-gpu-e530eea3a755` (2026-09-10) |
 
-Both are 30,000 fits over the run's full wall clock across twelve nodes — the same end-to-end
-measure as the 162 cells/min figure above, so the two are comparable. The 7.6 and 8.2 figures
-elsewhere on this page are the same *GPU-node* measurement taken on `all_families_10k` and
-`all_families_10k_full`, and they agree with the 7.9 here. The arithmetic in [§3](#3-the-table) is
-built on all of them.
-
-**Every GPU figure on this page is conservative.**
-With GPU worker calibration packing seven cells onto a card (`all-families-10k-a0f6797d69c1`),
-a mixed-family run of 10,000 fits measures **9.0 fits/min per node** — faster than the 7.6–8.2
-baseline in the table above. So no GPU projection here will leave you short; if anything you
-will ask for slightly more quota than you need. The 10.1 and 7.9 figures remain the controlled A/B
-anchors (30,000 fits whose two arms differed by a single line of config).
+Both numbers are measured on full wall clock across 30,000 fits and match the `7.6` and `8.2` GPU rates observed on `all_families_10k` and `all_families_10k_full`. With GPU worker calibration packing seven cells per card (`all-families-10k-a0f6797d69c1`), mixed runs reach **9.0 fits/min per node**, so every GPU projection below stays comfortably conservative.
 
 ---
 
 ## 3. The table
 
-Assumptions: **6 models, 1 fold** (so `cells = series x 6`), the mixed statistical + ML profile
-measured above, `n1-standard-8` workers (8 vCPU) and an `n1-highmem-32` head node (32 vCPU). The
-head node is a fixed cost you pay once per run.
+The table below translates series count into expected wall clock and vCPU quota for a mixed **6-model, 1-fold** statistical + ML workload on `n1-standard-8` workers (8 vCPUs each) with one `n1-highmem-32` head node (32 vCPUs).
 
 | Series | Cells | Wall clock on a **default 200-vCPU** project (20 nodes) | Nodes for a **~1-hour** run | vCPUs to request |
-|---|---|---|---|---|
+| :--- | :--- | :--- | :--- | :--- |
 | **10** | 60 | seconds | 1 | 40 — **default is fine** |
 | **100** | 600 | seconds | 1 | 40 — **default is fine** |
 | **1,000** | 6,000 | ~2 min | 1 | 40 — **default is fine** |
@@ -153,12 +102,8 @@ head node is a fixed cost you pay once per run.
 | **100,000** | 600,000 | **~2.6 hours** | 53 | **~460** |
 | **1,000,000** | 6,000,000 | **~26 hours** | 524 | **~4,225** |
 
-!!! warning "Add the start-up floor to the top two rows"
-    Provisioning a cluster takes **10–15 minutes** regardless of how little work you then give it.
-    At 10 or 100 series the compute is instant and the wall clock is essentially all start-up. That
-    floor does not scale, so it disappears into the noise by 10,000 series — but it is why a tiny
-    run does not feel fast, and why iterating on config is better done against a few hundred series
-    than a few dozen.
+> [!WARNING]
+> **Add the start-up floor to the top two rows.** Provisioning a cluster takes **10–15 minutes** regardless of how little work you then give it. At 10 or 100 series the compute is instant and the wall clock is essentially all start-up. That floor does not scale, so it disappears into the noise by 10,000 series — which is why iterating on config works better against a few hundred series than a few dozen.
 
 Read it as two separate questions.
 
@@ -234,21 +179,9 @@ exactly one card — but the card is not what produces the rate, so the label wa
 arithmetic was right. The 2026-09-10 A/B GPU arm, on the same twelve-node shape, independently gives
 **7.9 fits/min per node**.
 
-The CPU figure is new, and the project had no measurement of it until the A/B ran.
-`neuralprophet-ab-cpu-f4bfff3b39e9` landed **30,000 `neuralprophet` fits across twelve
-`n1-standard-8` CPU nodes in 14,828 s** on 2026-09-11 — 121 fits/min for the fleet, **10.1 per
-node** — against `neuralprophet-ab-gpu-e530eea3a755`'s 19,054 s for the same 30,000 fits on an
-identical fleet shape with a T4 attached to every node. Same config but for one line, 10,000 cells
-landed on both arms, WAPE identical to ten decimal places.
+`neuralprophet-ab-cpu-f4bfff3b39e9` landed **30,000 `neuralprophet` fits across twelve `n1-standard-8` CPU nodes in 14,828 s** on 2026-09-11 (121 fits/min fleetwide, **10.1 per node**) versus 19,054 s on the identical GPU arm (`neuralprophet-ab-gpu-e530eea3a755`) with one T4 per node. Both arms completed all 10,000 cells with Weighted Absolute Percentage Error (WAPE) identical to ten decimal places.
 
-**The same comparison was then run on a Dataproc cluster, and it agreed.**
-`neuralprophet-ab-cluster-cpu-a402414abf5e` and `neuralprophet-ab-cluster-gpu-273d32b553c8`
-(2026-09-14/15) put 3,000 cells through four workers each: 158.9 minutes of fitting on CPU against
-188.0 on GPU, 27.6 s/fit against 31.7, mean WAPE 0.3485 on both. Different scheduler, different
-fleet size, different quota pool, same direction and the same decision. A result on one runtime is a
-result about that runtime; two runtimes disagreeing would have meant the finding was about the
-platform rather than about the model. All four arms are written up in the
-[validation ledger](validation.md) under *the NeuralProphet accelerator A/B*.
+**A second comparison on a Dataproc cluster reached the same verdict.** Across 3,000 cells on four workers (`neuralprophet-ab-cluster-cpu-a402414abf5e` vs `neuralprophet-ab-cluster-gpu-273d32b553c8`), CPU finished in 158.9 minutes vs. 188.0 on GPU (27.6 vs. 31.7 s/fit, identical `0.3485` mean WAPE). Agreeing across two separate schedulers confirms the result belongs to the model rather than one runtime. All four arms are recorded in the [validation ledger](validation.md) under *the NeuralProphet accelerator A/B*.
 
 Four things about these anchors are worth understanding before you plan with them.
 
@@ -347,9 +280,7 @@ right thing to say is `hardware: "cpu"`. See
 
 ## 4. Which quotas, and where
 
-Quotas are **per region**, so a project with 200 vCPUs in `us-central1` has a separate 200 in
-`us-east1`. Request them in the console under **IAM & Admin → Quotas & System Limits**, filtered to
-the region you deploy into, or with `gcloud`:
+Quotas are **regional**, so 200 vCPUs in `us-central1` is independent from 200 in `us-east1`. View or request increases under **Identity and Access Management (IAM) & Admin → Quotas & System Limits**, or inspect your current Compute Engine (GCE) regional allowances via `gcloud`:
 
 ```bash
 # What you have today
@@ -358,23 +289,19 @@ gcloud compute regions describe us-central1 \
   --format="table(quotas.metric, quotas.limit, quotas.usage)"
 ```
 
-The metrics that bind this product:
+The table below lists the Compute Engine quota metrics that bind Dataproc, Compute Engine (`gce`), and Google Kubernetes Engine (GKE) runs.
 
 | Quota metric | What it limits | Typical default |
-|---|---|---|
+| :--- | :--- | :--- |
 | `CPUS` | Every worker and head/driver vCPU in the region | 200 |
 | `NVIDIA_T4_GPUS` | Deep-learning worker nodes **on Dataproc** | 4 |
 | `PREEMPTIBLE_NVIDIA_T4_GPUS` | The same, for preemptible pools | 4 |
 | `DISKS_TOTAL_GB` | Boot disks across the fleet | 40,960 |
 | `IN_USE_ADDRESSES` | Rarely binding — clusters are private | 69 |
 
-**There is no Dataproc capacity quota to look for.** Every `dataproc.googleapis.com` quota is an API
-*request rate*, not an amount of hardware — including for Serverless, whose batch vCPUs bill to
-Compute Engine `CPUS` in the region. If a Serverless batch is capacity-starved, the meter to raise
-is the Compute Engine one above.
+**There is no Dataproc capacity quota to look for.** Every `dataproc.googleapis.com` quota caps API request rate rather than hardware — including Dataproc Serverless, whose batch vCPUs draw from regional Compute Engine `CPUS`.
 
-**Ray on Vertex is not in that table, and `gcloud compute` cannot show it.** Vertex draws GPUs from
-its own service quota, so a Ray run is bound by a metric the recipe above never prints:
+**Ray on Vertex AI draws from separate Vertex AI service quotas** that `gcloud compute` never prints. Query them directly with `gcloud alpha services quota list`:
 
 ```bash
 # The quota that actually binds a Ray GPU run
@@ -385,17 +312,15 @@ gcloud alpha services quota list \
   --format=json
 ```
 
-Read the `effectiveLimit` for your region out of `quotaBuckets`. Checking only the Compute Engine
-number is how you conclude you have 4 T4s on a project that has 12.
+Read `effectiveLimit` for your target region under `quotaBuckets`. Checking only Compute Engine quotas can make a project with 12 Vertex T4s appear capped at 4.
 
-**You do not have to run either command.** `--quota` reads the same meters for the run you are about
-to launch, in every region it would consider, and prints what they allow:
+**Or let `--quota` check every meter for your config automatically:**
 
 ```bash
 python -m scale_forecasting.main --config configs/all_families_10k.json --quota
 ```
 
-```
+```text
 quota report for all-families-10k-eb01dcfecfab — candidate regions: us-central1, us-east1, us-west1
   native: on bigquery, no per-job capacity meter to read
   deep_learning on ray/gpu: gpu[1,12]
@@ -407,14 +332,11 @@ quota report for all-families-10k-eb01dcfecfab — candidate regions: us-central
     us-east1: UNREACHABLE — the PSC-I network attachment is in us-central1; ...
 ```
 
-It reads only and launches nothing. The wall-clock projections appear when a
-[measured profile](configuration_reference.md) exists for the family; without one you still get the
-ceiling and the throttle ratio.
+`--quota` is read-only and launches nothing. Wall-clock projections appear whenever a [measured profile](configuration_reference.md) exists for the family; without one you still see the ceiling and throttle ratio.
 
-A family on an **ephemeral Dataproc cluster** is reported the same way, against Compute Engine's
-meters rather than Vertex's, and over the zonal candidate list the Dataproc walk actually uses:
+Ephemeral Dataproc clusters report the same way against Compute Engine meters across their zonal candidates:
 
-```
+```text
   statistical on spark/cluster/gpu: 8 worker(s) + 1 master
     us-central1: CLAMPED
       quota [CLAMPED] compute.googleapis.com/nvidia_t4_gpus allows 4 in us-central1, so the gpu
@@ -422,28 +344,11 @@ meters rather than Vertex's, and over the zonal candidate list the Dataproc walk
       the cluster would be built with 4 worker(s), not 8
 ```
 
-Families on **Dataproc Serverless Spark** (`spark/serverless`) are metered against all three regional
-Compute Engine quotas that bind Serverless batches — `compute.googleapis.com/disks_total_gb`
-(400 GB primary shuffle disk per driver/executor node), `compute.googleapis.com/cpus`, and (when
-`use_gpu=true`) `compute.googleapis.com/nvidia_l4_gpus`. When multiple model families (`statistical`,
-`ml`, `deep_learning`) dispatch as concurrent Serverless Spark batches in the same run DAG, the
-regional quota ceiling is divided across the active Serverless family batches so concurrent batches
-cannot starve one another for shuffle disk or vCPUs, and `spark.dynamicAllocation.maxExecutors`
-(together with `initialExecutors` and `minExecutors`) is clamped at submit time. **Vertex AI AutoML**
-(`vertex_automl`) is metered against `aiplatform.googleapis.com/custom_model_training_cpus`. Only
-BigQuery (`bigquery`, which uses serverless SQL slots rather than VM/GPU quota) and pre-existing
-reused clusters skip per-job VM quota metering.
+**Dataproc Serverless Spark (`spark/serverless`)** meters against three regional Compute Engine quotas: `compute.googleapis.com/disks_total_gb` (400 GB primary shuffle disk per driver/executor), `compute.googleapis.com/cpus`, and (when `use_gpu=true`) `compute.googleapis.com/nvidia_l4_gpus`. When multiple model families launch concurrent Serverless Spark batches inside the same Directed Acyclic Graph (DAG), the regional ceiling is divided across active batches and `spark.dynamicAllocation.maxExecutors` is clamped at submit time so sibling batches never starve each other.
 
-The launch path runs the same check by itself before creating or submitting jobs across all six
-compute runtimes (Ray, Dataproc cluster, Dataproc Serverless Spark, Vertex AI CustomJob, GCE / GKE,
-and Vertex AI AutoML). A region that cannot host the fleet is recorded as a hard ceiling and
-skipped without spending the ~12 minutes a failed Ray create costs; a region that can host a
-*smaller* fleet has this run's pool ceilings — or its physical worker / executor count, on Dataproc
-cluster and Serverless Spark — lowered
-to fit rather than failing. It never raises a floor: quota is evidence about what you are permitted,
-not about what the work needs. And it never changes `run_id`, so the same config is still the same
-run in a region that grants less. Set `compute.capacity.preflight: false` to skip it (the only
-reason to: a runner service account without `serviceusage.services.get`).
+**Vertex AI AutoML (`vertex_automl`)** meters against `aiplatform.googleapis.com/custom_model_training_cpus`. Only BigQuery (`bigquery`, which uses serverless SQL slots) and pre-existing reused clusters skip per-job VM quota checks.
+
+The launcher runs this preflight automatically before launching jobs across all six compute runtimes. Unfit regions are skipped without wasting ~12 minutes on a doomed Ray create, and partially tight regions clamp pool ceilings downward to fit without changing `run_id`. Set `compute.capacity.preflight: false` only when a runner Service Account (SA) lacks `serviceusage.services.get`.
 
 **vCPUs are reported, never clamped.** Compute Engine's regional vCPU pool is shared with every
 other VM in the project, so shrinking *your* cluster because something else is using the region is
@@ -556,12 +461,7 @@ and the work splits naturally (different business units, say), two runs in two r
 independent allowances. This does not speed up a *single* run — `ray_regions` is failover, not
 simultaneous execution — but it does raise total throughput across a workload.
 
-The catch, and it is a real one: **a Ray cluster on the private path can only be created in the
-region its network attachment lives in**, and Terraform builds one attachment. Listing three
-`ray_regions` against a single-region deployment does not give you three candidates; it gives you
-one, and two regions that 404 on the attachment before quota is ever consulted. `--quota` reports
-those as `UNREACHABLE` and the launch path skips them. To make a second region real, deploy a
-network attachment there too.
+The catch is structural: **a private Vertex AI Ray cluster can only launch in the region where its Private Service Connect Interface (PSC-I) network attachment lives**, and Terraform provisions one attachment by default. Listing three `ray_regions` against a single-region deployment leaves two regions returning `UNREACHABLE` in `--quota`; deploy a network attachment in the second region before relying on regional failover.
 
 ---
 

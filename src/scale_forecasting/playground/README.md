@@ -1,6 +1,6 @@
 # `playground` (`src/scale_forecasting/playground/`)
 
-Offline local playground for rapid forecasting, bake-offs, and prescriptive prototyping.
+This subpackage provides a zero-cloud offline sandbox (`python -m scale_forecasting.playground`) for rapid prototyping across all **37 models**, **21 metrics**, and Forecaster Workbench solvers. Practitioners can run single models (`run_model`) or multi-model bake-offs (`bakeoff`) in memory on synthetic or local DataFrames before scaling to Google Cloud.
 
 ```mermaid
 flowchart TD
@@ -23,12 +23,14 @@ flowchart TD
 
 ## Modules in This Subpackage
 
+These seven modules separate catalog lookup and single-model runs from multi-model bake-offs and prescriptive methods:
+
 | File | Role |
 | :--- | :--- |
-| [`__init__.py`](./__init__.py) | Offline local playground for rapid forecasting, bake-offs, and prescriptive prototyping. |
-| [`__main__.py`](./__main__.py) | CLI runner for ``python -m scale_forecasting.playground``. |
-| [`bakeoff.py`](./bakeoff.py) | Multi-model offline BakeOff runner, run_model, and summary helpers. |
-| [`bakeoff_prescriptive.py`](./bakeoff_prescriptive.py) | Prescriptive optimization, copula, cold-start, and report export methods for BakeOff. |
-| [`catalog.py`](./catalog.py) | Playground model/metric catalog, quick RunConfig builder, and sample panel resolver. |
-| [`cli.py`](./cli.py) | CLI entrypoint for ``python -m scale_forecasting.playground``. |
-| [`single_run.py`](./single_run.py) | PlaygroundRun single-model offline experiment result with workbench methods. |
+| [`__init__.py`](./__init__.py) | Public facade exporting `sample_data`, `model_catalog`, `metric_catalog`, `run_model`, and `bakeoff`. |
+| [`__main__.py`](./__main__.py) | Package launcher forwarding `python -m scale_forecasting.playground` to `cli.py`. |
+| [`bakeoff.py`](./bakeoff.py) | Implements the offline multi-model `BakeOff` runner, `run_model`, and leaderboard summary helpers. |
+| [`bakeoff_prescriptive.py`](./bakeoff_prescriptive.py) | Binds prescriptive optimization, copula simulation, cold-start transfer, and HTML report export onto `BakeOff`. |
+| [`catalog.py`](./catalog.py) | Builds offline model/metric catalog DataFrames, quick `RunConfig` helpers, and synthetic sample panels. |
+| [`cli.py`](./cli.py) | Command-line parser for `python -m scale_forecasting.playground`. |
+| [`single_run.py`](./single_run.py) | Defines `PlaygroundRun`, the single-model offline experiment result mixed with workbench analytics. |

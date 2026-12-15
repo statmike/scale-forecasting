@@ -1,6 +1,6 @@
 # `copula` (`src/scale_forecasting/copula/`)
 
-Joint Gaussian/Student-t/Iman-Conover copula trajectories, proper scoring, and tail risk.
+This subpackage generates coherent multi-series and multi-horizon forecast trajectories using Gaussian, Student-$t$, and Iman–Conover copulas. By preserving cross-series correlation and tail dependence beyond independent marginal quantiles, it enables accurate portfolio risk scoring and probabilistic verification.
 
 ```mermaid
 flowchart TD
@@ -23,11 +23,13 @@ flowchart TD
 
 ## Modules in This Subpackage
 
+Each module below handles one stage of correlation estimation, copula sampling, trajectory synthesis, or proper scoring:
+
 | File | Role |
 | :--- | :--- |
-| [`__init__.py`](./__init__.py) | Joint Gaussian/Student-t/Iman-Conover copula trajectories, proper scoring, and tail risk. |
-| [`contracts.py`](./contracts.py) | Copula constants and CopulaRiskSummary dataclass. |
-| [`correlation.py`](./correlation.py) | Nearest-PSD correlation projection, PIT residuals, copula selection, and similarity shrinkage. |
-| [`sampling.py`](./sampling.py) | Copula uniform sampling (Gaussian, Student-t, Iman-Conover) and marginal quantile inversion. |
-| [`scoring_and_risk.py`](./scoring_and_risk.py) | Proper scoring rules (CRPS, Energy, Variogram), VaR/CVaR tail risk, and trajectory plots. |
-| [`trajectories.py`](./trajectories.py) | Joint multi-series coherent trajectory sampling. |
+| [`__init__.py`](./__init__.py) | Public facade exporting copula trajectory samplers, proper scoring rules, tail-risk summaries, and plots. |
+| [`contracts.py`](./contracts.py) | Shared copula configuration constants and the immutable `CopulaRiskSummary` dataclass. |
+| [`correlation.py`](./correlation.py) | Computes Probability Integral Transform (PIT) residuals, nearest Positive Semi-Definite (PSD) correlation matrices, copula selection, and similarity shrinkage. |
+| [`sampling.py`](./sampling.py) | Draws dependent uniform samples (Gaussian, Student-$t$, Iman–Conover) and inverts them through marginal quantiles. |
+| [`scoring_and_risk.py`](./scoring_and_risk.py) | Evaluates Continuous Ranked Probability Score (CRPS), Energy, and Variogram scores, Value at Risk (VaR) / Conditional Value at Risk (CVaR), and trajectory plots. |
+| [`trajectories.py`](./trajectories.py) | Assembles joint multi-series, cross-horizon coherent sample trajectories for downstream optimization. |

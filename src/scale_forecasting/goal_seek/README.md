@@ -1,6 +1,6 @@
 # `goal_seek` (`src/scale_forecasting/goal_seek/`)
 
-Top-down Goal-Seek QP allocation across spatial hierarchies and forecast horizons.
+This subpackage disaggregates top-down executive volume or revenue targets down to bottom-level series across spatial hierarchies and forecast horizons. Using a constrained Minimum-Trace Quadratic Program (QP), it allocates targets proportionally to forecast uncertainty while honoring locked nodes, capacity bounds, and smoothness constraints.
 
 ```mermaid
 flowchart TD
@@ -26,12 +26,14 @@ flowchart TD
 
 ## Modules in This Subpackage
 
+Each module below handles one stage of hierarchy inference, constrained QP allocation, interval propagation, or reporting:
+
 | File | Role |
 | :--- | :--- |
-| [`__init__.py`](./__init__.py) | Top-down Goal-Seek QP allocation across spatial hierarchies and forecast horizons. |
-| [`allocator.py`](./allocator.py) | Top-down target allocation orchestrator (allocate_target). |
-| [`contracts.py`](./contracts.py) | Goal-seek constants, column schemas, and GoalSeekResult dataclass. |
-| [`hierarchy_inference.py`](./hierarchy_inference.py) | Hierarchy specification inference and bottom covariance matrix construction. |
-| [`qp_solver.py`](./qp_solver.py) | Bounded simplex projection and constrained Mahalanobis QP solver. |
-| [`result_assembly.py`](./result_assembly.py) | Hierarchy rollup, interval propagation, and GoalSeekResult DataFrame assembly. |
-| [`summary_plots.py`](./summary_plots.py) | Goal-seek executive summary table and diagnostic plot helpers. |
+| [`__init__.py`](./__init__.py) | Public facade exposing `allocate_target`, result schemas, executive summaries, and plots. |
+| [`allocator.py`](./allocator.py) | Top-level target allocation orchestrator (`allocate_target`) coordinating hierarchy, solver, and assembly. |
+| [`contracts.py`](./contracts.py) | Defines Goal-Seek constants, output column schemas, and the immutable `GoalSeekResult` dataclass. |
+| [`hierarchy_inference.py`](./hierarchy_inference.py) | Infers summing matrices and constructs bottom-level error covariance matrices from forecast panels. |
+| [`qp_solver.py`](./qp_solver.py) | Implements bounded simplex projection and the constrained Mahalanobis QP solver. |
+| [`result_assembly.py`](./result_assembly.py) | Rolls adjusted leaf forecasts back up the tree, propagates prediction intervals, and builds output DataFrames. |
+| [`summary_plots.py`](./summary_plots.py) | Formats executive target-gap summary tables and diagnostic allocation plots. |

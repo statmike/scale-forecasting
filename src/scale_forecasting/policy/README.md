@@ -1,6 +1,6 @@
 # `policy` (`src/scale_forecasting/policy/`)
 
-Auto-Forecaster policy engine: constants, schema inference, profiling, tier & autofocus rules.
+This subpackage houses the pure decision-making rules behind the Glass-Box Auto-Forecaster. Given a profiled panel, it infers schemas, maps series counts to scale regimes, compiles exposure-tier model portfolios, and proposes multi-branch `autofocus` Directed Acyclic Graph (DAG) refinements.
 
 ```mermaid
 flowchart TD
@@ -29,13 +29,15 @@ flowchart TD
 
 ## Modules in This Subpackage
 
+Each module below owns one layer of panel profiling, threshold calibration, tier compilation, or closed-loop branching:
+
 | File | Role |
 | :--- | :--- |
-| [`__init__.py`](./__init__.py) | Auto-Forecaster policy engine: constants, schema inference, profiling, tier & autofocus rules. |
-| [`autofocus_dag.py`](./autofocus_dag.py) | Multi-branch Tournament DAG branching, synthesis join, and continue confidence. |
-| [`autofocus_rules.py`](./autofocus_rules.py) | Closed-loop Autofocus single-pass diagnostic mutation rules. |
-| [`constants.py`](./constants.py) | Scale regime definitions, exposure tiers, and reconciliation method defaults (Layer-1 leaf). |
-| [`panel_profiler.py`](./panel_profiler.py) | Single-pass panel profiling and PanelAutoProfile value object (Layer-1). |
-| [`schema_inference.py`](./schema_inference.py) | Panel schema inference (ts_id, date, target, frequency) for DataFrames and BigQuery. |
-| [`thresholds.py`](./thresholds.py) | Evolved Auto-Forecaster policy thresholds and canonical defaults (Layer-0 leaf). |
-| [`tier_selection.py`](./tier_selection.py) | Pass 1 model portfolio, baseline anchor, lag, and feature compilation policy. |
+| [`__init__.py`](./__init__.py) | Public facade exporting panel profiling, exposure-tier routing, and `autofocus` decision policies. |
+| [`autofocus_dag.py`](./autofocus_dag.py) | Proposes multi-branch tournament DAG refinements, synthesis joins, and early-stopping confidence scores. |
+| [`autofocus_rules.py`](./autofocus_rules.py) | Evaluates single-pass diagnostic mutations for closed-loop `autofocus` iterations. |
+| [`constants.py`](./constants.py) | Layer-1 leaf defining 5 scale regimes (`micro` to `hyperscale`), 4 exposure tiers, and reconciliation defaults. |
+| [`panel_profiler.py`](./panel_profiler.py) | Runs single-pass statistical panel profiling into the immutable `PanelAutoProfile` value object. |
+| [`schema_inference.py`](./schema_inference.py) | Infers `ts_id`, timestamp, target column, and frequency automatically for DataFrames and BigQuery tables. |
+| [`thresholds.py`](./thresholds.py) | Layer-0 leaf storing calibrated Auto-Forecaster policy thresholds and canonical defaults. |
+| [`tier_selection.py`](./tier_selection.py) | Compiles Pass-1 model portfolios, 4-anchor baseline ladders, lag sets, and feature flags per tier. |

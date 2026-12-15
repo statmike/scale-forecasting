@@ -1,6 +1,6 @@
 # `scenarios` (`src/scale_forecasting/scenarios/`)
 
-Prescriptive covariate shock simulation, monotonic clamping, and margin comparison.
+This subpackage runs counterfactual what-if demand simulations by applying structured shocks to future covariates (`simulate_scenarios`). It supports local, global, ensemble, and reconciled models while enforcing monotonic guardrails and propagating shocks through gross-margin and inventory impact curves.
 
 ```mermaid
 flowchart TD
@@ -15,9 +15,11 @@ flowchart TD
 
 ## Modules in This Subpackage
 
+These four files separate shock parsing from multi-stage simulation and margin visualization:
+
 | File | Role |
 | :--- | :--- |
-| [`__init__.py`](./__init__.py) | Prescriptive covariate shock simulation, monotonic clamping, and margin comparison. |
-| [`shocks.py`](./shocks.py) | Shock specification parser, covariate shock applier, and monotonic clamping. |
-| [`simulator.py`](./simulator.py) | End-to-end what-if scenario simulator across local, panel, ensemble, and reconciled models. |
-| [`summary_plots.py`](./summary_plots.py) | Scenario summary aggregation, margin curve comparison, and plotting. |
+| [`__init__.py`](./__init__.py) | Public facade exporting `simulate_scenarios`, `summarize_scenarios`, margin comparisons, and plots. |
+| [`shocks.py`](./shocks.py) | Parses additive/multiplicative covariate shocks, applies perturbations to future frames, and enforces monotonic clamps. |
+| [`simulator.py`](./simulator.py) | Executes end-to-end counterfactual simulations across local, panel, ensemble, and hierarchically reconciled forecasts. |
+| [`summary_plots.py`](./summary_plots.py) | Aggregates scenario totals, compares gross-margin curves, and plots multi-scenario demand fans. |

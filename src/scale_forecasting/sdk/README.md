@@ -1,6 +1,6 @@
 # `sdk` (`src/scale_forecasting/sdk/`)
 
-Python SDK for scale-forecasting: ``Forecaster``, ``Registry``, and structured result types.
+This subpackage implements the primary Python SDK classes — `Forecaster` and `Registry` — along with structured result types (`DryRunResult`, `RunResult`, `ModelResult`, `JobTrace`). It wraps planning, live cloud monitoring, BigQuery registry reads, Auto-Forecaster loops, and day-2 maintenance behind a clean DataFrame-first API.
 
 ```mermaid
 flowchart TD
@@ -25,12 +25,14 @@ flowchart TD
 
 ## Modules in This Subpackage
 
+These seven modules divide `Forecaster` into lifecycle, auto-modeling, and result-reading mixins alongside `Registry`:
+
 | File | Role |
 | :--- | :--- |
-| [`__init__.py`](./__init__.py) | Python SDK for scale-forecasting: ``Forecaster``, ``Registry``, and structured result types. |
-| [`contracts.py`](./contracts.py) | SDK result dataclasses (DryRunResult, RunResult, ModelResult, JobTrace) and descriptors. |
-| [`forecaster_auto.py`](./forecaster_auto.py) | Forecaster initialization, config loaders, Auto-Forecaster, Autofocus, and Evolve methods. |
-| [`forecaster_lifecycle.py`](./forecaster_lifecycle.py) | Forecaster dry-run, run, wait, cancel, settle, retry, trace, explain, and live-run methods. |
-| [`forecaster_results.py`](./forecaster_results.py) | Forecaster leaderboard, OOF, predictions, plotting, calibration, attributions, and ensemble reads. |
-| [`frames.py`](./frames.py) | SDK explain, variant matrix, best-params, and job-trace frame builders. |
-| [`registry_client.py`](./registry_client.py) | BigQuery Registry query, inspection, and operations client. |
+| [`__init__.py`](./__init__.py) | Public facade exporting `Forecaster`, `Registry`, and typed SDK result dataclasses. |
+| [`contracts.py`](./contracts.py) | Defines `DryRunResult`, `RunResult`, `ModelResult`, `JobTrace`, and shared SDK descriptors. |
+| [`forecaster_auto.py`](./forecaster_auto.py) | Implements `Forecaster` config loaders (`from_file`, `from_run_id`), `build_config()`, `auto()`, and `evolve()`. |
+| [`forecaster_lifecycle.py`](./forecaster_lifecycle.py) | Implements `dry_run()`, `explain()`, `run()`, `run_live()`, `wait()`, `probe()`, `cancel()`, `settle()`, and `retry()`. |
+| [`forecaster_results.py`](./forecaster_results.py) | Reads leaderboards, Out-of-Fold (OOF) scores, predictions, calibration, feature attributions, and ensemble weights. |
+| [`frames.py`](./frames.py) | Builds tidy DataFrames for execution plans, variant matrices, tuned hyperparameters, and job traces. |
+| [`registry_client.py`](./registry_client.py) | Implements `Registry` for dataset health audits (`doctor`), run listing, maintenance verbs, and conversational Q&A. |

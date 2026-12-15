@@ -1,6 +1,6 @@
 # `benchmark_bank` (`src/scale_forecasting/benchmark_bank/`)
 
-Synthetic DGP and real-world public time-series benchmark bank.
+This subpackage supplies deterministic synthetic Data-Generating Process (DGP) benchmarks and real-world public time-series datasets for reproducible model evaluation. Synthetic panels carry known ground-truth signals and oracle future actuals, while public fetchers cache open datasets atomically on disk.
 
 ```mermaid
 flowchart TD
@@ -25,12 +25,14 @@ flowchart TD
 
 ## Modules in This Subpackage
 
+Each module below owns either benchmark value schemas, the 20 synthetic DGP suites, the 9 public open-data fetchers, or the CLI listing surface:
+
 | File | Role |
 | :--- | :--- |
-| [`__init__.py`](./__init__.py) | Synthetic DGP and real-world public time-series benchmark bank. |
-| [`cli.py`](./cli.py) | CLI entrypoint for the synthetic DGP benchmark bank. |
-| [`public_catalog.py`](./public_catalog.py) | Catalog of 9 real-world public time-series benchmark specifications. |
-| [`public_fetchers.py`](./public_fetchers.py) | On-demand public benchmark downloaders and parsers with atomic caching. |
-| [`schema.py`](./schema.py) | Benchmark dataset and specification value objects (Layer-1 leaf). |
-| [`synthetic_catalog.py`](./synthetic_catalog.py) | Catalog of 20 canonical synthetic DGP benchmarks with known mathematical ground truth. |
-| [`synthetic_generators.py`](./synthetic_generators.py) | Deterministic synthetic DGP benchmark panel generators. |
+| [`__init__.py`](./__init__.py) | Public facade exposing `load_benchmark`, `list_benchmarks`, `fetch_public_benchmark`, and catalog views. |
+| [`cli.py`](./cli.py) | CLI entrypoint for browsing and materializing synthetic DGP benchmarks (`python -m scale_forecasting.benchmarks`). |
+| [`public_catalog.py`](./public_catalog.py) | Defines metadata for 9 real-world public time-series benchmarks (M5, Favorita, M4, Monash, ETT). |
+| [`public_fetchers.py`](./public_fetchers.py) | Downloads, parses, and atomically caches public benchmark datasets on demand. |
+| [`schema.py`](./schema.py) | Layer-1 leaf defining immutable benchmark dataset and specification value objects. |
+| [`synthetic_catalog.py`](./synthetic_catalog.py) | Catalog of 20 canonical synthetic DGP benchmarks covering seasonality, hierarchies, covariates, intermittency, and white noise. |
+| [`synthetic_generators.py`](./synthetic_generators.py) | Deterministic panel generators implementing each synthetic DGP with known signal and noise parameters. |

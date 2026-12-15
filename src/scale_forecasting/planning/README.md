@@ -1,6 +1,6 @@
 # `planning` (`src/scale_forecasting/planning/`)
 
-Offline run planning, feasibility analysis, and artifact staging — thin facade.
+This subpackage builds offline execution plans, checks source-panel feasibility, and stages configuration artifacts to Cloud Storage (GCS) before any compute job launches. Keeping planning separated from submission lets `--dry-run` and `--feasibility` inspect exact commands and data volumes without spending compute budget.
 
 ```mermaid
 flowchart TD
@@ -20,10 +20,12 @@ flowchart TD
 
 ## Modules in This Subpackage
 
+These five files separate immutable plan structures and CLI command rendering from BigQuery feasibility checks and staging:
+
 | File | Role |
 | :--- | :--- |
-| [`__init__.py`](./__init__.py) | Offline run planning, feasibility analysis, and artifact staging — thin facade. |
-| [`command_assembly.py`](./command_assembly.py) | Per-runtime command assembly, plan emission, and profile source locking. |
-| [`feasibility.py`](./feasibility.py) | BigQuery dry-run source byte estimation, series lengths, and short-series feasibility. |
-| [`plan_types.py`](./plan_types.py) | Idempotency, LaunchPlan, infra resolution, and template URI builders. |
-| [`stage_orchestrator.py`](./stage_orchestrator.py) | Artifact staging, reproducibility manifest rendering, and Settings resolution. |
+| [`__init__.py`](./__init__.py) | Public facade exporting `LaunchPlan`, feasibility checks, staging helpers, and command builders. |
+| [`command_assembly.py`](./command_assembly.py) | Assembles per-runtime launch commands, emits human-readable execution plans, and locks profile sources. |
+| [`feasibility.py`](./feasibility.py) | Estimates BigQuery dry-run source bytes, checks series lengths, and evaluates short-series backtest feasibility. |
+| [`plan_types.py`](./plan_types.py) | Defines `LaunchPlan` dataclasses, idempotency checks, infrastructure resolution, and template URI builders. |
+| [`stage_orchestrator.py`](./stage_orchestrator.py) | Stages configs to GCS, renders reproducibility manifests, and resolves deployment `Settings`. |

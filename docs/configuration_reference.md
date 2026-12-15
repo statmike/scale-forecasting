@@ -1,82 +1,89 @@
 # Configuration reference
 
-One run is **one JSON config**. It is validated into a frozen `RunConfig`
-(`src/scale_forecasting/config.py`), logged verbatim to the run registry, and *is* the experiment
-record — behavior changes come from this file, not code edits. This page documents every
-field.
+Every forecast run in `scale-forecasting` is driven by **one JSON config**. At load time, `load_config(path)` parses it into a frozen `RunConfig` (`src/scale_forecasting/config.py`) and logs it verbatim to `run_registry.raw_config` — so behavior changes come from declarative configuration rather than code forks.
 
-Two invariants apply everywhere:
+Two strict guarantees apply across every section:
 
-- **Immutable + strict.** Every section is frozen and `extra="forbid"` — an unknown key is a
-  validation error, not a silent no-op. A typo fails fast with a clear message.
-- **Config-derived identity.** The `run_id` is a digest of the config (`make_run_id`), so re-running
-  the same config is idempotent at the logical level. Give each execution a fresh `run_name` (the
-  notebooks timestamp it) if you want a distinct run.
-
-Load + validate a file with `load_config(path)`; every failure mode (missing file, bad JSON, invalid
-schema) surfaces as a single `ConfigError`.
+- **Immutable and strict:** Every block is frozen with `extra="forbid"`, so a typo raises a single `ConfigError` immediately instead of being silently ignored.
+- **Config-derived identity:** `make_run_id` hashes the semantic config into a deterministic `run_id`, keeping repeat runs logically idempotent. Give a run a fresh `run_name` whenever you want a physically distinct experiment.
 
 ## Top level — `RunConfig`
 
-| Field | Type | Default | Purpose |
-|-------|------|---------|---------|
-| `run_name` | `str` | *required* | Human name for the run. |
-| `data` | `DataConfig` | *required* | Where the series come from and their shape. |
-| `python_runtime` | `"spark"` \| `"ray"` \| `"vertex"` \| `"gce"` \| `"gke"` \| `"vertex_automl"` | `"spark"` | Run-level **default** runtime for the Python model families; each family can override it (see below). |
-| `models` | `list[str]` | *required* (≥1) | Model names to run (see [models_reference.md](./models_reference.md) or `playground --list`). |
-| `model_params` | `dict[str, dict[str, …]]` | `{}` | Per-model hyperparameters, keyed by model name — see below. |
-| `features` | `FeaturesConfig` | `{}` | Optional feature engineering. |
-| `backtest` | `BacktestConfig` | `{}` | Time-series cross-validation. |
-| `output` | `OutputConfig` | `{}` | What the shipped `yhat` means — see below. |
-| `hpo` | `HpoConfig` | `{}` | Hyperparameter optimization. |
-| `ensemble` | `EnsembleConfig` | `{}` | Consensus across base models. |
-| `hierarchy` | `HierarchyConfig` | `{}` | Hierarchical aggregation & coherent forecast reconciliation (Hyndman FPP3). |
-| `compute` | `ComputeConfig` | `{}` | Runtime scale + cost guardrails. |
+The diagram below groups all nine `RunConfig` sections into three vertical pillars: data and modeling, validation and output calibration, and ensembling, hierarchy, and compute.
 
 ```mermaid
-flowchart LR
-    RunCfg["RunConfig"] --> Data["data (DataConfig)<br/>source_table · freq · horizon"]
-    RunCfg --> Models["models + model_params<br/>37 registered models across 5 families"]
-    RunCfg --> Feat["features (FeaturesConfig)<br/>transform · holidays · fourier<br/>level_shift · static/future/past covariates"]
-    RunCfg --> BT["backtest (BacktestConfig)<br/>scheme · n_folds · gap<br/>short_series · decision_metric"]
-    RunCfg --> Out["output (OutputConfig)<br/>point_forecast: auto | median | mean | raw"]
-    RunCfg --> HPO["hpo (HpoConfig)<br/>Optuna: fleetwide | per_series"]
-    RunCfg --> Ens["ensemble (EnsembleConfig)<br/>mean · median · inverse_error<br/>nnls · ridge · xgb"]
-    RunCfg --> Hier["hierarchy (HierarchyConfig)<br/>levels · reconciliation_methods<br/>bottom_up · top_down · mint_shrink"]
-    RunCfg --> Comp["compute (ComputeConfig)<br/>families · ensemble · capacity · profile"]
+flowchart TD
+    RunCfg["RunConfig (Frozen · extra='forbid')<br/>run_name · python_runtime · deterministic run_id"]
+
+    subgraph Col1["Data &amp; Modeling"]
+        direction TB
+        Data["data (DataConfig)<br/>source_table · freq · horizon"]
+        Models["models + model_params<br/>37 models across 5 families"]
+        Feat["features (FeaturesConfig)<br/>transform · holidays · covariates"]
+        Data ~~~ Models ~~~ Feat
+    end
+
+    subgraph Col2["Validation, Tuning &amp; Output"]
+        direction TB
+        BT["backtest (BacktestConfig)<br/>scheme · n_folds · gap · metric"]
+        HPO["hpo (HpoConfig)<br/>Optuna: fleetwide | per_series"]
+        Out["output (OutputConfig)<br/>point_forecast · floor/cap · ACI"]
+        BT ~~~ HPO ~~~ Out
+    end
+
+    subgraph Col3["Ensembling, Hierarchy &amp; Compute"]
+        direction TB
+        Ens["ensemble (EnsembleConfig)<br/>mean · median · inverse_error<br/>champion · nnls · ridge · xgb"]
+        Hier["hierarchy (HierarchyConfig)<br/>levels · THieF · MinT"]
+        Comp["compute (ComputeConfig)<br/>families · capacity · profile"]
+        Ens ~~~ Hier ~~~ Comp
+    end
+
+    RunCfg --> Col1 & Col2 & Col3
 ```
 
-**Cross-field rules** (enforced after parsing):
+The table below lists every top-level field on `RunConfig`.
 
-- Duplicate entries in `models` → error.
-- `hpo.enabled` requires `backtest.enabled` → error otherwise (HPO tunes on folds).
-- `ensemble.enabled` without `backtest.enabled` → the **learned** strategies (`nnls`/`ridge`/`xgb`)
-  are dropped with a warning (they need OOF); calculated strategies remain. Not an error.
+| Field | Type | Default | Purpose |
+| :--- | :--- | :--- | :--- |
+| `run_name` | `str` | *required* | Human name for the run. |
+| `data` | `DataConfig` | *required* | Source table, column mapping, frequency, and horizon. |
+| `python_runtime` | `"spark"` \| `"ray"` \| `"vertex"` \| `"gce"` \| `"gke"` \| `"vertex_automl"` | `"spark"` | Run-level **default** runtime for Python model families; override per family under `compute.families`. |
+| `models` | `list[str]` | *required* (≥1) | Model names or `<model>@<tag>` variants to run (see [models_reference.md](./models_reference.md) or `playground --list`). |
+| `model_params` | `dict[str, dict[str, …]]` | `{}` | Per-model hyperparameters keyed by model name — see below. |
+| `features` | `FeaturesConfig` | `{}` | Optional target transforms, covariates, holidays, and cold-start rules. |
+| `backtest` | `BacktestConfig` | `{}` | Time-series cross-validation geometry and decision metric. |
+| `output` | `OutputConfig` | `{}` | Residual calibration, bounds, quantiles, and post-run `DataAgent` sync. |
+| `hpo` | `HpoConfig` | `{}` | Optuna Hyperparameter Optimization (HPO). |
+| `ensemble` | `EnsembleConfig` | `{}` | Consensus and winner selection across base models. |
+| `hierarchy` | `HierarchyConfig` | `{}` | Hierarchical aggregation and coherent reconciliation (Forecasting: Principles and Practice (FPP3)). |
+| `compute` | `ComputeConfig` | `{}` | Per-family runtimes, hardware shapes, capacity retries, and profiling. |
 
-**`python_runtime` — the run-level default runtime for the Python model families** (the native family
-always runs in parallel in BigQuery, and the `automl` family defaults to `vertex_automl`):
+**Cross-field rules** (enforced right after parsing):
 
-- `spark` (default) — Dataproc Serverless (`spark_mode="serverless"`) or Dataproc Standard Cluster (`spark_mode="cluster"`). The **100k CPU workhorse**; it fans out one task per
-  `(series, model)` cell (series cross-joined with the family's models), so a family's job finishes in
-  ~its slowest cell.
-- `ray` — Distributed Ray on Vertex AI (`ray_mode="vertex"`, default) or Ray-on-GKE / KubeRay (`ray_mode="gke"`). Supports **fractional-GPU packing** and autoscaling worker pools across CPU and GPU families; the Ray `compute` knobs apply.
-- `vertex` — Serverless **Vertex AI `CustomJob`**. Provisions a dedicated single VM (`workers = 1`, zero Ray head-node tax or Spark driver overhead) or a multi-worker pool (`workers > 1`) with deterministic rank-sharded execution, contiguous BigQuery Storage Read API `row_restriction` pushdown, LPT cell ordering, and a GCS completion barrier (`SF_VERTEX_JOB_ID`). When a family contains `deep_learning` or global/hybrid panel models (`tide`, `tft`, `tsmixer`, `patchtst`, `neuralprophet`), `effective_worker_count` automatically allocates **1 dedicated VM per model** (`max(workers, len(models))`) so global/deep-learning models never contend for VRAM or RAM.
-- `gce` — Direct **Compute Engine Single-VM** (`cos-cloud/cos-stable`). Runs the exact same container image and `vertex_engine.py` entrypoint on a single Compute Engine VM (`workers` must be omitted or `1`) with triple-redundant zero-orphan lifecycle guarantees: (1) GCE hypervisor hard TTL (`scheduling.maxRunDuration` + `scheduling.instanceTerminationAction = "DELETE"`), (2) guest startup script `trap cleanup EXIT` REST API self-deletion + `shutdown -h now`, and (3) client-side `try ... finally` deletion.
-- `gke` — **Google Kubernetes Engine (`GKE`)**. Executes Python families on a standing GKE cluster (`compute.gke_cluster_name` / `SF_GKE_CLUSTER`) or an ephemeral GKE cluster provisioned for the run and deleted in `try ... finally`. Supports two execution modes (`compute.gke_mode`):
-  - `gke_mode = "job"` (default): Launches a Kubernetes `batch/v1` **Indexed Job** (`completionMode: Indexed`, `completions = W`, `parallelism = W`) running `vertex_engine.py` with `JOB_COMPLETION_INDEX` (`0..W-1`) mapped to `WorkerTopology(rank=r, world_size=W, source="k8s_indexed_job")`, contiguous Storage Read `row_restriction`, LPT cell ordering, and dedicated per-model Pods for `deep_learning` / global models.
-  - `gke_mode = "ray"`: Launches a Ray-on-GKE cluster (`ray_engine.py`, `ray==2.61.0`) inside the GKE namespace (using a Headless `Service` + Worker `Deployment` + Head `Job`, or a KubeRay `ray.io/v1` `RayCluster` manifest).
-- `vertex_automl` — **Gemini Enterprise / Vertex AI AutoML Forecasting & Tabular Workflow for Forecasting** (`automl_engine.py`). Runs the `automl` family (`vertex_l2l`, `vertex_tide`, `vertex_tft`, `vertex_seq2seq`) via Vertex AI Pipelines (`automl_mode="tabular_workflow"`, default) or managed `AutoMLForecastingTrainingJob` (`automl_mode="training_job"`), indexing `stage_1_tuning_result_artifact_uri` by `run_id` for Stage-2 warm-starting and capturing both Tier 1 (`forecast_metadata.fit_diagnostics["feature_attributions"]`) and Tier 2 (`forecast_predictions.explanations`) feature attributions.
+- Duplicate entries in `models` raise `ConfigError`.
+- `hpo.enabled = true` requires `backtest.enabled = true` (HPO tunes on held-out folds).
+- `ensemble.enabled = true` without `backtest.enabled = true` drops learned strategies — Non-Negative Least Squares (`nnls`), Ridge (`ridge`), and XGBoost (`xgb`) — with a warning because they require Out-of-Fold (OOF) rows, while calculated strategies still run.
 
-A run resolves its models into **one job per family** (`statistical` / `ml` / `deep_learning` / `automl`, plus
-`native` in BigQuery), all running in parallel under one `run_id`. Each Python family runs on
-`python_runtime` unless it is overridden **per family** via `compute.families` (below) — so one run
-can put its statistical family on Spark, its deep-learning family on Vertex `CustomJob`, GCE, GKE, or Ray, and its `automl` family on `vertex_automl`. See the DAG model in
-[architecture.md](./architecture.md).
+**`python_runtime` — the run-level default runtime for Python model families** (`native` models always run in BigQuery in parallel, and `automl` defaults to `vertex_automl`):
+
+- `spark` (default) — Dataproc Serverless (`spark_mode="serverless"`) or Dataproc Standard Cluster (`spark_mode="cluster"`). Fans out one task per `(series, model)` cell for wide CPU workloads.
+- `ray` — Distributed Ray on Vertex AI (`ray_mode="vertex"`, default) or Ray on Google Kubernetes Engine (GKE) (`ray_mode="gke"`). Supports fractional-GPU packing and autoscaling CPU/GPU pools.
+- `vertex` — Serverless **Vertex AI `CustomJob`**. Runs a dedicated single VM (`workers = 1`) or a multi-worker pool (`workers > 1`) with deterministic rank sharding, contiguous BigQuery Storage Read API `row_restriction` pushdown, Longest Processing Time (LPT) cell ordering, and a Cloud Storage completion barrier. For `deep_learning` or global panel models, `effective_worker_count` automatically allocates **1 dedicated VM per model** (`max(workers, len(models))`).
+- `gce` — Direct **Compute Engine (GCE) Single-VM** (`cos-cloud/cos-stable`). Runs the shared container and `vertex_engine.py` on one Container-Optimized OS (COS) VM (`workers = 1`) with triple-redundant cleanup: hypervisor Time to Live (TTL) (`scheduling.maxRunDuration` + `DELETE`), guest `trap cleanup EXIT` REST self-delete, and launcher `try ... finally` deletion.
+- `gke` — **Google Kubernetes Engine (GKE)** on a standing cluster (`compute.gke_cluster_name` / `SF_GKE_CLUSTER`) or an ephemeral per-run cluster:
+  - `gke_mode = "job"` (default): Kubernetes `batch/v1` **Indexed Job** running `vertex_engine.py` with `JOB_COMPLETION_INDEX` sharding, contiguous Storage Read pushdown, and LPT ordering.
+  - `gke_mode = "ray"`: Ephemeral Ray-on-GKE cluster (`ray_engine.py`, `ray==2.61.0`).
+- `vertex_automl` — **Vertex AI AutoML Forecasting & Tabular Workflow for Forecasting** (`automl_engine.py`) for `vertex_l2l`, `vertex_tide`, `vertex_tft`, and `vertex_seq2seq` (`automl_mode="tabular_workflow"` or `"training_job"`), capturing Stage-1 tuning reuse and Tier-1 / Tier-2 feature attributions.
+
+Every run partitions `models` into **one parallel job per family** (`statistical`, `ml`, `deep_learning`, `automl`, `native`) under one `run_id`. Override individual families via `compute.families` below; see the Directed Acyclic Graph (DAG) model in [architecture.md](./architecture.md).
 
 ## `data` — `DataConfig`
 
+The `data` block names your source BigQuery table, column mapping, sampling frequency, and forecast horizon. The table below lists every field and validation constraint.
+
 | Field | Type | Default | Constraint | Purpose |
-|-------|------|---------|-----------|---------|
+| :--- | :--- | :--- | :--- | :--- |
 | `source_table` | `str` | *required* | `table`, `dataset.table`, or `project.dataset.table`; no backticks, whitespace, or control characters | Source table for series (e.g. `source_series_iceberg` / `source_series_native`). Written into backticked SQL, so the shape is checked at load. |
 | `ts_id_col` | `str` | `"ts_id"` | BigQuery column name (`[A-Za-z_][A-Za-z0-9_]*`, ≤ 300 chars) | Series-id column. |
 | `date_col` | `str` | `"ds"` | BigQuery column name | Date column. |
@@ -84,11 +91,13 @@ can put its statistical family on Spark, its deep-learning family on Vertex `Cus
 | `freq` | `str` | `"D"` | one of `D W MS ME h` | Series frequency (pandas ≥2.2 spellings). Sets the seasonal period used by the models — `D`=daily (period 7), `W`=weekly (52), `MS`/`ME`=month start/end (12), `h`=hourly (24). An unsupported freq is rejected at validation. |
 | `horizon` | `int` | `28` | `> 0` | Forecast horizon (steps). |
 | `series_limit` | `int` \| `null` | `null` | `> 0` when set | `null` = all series; an int subsets the shipped data (demo small → scale large). |
-| `grid_policy` | `"none"` \| `"zero_fill"` \| `"fill_zero"` \| `"ffill"` \| `"linear"` | `"none"` | — | Pre-fit timestamp grid regularization (`"zero_fill"` for missing POS transaction days; `"ffill"` or `"linear"` for sensor/inventory snapshots). Applied strictly within each fold cutoff. |
+| `grid_policy` | `"none"` \| `"zero_fill"` \| `"fill_zero"` \| `"ffill"` \| `"linear"` | `"none"` | — | Pre-fit timestamp grid regularization (`"zero_fill"` for missing Point-of-Sale (POS) transaction days; `"ffill"` or `"linear"` for sensor/inventory snapshots). Applied strictly within each fold cutoff. |
 | `trim_leading_zeros` | `bool` | `false` | — | Strips pre-launch leading zeros prior to the first non-zero observation in each training fold. |
 | `snapshot_millis` | `int` \| `null` | `null` | `> 0` when set | Explicit BigQuery time-travel snapshot epoch milliseconds (`FOR SYSTEM_TIME AS OF TIMESTAMP_MILLIS(...)`) to pin source reads across runs; `null` resolves fresh from the BigQuery clock at run start (`run_registry.snapshot_millis`). |
 
 ## `features` — `FeaturesConfig`
+
+The `features` block configures target transformations, exogenous covariates, holiday windows, monotonic guardrails, cold-start transfer, and time-series similarity clustering. Every field is optional and summarized below.
 
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
@@ -108,18 +117,18 @@ can put its statistical family on Spark, its deep-learning family on Vertex `Cus
 | `level_shift` | `bool` | `false` | Detect one abrupt regime change and add it as a `level_shift` step dummy. |
 | `trading_days` | `bool` | `false` | Adds calendar business-day counts (`trading_days_in_period`) for monthly/weekly series. |
 | `censored_col` | `str` \| `null` | `null` | Source column flagging stockout or capacity-censored observations (`1`/`True`); treats flagged dates as missing actuals and imputes uncensored demand within each training fold. |
-| `outlier_policy` | `"none"` \| `"winsorize"` \| `"interpolate"` \| `"flag"` \| `"stl_resid"` | `"none"` | Winsorizes (`"winsorize"`), linearly interpolates (`"interpolate"`), or flags (`"flag"`) unflagged historical spikes exceeding `outlier_sigma` seasonal MADs (or STL residuals under `"stl_resid"`) while preserving active `promo_flag` / `is_holiday` rows. |
+| `outlier_policy` | `"none"` \| `"winsorize"` \| `"interpolate"` \| `"flag"` \| `"stl_resid"` | `"none"` | Winsorizes (`"winsorize"`), linearly interpolates (`"interpolate"`), or flags (`"flag"`) unflagged historical spikes exceeding `outlier_sigma` seasonal Median Absolute Deviations (MADs) (or Seasonal-Trend decomposition using LOESS (`stl_resid`) residuals) while preserving active `promo_flag` / `is_holiday` rows. |
 | `outlier_sigma` | `float` | `3.5` | Robust seasonal-MAD threshold (`≥ 1.5`) for `outlier_policy`. |
 | `regime_routing` | `bool` | `false` | Classifies each series via the Syntetos–Boylan–Croston (SBC) matrix (`smooth`, `erratic`, `intermittent`, `lumpy`) and skips smooth continuous models on intermittent/lumpy series when intermittent-capable models are present. |
 | `monotonic_constraints` | `dict[str, -1 \| 0 \| 1]` | `{}` | Directional economic sign constraints on exogenous covariates (`-1` non-increasing for price/rate columns, `+1` non-decreasing for promo/discount/marketing columns, `0` unconstrained), enforced across `lightgbm`, `xgboost`, `catboost`, and `regression_lags` (`ridge_lags`). Can also be activated per-model via the `@monotone` variant tag (e.g. `"lightgbm@monotone"`, `"regression_lags@monotone"`). |
 | `holiday_window` | `HolidayWindowConfig \| dict \| bool \| null` | `null` | Multi-day moving-holiday lead/lag window (`{"enabled": true, "pre_holiday_days": 7, "post_holiday_days": 3, "kernel": "linear"}`) generating deterministic pre-holiday ramp-up (`pre_holiday_window`, `days_to_next_holiday`) and post-holiday slump (`post_holiday_window`, `days_since_prev_holiday`, `holiday_offset_days`) covariates when `holidays` or `custom_holidays` are active. |
 | `custom_holidays` | `list[dict[str, str]]` | `[]` | Custom event dates (`[{"name": "Cyber Monday", "date": "2026-11-30"}]`) combined with `holidays` for `is_holiday` and `holiday_window` features. |
 | `cold_start_transfer` | `bool` | `false` | When `true`, series with fewer than `cold_start_min_obs` observations synthesize forward trajectories via analog donor transfer or parametric diffusion (`cold_start.py`). |
-| `cold_start_min_obs` | `int` (`≥ 1`) | `14` | Observation-count threshold below which a series is routed through cold-start / NPI transfer when `cold_start_transfer` is `true`. |
-| `cold_start_method` | `"auto"` \| `"analog_transfer"` \| `"bass_diffusion"` \| `"weibull_lifecycle"` \| `"arps_decline"` | `"auto"` | Cold-start transfer strategy: `"auto"` selects donor shape transfer when mature peer series exist and falls back to Bass/Weibull/Arps lifecycle curves otherwise (`@arps_decline` forces `"arps_decline"` with analytical `eur_total` / `eur_remaining`). |
-| `cold_start_matching` | `"auto"` \| `"attribute"` \| `"similarity"` \| `"hybrid"` | `"auto"` | Donor matching engine for `cold_start_transfer`: `"attribute"` uses static metadata + hierarchy lineage overlap; `"similarity"` delegates donor discovery to [`similarity.match_cold_start_launch_prefix_df()`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/similarity/__init__.py) across kinematic launch-prefix velocity/acceleration and DTW shape; `"hybrid"` / `"auto"` smoothly blends Day-0 metadata/semantic/hierarchy priors with Day-1..14 kinematic launch-prefix matching (also activated per-model via `<model>@similarity_cold_start`). |
+| `cold_start_min_obs` | `int` (`≥ 1`) | `14` | Observation-count threshold below which a series routes through cold-start / New Product Introduction (NPI) transfer when `cold_start_transfer` is `true`. |
+| `cold_start_method` | `"auto"` \| `"analog_transfer"` \| `"bass_diffusion"` \| `"weibull_lifecycle"` \| `"arps_decline"` | `"auto"` | Cold-start transfer strategy: `"auto"` selects donor shape transfer when mature peer series exist and falls back to Bass/Weibull/Arps lifecycle curves otherwise (`@arps_decline` forces `"arps_decline"` with analytical Estimated Ultimate Recovery (`eur_total` / `eur_remaining`)). |
+| `cold_start_matching` | `"auto"` \| `"attribute"` \| `"similarity"` \| `"hybrid"` | `"auto"` | Donor matching engine for `cold_start_transfer`: `"attribute"` uses static metadata + hierarchy lineage overlap; `"similarity"` delegates donor discovery to [`similarity.match_cold_start_launch_prefix_df()`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/similarity/__init__.py) across kinematic launch-prefix velocity/acceleration and Dynamic Time Warping (DTW) shape; `"hybrid"` / `"auto"` smoothly blends Day-0 metadata/semantic/hierarchy priors with Day-1..14 kinematic launch-prefix matching (also activated per-model via `<model>@similarity_cold_start`). |
 | `supersession_map` | `dict[str, str]` | `{}` | Multi-generation product replacement lineage (`{"SKU_v2": "SKU_v1", "SKU_v3": "SKU_v2"}`) spliced via [`apply_supersession_map()`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/cold_start/__init__.py) prior to cold-start detection and feature generation. |
-| `degree_day_cols` | `dict[str, float]` | `{}` | Maps a declared temperature covariate to its balance-point temperature (`{"temp_f": 65.0}`), generating piecewise `hdd_<col> = max(0, base - col)` and `cdd_<col> = max(0, col - base)` columns in both training and horizon frames with automatic `+1` `@monotone` sign inference. |
+| `degree_day_cols` | `dict[str, float]` | `{}` | Maps a declared temperature covariate to its balance-point temperature (`{"temp_f": 65.0}`), generating piecewise Heating Degree Days (`hdd_<col> = max(0, base - col)`) and Cooling Degree Days (`cdd_<col> = max(0, col - base)`) columns in both training and horizon frames with automatic `+1` `@monotone` sign inference. |
 | `similarity_cluster_feature` | `bool` | `false` | Injects an automated `similarity_cluster_id` covariate column (`0..K-1`) computed strictly within each training fold cutoff via [`similarity.cluster_by_similarity_df()`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/similarity/__init__.py). Also powers `<model>@similarity_global` cluster-homogeneous panel pooling. |
 | `similarity_n_clusters` | `int` \| `"auto"` | `"auto"` | Explicit cluster count $K \ge 2$ for `similarity_cluster_feature`, `<model>@similarity_global`, and `hierarchy.similarity_hierarchy` (`"auto"` selects the silhouette-optimal $K^* \in [2, \min(8, \lfloor\sqrt{N}\rfloor)]$). |
 | `similarity_method` | `"hybrid"` \| `"physics_attractor"` \| `"spectral_phase"` \| `"elastic_dtw"` \| `"minirocket"` \| `"structural_signature"` \| `"foundation_latent"` | `"hybrid"` | Similarity lens used for `similarity_cluster_feature`, `<model>@similarity_global`, `<model>@similarity_cold_start`, `ensemble.similarity_smoothing`, and `hierarchy.similarity_hierarchy`. |
@@ -182,8 +191,8 @@ can put its statistical family on Spark, its deep-learning family on Vertex `Cus
   re-baselinings, store openings/closings, or a unit-of-measure change — the shipped example data
   contains them by construction (`data_gen.generator` plants one per series with archetype-specific
   probability).
-- **`cold_start_transfer`, `cold_start_min_obs`, `cold_start_method` & `cold_start_matching`** — transfers seasonal shape and launch trajectories from mature donor peers to ultra-short-history series (`n < cold_start_min_obs`, default `14`) via [`cold_start.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/cold_start/__init__.py). `"analog_transfer"` scores mature donors by static-attribute match, semantic text TF-IDF, hierarchy LCA overlap (`cold_start_matching="attribute"`), kinematic launch-prefix velocity/acceleration and DTW similarity (`cold_start_matching="similarity"` via [`similarity.match_cold_start_launch_prefix_df()`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/similarity/__init__.py)), or continuous Day-0 to Day-14 ramp-weighted fusion (`cold_start_matching="hybrid"` / `"auto"`, also available per-model via `<model>@similarity_cold_start`); `"bass_diffusion"` and `"weibull_lifecycle"` fit empirical-Bayes regularized launch curves when no peer donors exist; `"auto"` chooses `"analog_transfer"` when mature donors are present and falls back to lifecycle diffusion otherwise.
-- **`similarity_cluster_feature`, `similarity_n_clusters` & `similarity_method`** — partitions the panel strictly within each fold cutoff via [`similarity.cluster_by_similarity_df()`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/similarity/__init__.py) across `"hybrid"` (consensus PSD kernel), `"physics_attractor"` (Takens state-space delay-embedding + Rosenstein $\lambda_{\max}$ + Sliced Wasserstein + Ornstein–Uhlenbeck damping), `"spectral_phase"` (Hilbert Kuramoto phase-locking + Welch PSD JSD + lead-lag $\tau^*$), `"elastic_dtw"` (Sakoe–Chiba TWED), `"minirocket"` (`84` ternary dilated convolutional PPV features), `"structural_signature"` (`24` econometric/Hurst/SBC features), or `"foundation_latent"` (Chronos / TimesFM / Sundial encoder embeddings). Injects `similarity_cluster_id` as a covariate when `similarity_cluster_feature: true` and partitions heterogeneous panels into homogeneous cluster sub-panels when `<model>@similarity_global` is requested.
+- **`cold_start_transfer`, `cold_start_min_obs`, `cold_start_method` & `cold_start_matching`** — transfers seasonal shape and launch trajectories from mature donor peers to ultra-short-history series (`n < cold_start_min_obs`, default `14`) via [`cold_start.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/cold_start/__init__.py). `"analog_transfer"` scores mature donors by static-attribute match, semantic text Term Frequency–Inverse Document Frequency (TF-IDF), hierarchy Lowest Common Ancestor (LCA) overlap (`cold_start_matching="attribute"`), kinematic launch-prefix velocity/acceleration and Dynamic Time Warping (DTW) similarity (`cold_start_matching="similarity"` via [`similarity.match_cold_start_launch_prefix_df()`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/similarity/__init__.py)), or continuous Day-0 to Day-14 ramp-weighted fusion (`cold_start_matching="hybrid"` / `"auto"`, also available per-model via `<model>@similarity_cold_start`). `"bass_diffusion"` and `"weibull_lifecycle"` fit empirical-Bayes regularized launch curves when no peer donors exist, and `"auto"` uses donor transfer whenever mature peers exist.
+- **`similarity_cluster_feature`, `similarity_n_clusters` & `similarity_method`** — partitions the panel strictly within each fold cutoff via [`similarity.cluster_by_similarity_df()`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/similarity/__init__.py) across seven similarity lenses: `"hybrid"` (consensus positive semi-definite kernel), `"physics_attractor"` (Takens delay-embedding + Rosenstein $\lambda_{\max}$ + Sliced Wasserstein + Ornstein–Uhlenbeck damping), `"spectral_phase"` (Hilbert Kuramoto phase-locking + Welch Power Spectral Density (PSD) Jensen–Shannon Divergence (JSD) + lead-lag $\tau^*$), `"elastic_dtw"` (Sakoe–Chiba Time Warp Edit Distance (TWED)), `"minirocket"` (`84` ternary dilated convolutional Proportion of Positive Values (PPV) features), `"structural_signature"` (`24` econometric/Hurst/SBC features), or `"foundation_latent"` (Chronos / TimesFM / Sundial encoder embeddings). Injects `similarity_cluster_id` when `similarity_cluster_feature: true` and groups panels into homogeneous clusters for `<model>@similarity_global`.
 
 ### Why there is no target-lag knob
 
@@ -229,8 +238,7 @@ target is not.
 
 ## `backtest` — `BacktestConfig`
 
-Off by default (cheapest first run). Turn it on to get an OOF metric panel — and it's a prerequisite
-for HPO and learned ensembles.
+Backtesting is off by default so your first run stays fast and cheap. Enable it to populate Out-of-Fold (OOF) accuracy metrics, Hyperparameter Optimization (HPO), and learned ensembles. The table below lists every `BacktestConfig` field.
 
 | Field | Type | Default | Constraint | Purpose |
 |-------|------|---------|-----------|---------|
@@ -322,7 +330,7 @@ Three columns on `forecast_metadata` record how the scoring went, separately fro
 | Column | Meaning |
 |--------|---------|
 | `backtest_status` | `full` \| `reduced` \| `unscored` \| `failed`, or `NULL` when backtesting was never asked for. |
-| `n_folds_achieved` | Folds actually scored. **This is the column that makes a leaderboard readable across a ragged panel** — two series with the same WAPE are not comparable if one was scored on five folds and the other on one. |
+| `n_folds_achieved` | Folds actually scored. **This is the column that makes a leaderboard readable across a ragged panel** — two series with the same Weighted Absolute Percentage Error (WAPE) are not comparable if one was scored on five folds and the other on one. |
 | `backtest_note` | Why it was not `full`: the shortfall arithmetic, or the exception. |
 
 All three `NULL` is the one case where a `NULL` metric panel is not a shortfall. Without them, a
@@ -413,11 +421,7 @@ cheaper approximations of one number, so pick the one that matches the question 
 Fold *geometry* is identical across all four except `sliding`, which is the only one with a
 fixed-width training window. What changes is how the model is carried between origins.
 
-Ten of the sixteen Python models can absorb a new observation without re-estimating, so they can
-answer `expanding_frozen`; the rest refit for that fold and record `backtest_refit = 'unsupported'`
-on `forecast_metadata` rather than pretending otherwise. Every model answers `expanding_stale`,
-which is what makes it the scheme where a cross-model leaderboard compares like with like. The
-BigQuery-native models always report `per_fold` — `CREATE MODEL` is the only way to fit them.
+Models that support state reconditioning absorb new observations without re-estimating, so they answer `expanding_frozen` directly; models without a recondition path refit per fold and record `backtest_refit = 'unsupported'` on `forecast_metadata` rather than pretending otherwise. Every model answers `expanding_stale`, making it a clean apples-to-apples cross-model benchmark. BigQuery-native models always report `per_fold` because `CREATE MODEL` is their only fit path.
 
 An ensemble row inherits `backtest_refit` from the members its blend was built from: their mode
 when they agree, and `mixed` when they do not. A blend is only as frozen as its least-frozen
@@ -529,7 +533,7 @@ nominal level, not at 1.0 — a band wide enough to cover everything scores perf
 
 ## `output` — `OutputConfig`
 
-Controls point-forecast calibration, physical domain guardrails (`floor`, `cap`, `integer_rounding`), monotone multi-percentile fans (`quantiles`), and Newsvendor asymmetric cost targets (`underage_cost`, `overage_cost`). See [Forecaster workbench (`docs/forecaster_workbench.md`)](./forecaster_workbench.md) for practical supply-chain and finance examples.
+The `output` block controls point-forecast residual calibration, physical domain guardrails (`floor`, `cap`, `integer_rounding`), monotone percentile fans (`quantiles`), Newsvendor asymmetric cost targets (`underage_cost`, `overage_cost`), Adaptive Conformal Inference (ACI), and post-run BigQuery `DataAgent` syncing. See [Forecaster workbench (`docs/forecaster_workbench.md`)](./forecaster_workbench.md) for practical supply-chain examples; the table below lists every field.
 
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
@@ -687,7 +691,7 @@ Inspect the resolved orthogonal `(scope_capability, training_mode, cov_profile, 
 
 ## `hpo` — `HpoConfig`
 
-Optional Optuna tuning on the aligned backtest. **Requires `backtest.enabled`.**
+Optional Optuna Hyperparameter Optimization (HPO) on the aligned backtest (**requires `backtest.enabled = true`**). The table below lists every tuning knob.
 
 | Field | Type | Default | Constraint | Purpose |
 |-------|------|---------|-----------|---------|
@@ -714,8 +718,7 @@ never shifts the config-derived `run_id`, keeping runs reproducible and idempote
 
 ## `ensemble` — `EnsembleConfig`
 
-Consensus across the base models (scored onto the same leaderboard). See
-[running_and_reviewing.md](./running_and_reviewing.md) for the re-ensemble workflow.
+The `ensemble` block blends predictions across base models and scores each consensus onto the same leaderboard (see [running_and_reviewing.md](./running_and_reviewing.md) for post-run re-ensembling). The table below lists every field on `EnsembleConfig`.
 
 | Field | Type | Default | Constraint | Purpose |
 |-------|------|---------|-----------|---------|
@@ -763,10 +766,7 @@ empty the blend on a run where the metric frame came back short.
 
 ## `hierarchy` — `HierarchyConfig`
 
-Off by default (`{"enabled": false}`, elided from the `run_id` digest when left at its defaults).
-Turn it on to build bottom-up aggregated series across any hierarchy or grouped specification and
-produce **coherent reconciled forecasts** ($\tilde{y_h} = S G \hat{y_h}$)
-following Hyndman & Athanasopoulos (*Forecasting: Principles and Practice*, 3rd ed., Ch. 11).
+Off by default (`{"enabled": false}`, elided from the `run_id` digest when left at its defaults). Enable it to aggregate series across a hierarchy or grouped structure and produce **coherent reconciled forecasts** ($\tilde{y_h} = S G \hat{y_h}$) using Minimum Trace (MinT) and Temporal Hierarchies for Forecasting (THieF) following Hyndman & Athanasopoulos (*Forecasting: Principles and Practice*, 3rd ed., Ch. 11). The table below lists every field on `HierarchyConfig`.
 
 | Field | Type | Default | Constraint | Purpose |
 |-------|------|---------|-----------|---------|
@@ -798,8 +798,7 @@ following Hyndman & Athanasopoulos (*Forecasting: Principles and Practice*, 3rd 
 
 ## `compute` — `ComputeConfig`
 
-Runtime scale, dependency delivery, and cost guardrails. Defaults are tuned for a first run; the Ray
-knobs only matter for a family that runs on Ray.
+The `compute` block controls per-family runtimes, machine shapes, dependency delivery, capacity retries, and cost guardrails. Defaults are tuned for a fast first run, and Ray-specific fields only apply to families routed to Ray. The table below lists every top-level field on `ComputeConfig`.
 
 | Field | Type | Default | Constraint | Purpose |
 |-------|------|---------|-----------|---------|
@@ -975,16 +974,15 @@ repair as for the attempt, by construction.
 
 ### `compute.profile` — measured compute profiling
 
-Sizing is otherwise a pure cell **count**, divided by a flat cells-per-slot constant. The count is
+Without profiling, fleet sizing relies on a flat cells-per-slot constant applied to cell count:
 
-```
+```text
 cells = n_series × n_models
 ```
 
-and **folds are not in it** — a cell is one model fitted to one series, and a backtested cell is
-still one cell; it just does more fits inside itself. What folds do change is the *work* per cell:
+Backtest folds do **not** multiply the cell count because folds run inside each cell. Instead, folds multiply the number of fits each cell performs:
 
-```
+```text
 fits = cells × (n_folds + 1)
 ```
 
@@ -1036,8 +1034,10 @@ questions are: a run can harvest without consuming (the first one ever), consume
 (a one-off resize), or do both (the ordinary case, and the default). `mode = "off"` vetoes all of it,
 so there is still exactly one switch that makes the whole feature inert.
 
+The three tables below document every `compute.profile` field, each `measure` mode, and each `source` resolution option.
+
 | Field | Type | Default | Constraint | Purpose |
-|-------|------|---------|------------|---------|
+| :--- | :--- | :--- | :--- | :--- |
 | `mode` | `"off"` \| `"auto"` \| `"always"` | `"auto"` | — | `off` disables **both** the derived fleet overlay and any measurement — the escape hatch, and the only value that changes a Spark run today. `auto` measures when the cell count reaches `min_cells`; `always` measures unconditionally. Both currently affect the Ray path only. |
 | `samples` | `int` | `8` | `> 0` | Series fitted in the pre-pass, spread across length/complexity strata. |
 | `min_cells` | `int` | `1000` | `> 0` | The threshold `auto` compares the cell count against. |
@@ -1143,8 +1143,10 @@ Before reaching for `hardware: "gpu"` at all, read
 It guarantees placement, not utilisation, and for `neuralprophet` at its shipped defaults the
 measured answer is CPU.
 
+The table below lists every per-family override available under `compute.families.<family>`.
+
 | Field | Type | Options | Purpose |
-|-------|------|---------|---------|
+| :--- | :--- | :--- | :--- |
 | `runtime` | `str` | `"spark"` \| `"ray"` \| `"vertex"` \| `"gce"` \| `"gke"` \| `"vertex_automl"` | Runtime for this family (overrides `python_runtime`). |
 | `spark_mode` | `str` | `"serverless"` \| `"cluster"` | Spark launch mode (Spark only). `"cluster"` runs on a Dataproc cluster — needed for a T4 or A100 GPU on Spark. |
 | `spark_cluster_name` | `str` | — | Reuse an existing Dataproc cluster by name (requires `spark_mode="cluster"`). |
@@ -1276,10 +1278,7 @@ roughly half the cost. See [what `hardware: "gpu"` actually buys you](./quota_an
 
 ### `compute.ensemble` — when the consensus is computed
 
-`compute.families` says where each base family runs. `compute.ensemble` says *when* the node that
-blends their predictions runs. It is a separate block because it answers a separate question, and it
-is not the same thing as the top-level `ensemble` (`EnsembleConfig`, above), which picks *which*
-blending strategies to compute.
+`compute.families` controls where each base family runs, while `compute.ensemble` controls *when* the blending step executes relative to those families (unlike top-level `ensemble`, which selects *which* blending strategies to run). The table below lists both scheduling fields.
 
 | Field | Type | Default | Constraint | Purpose |
 |-------|------|---------|-----------|---------|
