@@ -11,6 +11,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.10.2] - 2026-12-15
+
+### Changed
+
+- **Single-File-Per-Capability Acyclic Architecture (`500` Modules across `46` Subpackages — [`src/scale_forecasting/`](./src/scale_forecasting/README.md), [`tests/unit/test_source_conventions.py`](./tests/unit/test_source_conventions.py)):**
+  - Split all 19 multi-thousand-line orchestration, solver, profiling, engine, and agent hub modules into focused single-responsibility subpackages behind thin backward-compatible public facades (`0` missing `__all__` exports and `0` `run_id` hash changes).
+  - Severed all 10 runtime and static circular import groups (`0` strongly connected components across both top-level and lazy imports) and froze all mutable `UPPER_CASE` module constants using standard-library `types.MappingProxyType`, `tuple`, and `frozenset`.
+  - Added three permanent Abstract Syntax Tree (AST) tripwires in [`tests/unit/test_source_conventions.py`](./tests/unit/test_source_conventions.py) enforcing `0` import cycles, a hard `< 1,000`-line ceiling on every executable module (blocking vague catch-all filenames), and immutable module-level constants.
+- **Plain-English Documentation, Portrait Mermaid Diagrams & 13-Notebook Polish ([`README.md`](./README.md), [`docs/`](./docs/README.md), [`notebooks/`](./notebooks/README.md)):**
+  - Polished 95 Markdown files (`README.md`, [`cloudshell_tutorial.md`](./cloudshell_tutorial.md), 43 guides, and 51 directory/package README maps) into short, direct plain-English prose with calibrated first-use domain acronym expansions, zero internal build-phase tags, and portrait `flowchart TD` Mermaid diagrams (`<= 3` boxes per horizontal rank) while preserving the landscape `README.md` hero diagram and social card digest.
+  - Polished all 13 Jupyter notebooks ([`notebooks/00_model_playground.ipynb`](./notebooks/00_model_playground.ipynb) through [`notebooks/12_conversational_analytics_and_knowledge_catalog.ipynb`](./notebooks/12_conversational_analytics_and_knowledge_catalog.ipynb)) with consistent problem/audience intros, before-code framing, and grounded after-output takeaways. Re-executed offline notebooks `00`, `09`, and `11` cleanly end-to-end while preserving 100% of verified live cloud outputs across notebooks `01`–`08`, `10`, and `12`.
+
+### Fixed
+
+- **Production Safety, Sparse Optimization, Cloud Teardown & BigQuery SQL Hardening ([`src/scale_forecasting/`](./src/scale_forecasting/), [`tests/unit/test_v1_10_2_hardening_regressions.py`](./tests/unit/test_v1_10_2_hardening_regressions.py)):**
+  - Hardened the `evolve` AST and subprocess sandbox ([`evolve/sandbox.py`](./src/scale_forecasting/evolve/sandbox.py), [`evolve/sandbox_ast.py`](./src/scale_forecasting/evolve/sandbox_ast.py), [`evolve/sandbox_policy.py`](./src/scale_forecasting/evolve/sandbox_policy.py)) with a passive parent-process wire codec, nested-scope `self._*` isolation, strict `BaseModel` decorator/annotation guards, `compile(..., dont_inherit=True)`, and narrowly scoped `@dataclass` codegen under the child audit hook.
+  - Upgraded all 7 Mixed-Integer Linear Program (MILP) optimizers to sparse `scipy.sparse.csc_matrix` constraint builders (`SparseConstraintBuilder`) for clean memory scaling, added `RLock` regional isolation for concurrent Vertex AI clients, hardened cloud job cancellation/teardown guards, embedded `spark_main.py` and locked worker requirements for PyPI-installed cloud submissions, and aligned timezone-aware BigQuery `TIMESTAMP` / ISO-8601 `Z` future covariates in [`features/feature_engineering.py`](./src/scale_forecasting/features/feature_engineering.py).
+  - Hardened AI governance and output rendering: added Sandwich Defense prompt isolation in [`bq_agent/conversation.py`](./src/scale_forecasting/bq_agent/conversation.py) and [`evolve/seed_implementations.py`](./src/scale_forecasting/evolve/seed_implementations.py), passed `system_instruction` through dedicated Vertex AI SDK and REST fields with fail-closed `_RecitationBlockedError` handling in [`evolve/client.py`](./src/scale_forecasting/evolve/client.py), and sanitized HTML, external image beacons, untrusted links, code fences, DataFrame previews, and Vega-Lite URLs in [`bq_agent/contracts.py`](./src/scale_forecasting/bq_agent/contracts.py).
+  - Fixed BigQuery's positional `JSON_KEYS(..., 1)` signature in `v_feature_attributions` ([`registry/views_diagnostics.py`](./src/scale_forecasting/registry/views_diagnostics.py)) and verified all 11 views, `test_bq_agent_live.py` (`5/5`), and multi-runtime smokes (`spark`, `ray`, `bigquery`, `vertex`, `gce`, `gke`) live on Google Cloud with `0` failed cells and `0` orphan resources.
+
+---
+
 ## [1.10.1] - 2026-12-06
 
 ### Fixed
