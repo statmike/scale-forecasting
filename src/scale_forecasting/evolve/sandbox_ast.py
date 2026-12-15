@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import ast
 import builtins
-import functools
 import types
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -18,6 +17,7 @@ from types import MappingProxyType
 from typing import Any
 
 from .sandbox_policy import (
+    ALLOWED_BASEMODEL_METHOD_DECORATORS,
     ALLOWED_BASEMODEL_PROTECTED_ATTRS,
     ALLOWED_DUNDER_ATTRS,
     ALLOWED_DUNDER_DEFS,
@@ -35,7 +35,18 @@ from .sandbox_policy import (
     PROHIBITED_PRIVATE_ATTRS,
     PROHIBITED_SUBMODULE_ATTRS,
     PROTECTED_CONTRACT_NAMES,
+    SAFE_BUILTIN_BASES,
+    SAFE_CLASS_META_DUNDERS,
     SAFE_SCIENTIFIC_ROOTS,
+    SANDBOX_MODULE_NAME,
+    SafeModuleProxyBase,
+    contains_unguarded_callable,
+    guarded_instance_getattribute,
+    make_classmethod_guard,
+    make_instance_guard,
+    make_staticmethod_guard,
+    safe_dataclass,
+    safe_type,
 )
 
 __all__ = [
@@ -93,35 +104,6 @@ def _validate_module_path(
         violations.append(f"Import '{mod_name}' is not in the allowed scientific module whitelist.")
 
 
-_SAFE_CLASS_META_DUNDERS: frozenset[str] = frozenset(
-    {
-        "__module__",
-        "__qualname__",
-        "__doc__",
-        "__annotations__",
-        "__dict__",
-        "__weakref__",
-        "__firstlineno__",
-        "__static_attributes__",
-        "__slots__",
-        "__abstractmethods__",
-        "__orig_bases__",
-        "__parameters__",
-    }
-)
-_SAFE_BUILTIN_BASES: tuple[type[Any], ...] = (
-    object,
-    Exception,
-    ValueError,
-    TypeError,
-    KeyError,
-    IndexError,
-    RuntimeError,
-    ZeroDivisionError,
-    ArithmeticError,
-)
-
-
 def _iter_bound_names(node: ast.AST) -> tuple[str, ...]:
     """Return every identifier bound directly by ``node`` (including PEP 634 & lambdas)."""
     if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
@@ -148,7 +130,11 @@ def _iter_bound_names(node: ast.AST) -> tuple[str, ...]:
 
 
 def _method_rebinds_self(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """Return True if ``self`` is bound, shadowed, or deleted anywhere in ``fn_node.body``."""
+    """Return True if ``self`` is bound, shadowed, or deleted in ``fn_node`` body or defaults."""
+    for expr in (*fn_node.args.defaults, *(d for d in fn_node.args.kw_defaults if d is not None)):
+        for sub in ast.walk(expr):
+            if "self" in _iter_bound_names(sub):
+                return True
     for stmt in fn_node.body:
         for sub in ast.walk(stmt):
             if "self" in _iter_bound_names(sub):
@@ -235,8 +221,13 @@ def _collect_class_self_attrs(class_node: ast.ClassDef) -> frozenset[str]:
     return frozenset(assigned)
 
 
+def _has_call_node(node: ast.AST | None) -> bool:
+    """Return True when any ``ast.Call`` appears anywhere beneath ``node``."""
+    return node is not None and any(isinstance(sub, ast.Call) for sub in ast.walk(node))
+
+
 def _validate_basemodel_class_body(class_node: ast.ClassDef, violations: list[str]) -> None:
-    """Block class-body side effects and raw method captures inside ``BaseModel`` subclasses."""
+    """Block class-body side effects, custom decorators, and raw method captures."""
     method_names = frozenset(
         stmt.name
         for stmt in class_node.body
@@ -244,10 +235,19 @@ def _validate_basemodel_class_body(class_node: ast.ClassDef, violations: list[st
     )
     for stmt in class_node.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            sig_exprs: list[ast.AST | None] = [
-                *stmt.decorator_list,
-                *stmt.args.defaults,
-                *stmt.args.kw_defaults,
+            if len(stmt.decorator_list) > 1:
+                violations.append(
+                    f"Prohibited stacked decorators on BaseModel method '{stmt.name}'."
+                )
+            elif len(stmt.decorator_list) == 1:
+                dec = stmt.decorator_list[0]
+                if not (
+                    isinstance(dec, ast.Name) and dec.id in ALLOWED_BASEMODEL_METHOD_DECORATORS
+                ):
+                    violations.append(
+                        f"Prohibited custom decorator on BaseModel method '{stmt.name}'."
+                    )
+            annotations: list[ast.AST | None] = [
                 stmt.returns,
                 *(
                     a.annotation
@@ -259,7 +259,17 @@ def _validate_basemodel_class_body(class_node: ast.ClassDef, violations: list[st
                     )
                 ),
             ]
-            for expr in sig_exprs:
+            for ann in annotations:
+                if _has_call_node(ann):
+                    violations.append(
+                        f"Prohibited call inside BaseModel method '{stmt.name}' annotation."
+                    )
+            for expr in (
+                *stmt.decorator_list,
+                *stmt.args.defaults,
+                *stmt.args.kw_defaults,
+                *annotations,
+            ):
                 ref = _node_references_any(expr, method_names)
                 if ref is not None:
                     violations.append(
@@ -269,11 +279,14 @@ def _validate_basemodel_class_body(class_node: ast.ClassDef, violations: list[st
         if isinstance(stmt, ast.Pass) or _is_docstring_stmt(stmt):
             continue
         if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-            ref = _node_references_any(stmt.value, method_names)
-            if ref is not None:
-                violations.append(
-                    f"Prohibited class-body reference to method '{ref}' in BaseModel subclass."
-                )
+            if _has_call_node(stmt.annotation):
+                violations.append("Prohibited call inside BaseModel class-body annotation.")
+            for expr in (stmt.annotation, stmt.value):
+                ref = _node_references_any(expr, method_names)
+                if ref is not None:
+                    violations.append(
+                        f"Prohibited class-body reference to method '{ref}' in BaseModel subclass."
+                    )
             continue
         if isinstance(stmt, ast.Assign) and all(isinstance(t, ast.Name) for t in stmt.targets):
             ref = _node_references_any(stmt.value, method_names)
@@ -337,6 +350,14 @@ class _SandboxAstVisitor(ast.NodeVisitor):
             self.violations.append(
                 "Prohibited multiple inheritance combining BaseModel with other bases in sandbox."
             )
+        # Decorators, bases, keywords, and type params evaluate in the enclosing scope.
+        for expr in (
+            *node.decorator_list,
+            *node.bases,
+            *(kw.value for kw in node.keywords),
+            *getattr(node, "type_params", ()),
+        ):
+            self.visit(expr)
         is_bm = _is_basemodel_subclass(node)
         if is_bm:
             _validate_basemodel_class_body(node, self.violations)
@@ -345,7 +366,8 @@ class _SandboxAstVisitor(ast.NodeVisitor):
         self._class_self_attrs.append(_collect_class_self_attrs(node))
         self._in_self_method.append(False)
         try:
-            self.generic_visit(node)
+            for stmt in node.body:
+                self.visit(stmt)
         finally:
             self._in_self_method.pop()
             self._class_self_attrs.pop()
@@ -363,6 +385,27 @@ class _SandboxAstVisitor(ast.NodeVisitor):
                 f"Prohibited dunder method definition '{node.name}' inside candidate sandbox."
             )
         self._check_args(node.args, "parameter")
+        # Decorators, defaults, annotations, returns, and type_params evaluate in enclosing scope
+        # BEFORE method entry and OUTSIDE __sf_assert_basemodel__(self) protection.
+        sig_nodes: list[ast.AST | None] = [
+            *node.decorator_list,
+            *node.args.defaults,
+            *node.args.kw_defaults,
+            node.returns,
+            *getattr(node, "type_params", ()),
+            *(
+                a.annotation
+                for a in (
+                    *node.args.posonlyargs,
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                    *(x for x in (node.args.vararg, node.args.kwarg) if x is not None),
+                )
+            ),
+        ]
+        for expr in sig_nodes:
+            if expr is not None:
+                self.visit(expr)
         in_direct_class = bool(self._scope_stack) and self._scope_stack[-1] == "class"
         is_bm = bool(self._class_is_basemodel) and self._class_is_basemodel[-1]
         has_safe_decorator = (not node.decorator_list) or _is_bare_property_decorator(node)
@@ -377,7 +420,8 @@ class _SandboxAstVisitor(ast.NodeVisitor):
         self._scope_stack.append("function")
         self._in_self_method.append(is_self_method)
         try:
-            self.generic_visit(node)
+            for stmt in node.body:
+                self.visit(stmt)
         finally:
             self._in_self_method.pop()
             self._scope_stack.pop()
@@ -390,7 +434,45 @@ class _SandboxAstVisitor(ast.NodeVisitor):
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
         self._check_args(node.args, "lambda parameter")
-        self.generic_visit(node)
+        for expr in (*node.args.defaults, *node.args.kw_defaults):
+            if expr is not None:
+                self.visit(expr)
+        self._scope_stack.append("function")
+        self._in_self_method.append(False)
+        try:
+            self.visit(node.body)
+        finally:
+            self._in_self_method.pop()
+            self._scope_stack.pop()
+
+    def _visit_comprehension(
+        self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp
+    ) -> None:
+        rebinds_self = any(
+            "self" in _iter_bound_names(sub)
+            for gen in node.generators
+            for sub in ast.walk(gen.target)
+        )
+        if rebinds_self:
+            self._in_self_method.append(False)
+            try:
+                self.generic_visit(node)
+            finally:
+                self._in_self_method.pop()
+        else:
+            self.generic_visit(node)
+
+    def visit_ListComp(self, node: ast.ListComp) -> None:
+        self._visit_comprehension(node)
+
+    def visit_SetComp(self, node: ast.SetComp) -> None:
+        self._visit_comprehension(node)
+
+    def visit_DictComp(self, node: ast.DictComp) -> None:
+        self._visit_comprehension(node)
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+        self._visit_comprehension(node)
 
     def visit_MatchAs(self, node: ast.MatchAs) -> None:
         self._check_bound_name(node.name, "match/case pattern")
@@ -623,14 +705,13 @@ def compile_sandbox_code(code: str) -> tuple[SandboxValidationResult, types.Code
 
     instrumented = _SandboxSelfGuardTransformer().visit(tree)
     ast.fix_missing_locations(instrumented)
-    compiled = compile(instrumented, filename="<evolve_candidate>", mode="exec")
+    compiled = compile(
+        instrumented,
+        filename="<evolve_candidate>",
+        mode="exec",
+        dont_inherit=True,
+    )
     return result, compiled
-
-
-class _SafeModuleProxyBase:
-    """Marker base for read-only curated module proxies inside the sandbox."""
-
-    __slots__ = ()
 
 
 def _wrap_child_module(child_mod: types.ModuleType, *, parent_name: str, attr: str) -> Any:
@@ -670,7 +751,7 @@ def wrap_safe_module(
     """Return a closure-isolated, read-only curated namespace proxy around ``mod``."""
     mod_name = getattr(mod, "__name__", "")
 
-    class _SafeModuleProxy(_SafeModuleProxyBase):
+    class _SafeModuleProxy(SafeModuleProxyBase):
         __slots__ = ()
 
         def __getattr__(self, attr: str) -> Any:
@@ -685,6 +766,8 @@ def wrap_safe_module(
                 and full_attr_path not in ALLOWED_EXACT_MODULES
             ):
                 raise PermissionError(f"Sandbox blocked symbol '{attr}' from module '{mod_name}'.")
+            if mod_name == "dataclasses" and attr == "dataclass":
+                return safe_dataclass
             val = getattr(mod, attr)
             if isinstance(val, types.ModuleType):
                 return _wrap_child_module(val, parent_name=mod_name, attr=attr)
@@ -757,94 +840,11 @@ def _assert_sandbox_basemodel(obj: Any) -> None:
     from ..models.base_model import BaseModel
 
     if not isinstance(obj, BaseModel) or (
-        getattr(type(obj), "__module__", "") != "scale_forecasting_evolve_sandbox"
+        getattr(type(obj), "__module__", "") != SANDBOX_MODULE_NAME
     ):
         raise PermissionError(
             "Sandbox blocked private-attribute method call on non-BaseModel receiver."
         )
-
-
-def _contains_unguarded_callable(val: Any, *, depth: int = 0) -> bool:
-    """Return True if a container class attribute conceals an unguarded callable or descriptor."""
-    if depth > 8:
-        return True
-    if isinstance(val, (types.FunctionType, property, classmethod, staticmethod)):
-        return True
-    if isinstance(val, dict):
-        return any(
-            _contains_unguarded_callable(k, depth=depth + 1)
-            or _contains_unguarded_callable(v, depth=depth + 1)
-            for k, v in val.items()
-        )
-    if isinstance(val, (list, tuple, set, frozenset)):
-        return any(_contains_unguarded_callable(item, depth=depth + 1) for item in val)
-    return any(hasattr(type(val), d) for d in ("__get__", "__set__", "__delete__"))
-
-
-def _make_instance_guard(target_fn: Any, owner_cls: type[Any]) -> Any:
-    """Wrap an instance callable so its receiver must be an instance of ``owner_cls``."""
-
-    @functools.wraps(target_fn)
-    def _guarded(*args: Any, **kwargs: Any) -> Any:
-        if not args or not isinstance(args[0], owner_cls):
-            raise PermissionError(
-                f"Sandbox blocked unbound method call on non-{owner_cls.__name__} receiver."
-            )
-        return target_fn(*args, **kwargs)
-
-    return _guarded
-
-
-def _make_classmethod_guard(target_fn: Any, owner_cls: type[Any]) -> Any:
-    """Wrap a classmethod callable so its receiver must be ``owner_cls`` or a subclass."""
-
-    @functools.wraps(target_fn)
-    def _guarded(*args: Any, **kwargs: Any) -> Any:
-        if not args or not isinstance(args[0], type) or not issubclass(args[0], owner_cls):
-            raise PermissionError(
-                f"Sandbox blocked classmethod call on non-{owner_cls.__name__} receiver."
-            )
-        return target_fn(*args, **kwargs)
-
-    return _guarded
-
-
-def _make_staticmethod_guard(target_fn: Any, owner_cls: type[Any]) -> Any:
-    """Wrap a staticmethod callable to block module receivers and foreign ``self`` arguments."""
-    code_obj = getattr(target_fn, "__code__", None)
-    varnames: tuple[str, ...] = tuple(getattr(code_obj, "co_varnames", ()))
-    first_is_self = bool(varnames) and varnames[0] == "self"
-
-    @functools.wraps(target_fn)
-    def _guarded(*args: Any, **kwargs: Any) -> Any:
-        if first_is_self and (not args or not isinstance(args[0], owner_cls)):
-            raise PermissionError(
-                f"Sandbox blocked staticmethod call on non-{owner_cls.__name__} receiver."
-            )
-        for arg in (*args, *kwargs.values()):
-            if isinstance(arg, (types.ModuleType, _SafeModuleProxyBase)):
-                raise PermissionError("Sandbox blocked module argument in staticmethod.")
-        return target_fn(*args, **kwargs)
-
-    return _guarded
-
-
-def _guarded_instance_getattribute(self: Any, name: str) -> Any:
-    """Block runtime access to inherited foreign private ``_*`` attributes on sandbox instances."""
-    if name.startswith("_") and not name.startswith("__"):
-        if name in PROHIBITED_PRIVATE_ATTRS:
-            raise PermissionError(f"Sandbox blocked private attribute '{name}'.")
-        if name not in ALLOWED_BASEMODEL_PROTECTED_ATTRS:
-            inst_dict = object.__getattribute__(self, "__dict__")
-            if name not in inst_dict:
-                own_defined = any(
-                    getattr(cls_entry, "__module__", "") == "scale_forecasting_evolve_sandbox"
-                    and name in cls_entry.__dict__
-                    for cls_entry in type(self).__mro__
-                )
-                if not own_defined:
-                    raise PermissionError(f"Sandbox blocked inherited private attribute '{name}'.")
-    return object.__getattribute__(self, name)
 
 
 def _safe_build_class(func: Any, name: str, *bases: Any, **kwds: Any) -> Any:
@@ -858,7 +858,7 @@ def _safe_build_class(func: Any, name: str, *bases: Any, **kwds: Any) -> Any:
             isinstance(base, type)
             and getattr(base, "__module__", "") == "scale_forecasting_evolve_sandbox"
         )
-        if base is not BaseModel and base not in _SAFE_BUILTIN_BASES and not is_sandbox_cls:
+        if base is not BaseModel and base not in SAFE_BUILTIN_BASES and not is_sandbox_cls:
             base_label = getattr(base, "__name__", base)
             raise PermissionError(
                 f"Sandbox blocked inheritance from disallowed base class '{base_label}'."
@@ -879,24 +879,24 @@ def _safe_build_class(func: Any, name: str, *bases: Any, **kwds: Any) -> Any:
             attr_name.startswith("__")
             and attr_name.endswith("__")
             and attr_name not in ALLOWED_DUNDER_DEFS
-            and attr_name not in _SAFE_CLASS_META_DUNDERS
+            and attr_name not in SAFE_CLASS_META_DUNDERS
         ):
             raise PermissionError(
                 f"Sandbox blocked dunder attribute '{attr_name}' on candidate class."
             )
         if isinstance(raw_attr, types.FunctionType):
-            setattr(cls, attr_name, _make_instance_guard(raw_attr, cls))
+            setattr(cls, attr_name, make_instance_guard(raw_attr, cls))
         elif isinstance(raw_attr, property):
-            fget = _make_instance_guard(raw_attr.fget, cls) if raw_attr.fget is not None else None
-            fset = _make_instance_guard(raw_attr.fset, cls) if raw_attr.fset is not None else None
-            fdel = _make_instance_guard(raw_attr.fdel, cls) if raw_attr.fdel is not None else None
+            fget = make_instance_guard(raw_attr.fget, cls) if raw_attr.fget is not None else None
+            fset = make_instance_guard(raw_attr.fset, cls) if raw_attr.fset is not None else None
+            fdel = make_instance_guard(raw_attr.fdel, cls) if raw_attr.fdel is not None else None
             setattr(cls, attr_name, property(fget, fset, fdel, raw_attr.__doc__))
         elif isinstance(raw_attr, classmethod):
-            setattr(cls, attr_name, classmethod(_make_classmethod_guard(raw_attr.__func__, cls)))
+            setattr(cls, attr_name, classmethod(make_classmethod_guard(raw_attr.__func__, cls)))
         elif isinstance(raw_attr, staticmethod):
-            setattr(cls, attr_name, staticmethod(_make_staticmethod_guard(raw_attr.__func__, cls)))
+            setattr(cls, attr_name, staticmethod(make_staticmethod_guard(raw_attr.__func__, cls)))
         elif isinstance(raw_attr, (list, tuple, set, frozenset, dict)):
-            if _contains_unguarded_callable(raw_attr):
+            if contains_unguarded_callable(raw_attr):
                 raise PermissionError(
                     f"Sandbox blocked unguarded callable inside class container '{attr_name}'."
                 )
@@ -904,20 +904,15 @@ def _safe_build_class(func: Any, name: str, *bases: Any, **kwds: Any) -> Any:
             raise PermissionError(
                 f"Sandbox blocked custom descriptor '{attr_name}' on candidate class."
             )
-    cls.__getattribute__ = _guarded_instance_getattribute
+    cls.__getattribute__ = guarded_instance_getattribute
     return cls
-
-
-def _safe_type(obj: Any) -> type[Any]:
-    """Single-argument ``type(obj)`` inspection only (blocks 3-arg dynamic class creation)."""
-    return type(obj)
 
 
 SAFE_BUILTINS: Mapping[str, Any] = MappingProxyType(
     {
         "__build_class__": _safe_build_class,
         "__import__": _safe_import,
-        "__name__": "scale_forecasting_evolve_sandbox",
+        "__name__": SANDBOX_MODULE_NAME,
         "__sf_assert_basemodel__": _assert_sandbox_basemodel,
         "abs": abs,
         "all": all,
@@ -957,7 +952,7 @@ SAFE_BUILTINS: Mapping[str, Any] = MappingProxyType(
         "sum": sum,
         "super": super,
         "tuple": tuple,
-        "type": _safe_type,
+        "type": safe_type,
         "zip": zip,
         "Exception": Exception,
         "ValueError": ValueError,

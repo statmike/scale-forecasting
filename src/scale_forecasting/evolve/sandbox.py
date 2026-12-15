@@ -50,6 +50,7 @@ from .sandbox_ast import (
     validate_candidate_ast,
     wrap_safe_module,
 )
+from .sandbox_policy import SANDBOX_MODULE_NAME, is_dataclass_codegen_active
 
 _log = get_logger(__name__)
 
@@ -172,21 +173,28 @@ def compile_candidate_symbol(code: str, entrypoint: str) -> Any:
 
     safe_np = wrap_safe_module(np)
     safe_pd = wrap_safe_module(pd)
-    env: dict[str, Any] = {
-        "__builtins__": dict(SAFE_BUILTINS),
-        "np": safe_np,
-        "numpy": safe_np,
-        "pd": safe_pd,
-        "pandas": safe_pd,
-        "math": wrap_safe_module(math),
-        "statistics": wrap_safe_module(statistics),
-        "scipy": wrap_safe_module(scipy),
-        "stats": wrap_safe_module(scipy_stats),
-        "BaseModel": BaseModel,
-        "ModelContext": ModelContext,
-        "DEFAULT_QUANTILES": DEFAULT_QUANTILES,
-        "AutoPolicyWeights": AutoPolicyWeights,
-    }
+    sandbox_mod = types.ModuleType(SANDBOX_MODULE_NAME)
+    env: dict[str, Any] = sandbox_mod.__dict__
+    env.update(
+        {
+            "__name__": SANDBOX_MODULE_NAME,
+            "__builtins__": dict(SAFE_BUILTINS),
+            "np": safe_np,
+            "numpy": safe_np,
+            "pd": safe_pd,
+            "pandas": safe_pd,
+            "math": wrap_safe_module(math),
+            "statistics": wrap_safe_module(statistics),
+            "scipy": wrap_safe_module(scipy),
+            "stats": wrap_safe_module(scipy_stats),
+            "BaseModel": BaseModel,
+            "ModelContext": ModelContext,
+            "DEFAULT_QUANTILES": DEFAULT_QUANTILES,
+            "AutoPolicyWeights": AutoPolicyWeights,
+        }
+    )
+    prev_mod = sys.modules.get(SANDBOX_MODULE_NAME)
+    sys.modules[SANDBOX_MODULE_NAME] = sandbox_mod
     if _child_audit_armed:
         _child_compile_locked = True
         _allowed_exec_code = compiled
@@ -196,6 +204,10 @@ def compile_candidate_symbol(code: str, entrypoint: str) -> Any:
         if _child_audit_armed:
             _allowed_exec_code = None
             _child_exec_locked = True
+        if prev_mod is None:
+            sys.modules.pop(SANDBOX_MODULE_NAME, None)
+        else:
+            sys.modules[SANDBOX_MODULE_NAME] = prev_mod
     if entrypoint not in env:
         raise ConfigError(f"Candidate code did not define required entrypoint '{entrypoint}'.")
     return env[entrypoint]
@@ -331,20 +343,48 @@ def _install_child_audit_hook() -> None:
         resolved = os.path.realpath(filename)
         return any(resolved.startswith(root + os.sep) for root in stdlib_prefixes)
 
+    def _is_allowed_dataclass_compile(args: tuple[Any, ...]) -> bool:
+        if not is_dataclass_codegen_active() or len(args) < 2 or args[1] != "<string>":
+            return False
+        src = args[0]
+        if isinstance(src, bytes):
+            text = src.decode("utf-8", errors="ignore")
+        elif isinstance(src, str):
+            text = src
+        else:
+            return False
+        if not text.startswith("def __create_fn__("):
+            return False
+        return not any(tok in text for tok in ("__import__", "eval(", "exec(", "open("))
+
+    def _is_allowed_dataclass_exec(args: tuple[Any, ...]) -> bool:
+        if not is_dataclass_codegen_active() or not args or not isinstance(args[0], types.CodeType):
+            return False
+        code_obj = args[0]
+        return (
+            code_obj.co_name == "<module>"
+            and code_obj.co_filename == "<string>"
+            and "__create_fn__" in code_obj.co_names
+        )
+
     def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         if event.startswith(_BLOCKED_AUDIT_PREFIXES):
             raise PermissionError(f"Sandbox audit hook blocked '{event}'.")
-        if event == "compile" and _child_compile_locked:
+        if event == "compile" and _child_compile_locked and not _is_allowed_dataclass_compile(args):
             raise PermissionError("Sandbox audit hook blocked 'compile' after candidate setup.")
         if event == "exec":
             if _child_exec_locked:
-                if not _is_allowed_lazy_module_exec(args):
+                if not (_is_allowed_lazy_module_exec(args) or _is_allowed_dataclass_exec(args)):
                     raise PermissionError(
                         "Sandbox audit hook blocked 'exec' after candidate setup."
                     )
             elif _allowed_exec_code is not None and (
                 not args
-                or (args[0] is not _allowed_exec_code and not _is_allowed_lazy_module_exec(args))
+                or (
+                    args[0] is not _allowed_exec_code
+                    and not _is_allowed_lazy_module_exec(args)
+                    and not _is_allowed_dataclass_exec(args)
+                )
             ):
                 raise PermissionError(
                     "Sandbox audit hook blocked unexpected 'exec' during candidate setup."

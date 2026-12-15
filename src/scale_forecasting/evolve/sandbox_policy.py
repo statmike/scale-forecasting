@@ -7,10 +7,16 @@ call, I/O method, reflection dunder, and private-attribute deny lists.
 
 from __future__ import annotations
 
+import dataclasses as _dataclasses
+import functools as _functools
+import sys as _sys
+import types as _types
 from collections.abc import Mapping
 from types import MappingProxyType
+from typing import Any
 
 __all__ = [
+    "ALLOWED_BASEMODEL_METHOD_DECORATORS",
     "ALLOWED_BASEMODEL_PROTECTED_ATTRS",
     "ALLOWED_DUNDER_ATTRS",
     "ALLOWED_DUNDER_DEFS",
@@ -28,8 +34,52 @@ __all__ = [
     "PROHIBITED_PRIVATE_ATTRS",
     "PROHIBITED_SUBMODULE_ATTRS",
     "PROTECTED_CONTRACT_NAMES",
+    "SAFE_BUILTIN_BASES",
+    "SAFE_CLASS_META_DUNDERS",
     "SAFE_SCIENTIFIC_ROOTS",
+    "SANDBOX_MODULE_NAME",
+    "SafeModuleProxyBase",
+    "contains_unguarded_callable",
+    "guarded_instance_getattribute",
+    "is_dataclass_codegen_active",
+    "make_classmethod_guard",
+    "make_instance_guard",
+    "make_staticmethod_guard",
+    "safe_dataclass",
+    "safe_type",
 ]
+
+SANDBOX_MODULE_NAME: str = "scale_forecasting_evolve_sandbox"
+ALLOWED_BASEMODEL_METHOD_DECORATORS: frozenset[str] = frozenset(
+    {"property", "staticmethod", "classmethod"}
+)
+SAFE_CLASS_META_DUNDERS: frozenset[str] = frozenset(
+    {
+        "__module__",
+        "__qualname__",
+        "__doc__",
+        "__annotations__",
+        "__dict__",
+        "__weakref__",
+        "__firstlineno__",
+        "__static_attributes__",
+        "__slots__",
+        "__abstractmethods__",
+        "__orig_bases__",
+        "__parameters__",
+    }
+)
+SAFE_BUILTIN_BASES: tuple[type[Any], ...] = (
+    object,
+    Exception,
+    ValueError,
+    TypeError,
+    KeyError,
+    IndexError,
+    RuntimeError,
+    ZeroDivisionError,
+    ArithmeticError,
+)
 
 PROHIBITED_MODULES: frozenset[str] = frozenset(
     {
@@ -586,3 +636,145 @@ BLOCKED_MODULE_ATTRS: frozenset[str] = (
     | PROHIBITED_DUNDER_ATTRS
     | PROHIBITED_PRIVATE_ATTRS
 )
+
+_ALLOWED_DATACLASS_KWARGS: frozenset[str] = frozenset(
+    {
+        "init",
+        "repr",
+        "eq",
+        "order",
+        "unsafe_hash",
+        "frozen",
+        "match_args",
+        "kw_only",
+        "slots",
+        "weakref_slot",
+    }
+)
+_dataclass_codegen_depth: int = 0
+
+
+def is_dataclass_codegen_active() -> bool:
+    """Return True only while :func:`safe_dataclass` is executing stdlib dataclass generation."""
+    return _dataclass_codegen_depth > 0
+
+
+def safe_dataclass(cls: Any = None, /, **kwargs: Any) -> Any:
+    """Sandboxed wrapper around :func:`dataclasses.dataclass` for candidate helper classes."""
+    unknown_keys = sorted(set(kwargs) - _ALLOWED_DATACLASS_KWARGS)
+    if unknown_keys:
+        raise TypeError(f"Unsupported dataclass keyword arguments: {', '.join(unknown_keys)}")
+
+    def _apply(target: Any) -> Any:
+        global _dataclass_codegen_depth
+        if not isinstance(target, type) or (
+            getattr(target, "__module__", "") != SANDBOX_MODULE_NAME
+        ):
+            raise PermissionError("Sandbox blocked @dataclass on non-sandbox class.")
+        added_mod = False
+        if SANDBOX_MODULE_NAME not in _sys.modules:
+            _sys.modules[SANDBOX_MODULE_NAME] = _types.ModuleType(SANDBOX_MODULE_NAME)
+            added_mod = True
+        _dataclass_codegen_depth += 1
+        try:
+            return _dataclasses.dataclass(target, **kwargs)
+        finally:
+            _dataclass_codegen_depth -= 1
+            if added_mod:
+                _sys.modules.pop(SANDBOX_MODULE_NAME, None)
+
+    return _apply if cls is None else _apply(cls)
+
+
+class SafeModuleProxyBase:
+    """Marker base for read-only curated module proxies inside the sandbox."""
+
+    __slots__ = ()
+
+
+def contains_unguarded_callable(val: Any, *, depth: int = 0) -> bool:
+    """Return True if a container class attribute conceals an unguarded callable or descriptor."""
+    if depth > 8:
+        return True
+    if isinstance(val, (_types.FunctionType, property, classmethod, staticmethod)):
+        return True
+    if isinstance(val, dict):
+        return any(
+            contains_unguarded_callable(k, depth=depth + 1)
+            or contains_unguarded_callable(v, depth=depth + 1)
+            for k, v in val.items()
+        )
+    if isinstance(val, (list, tuple, set, frozenset)):
+        return any(contains_unguarded_callable(item, depth=depth + 1) for item in val)
+    return any(hasattr(type(val), d) for d in ("__get__", "__set__", "__delete__"))
+
+
+def make_instance_guard(target_fn: Any, owner_cls: type[Any]) -> Any:
+    """Wrap an instance callable so its receiver must be an instance of ``owner_cls``."""
+
+    @_functools.wraps(target_fn)
+    def _guarded(*args: Any, **kwargs: Any) -> Any:
+        if not args or not isinstance(args[0], owner_cls):
+            raise PermissionError(
+                f"Sandbox blocked unbound method call on non-{owner_cls.__name__} receiver."
+            )
+        return target_fn(*args, **kwargs)
+
+    return _guarded
+
+
+def make_classmethod_guard(target_fn: Any, owner_cls: type[Any]) -> Any:
+    """Wrap a classmethod callable so its receiver must be ``owner_cls`` or a subclass."""
+
+    @_functools.wraps(target_fn)
+    def _guarded(*args: Any, **kwargs: Any) -> Any:
+        if not args or not isinstance(args[0], type) or not issubclass(args[0], owner_cls):
+            raise PermissionError(
+                f"Sandbox blocked classmethod call on non-{owner_cls.__name__} receiver."
+            )
+        return target_fn(*args, **kwargs)
+
+    return _guarded
+
+
+def make_staticmethod_guard(target_fn: Any, owner_cls: type[Any]) -> Any:
+    """Wrap a staticmethod callable to block module receivers and foreign ``self`` arguments."""
+    code_obj = getattr(target_fn, "__code__", None)
+    varnames: tuple[str, ...] = tuple(getattr(code_obj, "co_varnames", ()))
+    first_is_self = bool(varnames) and varnames[0] == "self"
+
+    @_functools.wraps(target_fn)
+    def _guarded(*args: Any, **kwargs: Any) -> Any:
+        if first_is_self and (not args or not isinstance(args[0], owner_cls)):
+            raise PermissionError(
+                f"Sandbox blocked staticmethod call on non-{owner_cls.__name__} receiver."
+            )
+        for arg in (*args, *kwargs.values()):
+            if isinstance(arg, (_types.ModuleType, SafeModuleProxyBase)):
+                raise PermissionError("Sandbox blocked module argument in staticmethod.")
+        return target_fn(*args, **kwargs)
+
+    return _guarded
+
+
+def guarded_instance_getattribute(self: Any, name: str) -> Any:
+    """Block runtime access to inherited foreign private ``_*`` attributes on sandbox instances."""
+    if name.startswith("_") and not name.startswith("__"):
+        if name in PROHIBITED_PRIVATE_ATTRS:
+            raise PermissionError(f"Sandbox blocked private attribute '{name}'.")
+        if name not in ALLOWED_BASEMODEL_PROTECTED_ATTRS:
+            inst_dict = object.__getattribute__(self, "__dict__")
+            if name not in inst_dict:
+                own_defined = any(
+                    getattr(cls_entry, "__module__", "") == SANDBOX_MODULE_NAME
+                    and name in cls_entry.__dict__
+                    for cls_entry in type(self).__mro__
+                )
+                if not own_defined:
+                    raise PermissionError(f"Sandbox blocked inherited private attribute '{name}'.")
+    return object.__getattribute__(self, name)
+
+
+def safe_type(obj: Any) -> type[Any]:
+    """Single-argument ``type(obj)`` inspection only (blocks 3-arg dynamic class creation)."""
+    return type(obj)

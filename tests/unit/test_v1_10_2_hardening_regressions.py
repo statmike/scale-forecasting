@@ -2832,30 +2832,33 @@ def test_round3_follow_up_p1_concurrency_cli_seed_calibration_and_numerics(
     )
 
     def _ray_worker(region: str, key: str) -> None:
-        with (
-            patch.dict(
-                sys.modules,
-                {"google.cloud.aiplatform": fake_ai, "google.cloud.aiplatform.vertex_ray": fake_vr},
-            ),
-            patch.object(ray_cluster, "_worker_resources", return_value=[]),
-        ):
-            ray_cluster._init_vertex(st, region)  # type: ignore[arg-type]
-            barrier.wait()
-            if key == "A":
-                time.sleep(0.02)
-            observed[key] = ray_cluster._create_cluster(
-                pl,  # type: ignore[arg-type]
-                inf,  # type: ignore[arg-type]
-                f"c-{key}",
-                {},
-            )
+        ray_cluster._init_vertex(st, region)  # type: ignore[arg-type]
+        barrier.wait()
+        if key == "A":
+            time.sleep(0.02)
+        observed[key] = ray_cluster._create_cluster(
+            pl,  # type: ignore[arg-type]
+            inf,  # type: ignore[arg-type]
+            f"c-{key}",
+            {},
+        )
 
-    t1 = threading.Thread(target=_ray_worker, args=("us-central1", "A"))
-    t2 = threading.Thread(target=_ray_worker, args=("us-east1", "B"))
-    t1.start()
-    t2.start()
-    t1.join()
-    t2.join()
+    import google.cloud as _google_cloud
+
+    with (
+        patch.dict(
+            sys.modules,
+            {"google.cloud.aiplatform": fake_ai, "google.cloud.aiplatform.vertex_ray": fake_vr},
+        ),
+        patch.object(_google_cloud, "aiplatform", fake_ai, create=True),
+        patch.object(ray_cluster, "_worker_resources", return_value=[]),
+    ):
+        t1 = threading.Thread(target=_ray_worker, args=("us-central1", "A"))
+        t2 = threading.Thread(target=_ray_worker, args=("us-east1", "B"))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
     assert "/locations/us-central1/" in observed["A"]
     assert "/locations/us-east1/" in observed["B"]
     exec_src = inspect.getsource(automl_exec._execute_automl_fit_and_predict)
@@ -3323,3 +3326,255 @@ def test_round3_final_p1_g5_28_ensure_tables_and_subdaily_freq(
     assert len(src_creates) == 1
     assert "ds           TIMESTAMP NOT NULL" in src_creates[0]
     assert "PARTITION BY DATE(ds)" in src_creates[0]
+
+
+def test_round3_sandbox_nested_self_scope_and_basemodel_guards() -> None:
+    """Round 3 Defects 1-2: block nested self._* leaks, custom decorators, and annotation calls."""
+    from scale_forecasting.evolve import sandbox as sb
+
+    blocked_cases = [
+        (
+            "nested-fn-default",
+            "from scale_forecasting.models.base_model import BaseModel\n"
+            "class M(BaseModel):\n"
+            "    def fit(self, y):\n"
+            "        def inner(a=self._secret):\n"
+            "            return a\n"
+            "        return inner()\n",
+        ),
+        (
+            "nested-fn-annotation",
+            "from scale_forecasting.models.base_model import BaseModel\n"
+            "class M(BaseModel):\n"
+            "    def fit(self, y):\n"
+            "        def inner(a: self._secret) -> int:\n"
+            "            return 1\n"
+            "        return inner(1)\n",
+        ),
+        (
+            "lambda-rebind-self",
+            "from scale_forecasting.models.base_model import BaseModel\n"
+            "class M(BaseModel):\n"
+            "    def fit(self, y):\n"
+            "        f = lambda self: self._secret\n"
+            "        return f(self)\n",
+        ),
+        (
+            "lambda-default-self",
+            "from scale_forecasting.models.base_model import BaseModel\n"
+            "class M(BaseModel):\n"
+            "    def fit(self, y):\n"
+            "        f = lambda self=self._secret: self\n"
+            "        return f()\n",
+        ),
+        (
+            "listcomp-rebind-self",
+            "from scale_forecasting.models.base_model import BaseModel\n"
+            "class M(BaseModel):\n"
+            "    def fit(self, y):\n"
+            "        return [self._secret for self in [y]]\n",
+        ),
+        (
+            "nested-class-decorator",
+            "from scale_forecasting.models.base_model import BaseModel\n"
+            "class M(BaseModel):\n"
+            "    def fit(self, y):\n"
+            "        @self._secret\n"
+            "        class Inner:\n"
+            "            pass\n"
+            "        return Inner\n",
+        ),
+        (
+            "basemodel-stacked-decorator",
+            "from scale_forecasting.models.base_model import BaseModel\n"
+            "def wrap(fn): return fn\n"
+            "class M(BaseModel):\n"
+            "    @wrap\n"
+            "    @staticmethod\n"
+            "    def helper(): return 1\n",
+        ),
+        (
+            "basemodel-custom-decorator",
+            "from scale_forecasting.models.base_model import BaseModel\n"
+            "def wrap(fn): return fn\n"
+            "class M(BaseModel):\n"
+            "    @wrap\n"
+            "    def helper(self): return 1\n",
+        ),
+        (
+            "basemodel-annassign-call",
+            "from scale_forecasting.models.base_model import BaseModel\n"
+            "def leak(x): return x\n"
+            "class M(BaseModel):\n"
+            "    def helper(self): return 1\n"
+            "    x: leak(helper) = 1\n",
+        ),
+        (
+            "basemodel-annassign-method-ref",
+            "from scale_forecasting.models.base_model import BaseModel\n"
+            "class M(BaseModel):\n"
+            "    def helper(self): return 1\n"
+            "    x: helper = 1\n",
+        ),
+        (
+            "basemodel-method-annotation-call",
+            "from scale_forecasting.models.base_model import BaseModel\n"
+            "def leak(x): return x\n"
+            "class M(BaseModel):\n"
+            "    def helper(self): return 1\n"
+            "    def other(self, a: leak(helper)): return a\n",
+        ),
+    ]
+    for label, snippet in blocked_cases:
+        res = sb.validate_candidate_ast(snippet)
+        assert not res.valid, f"Expected sandbox AST rejection for {label}"
+
+    valid_snippet = (
+        "from __future__ import annotations\n"
+        "from scale_forecasting.models.base_model import BaseModel\n"
+        "class CleanModel(BaseModel):\n"
+        "    scale: float = 1.0\n"
+        "    @property\n"
+        "    def factor(self) -> float:\n"
+        "        return self.scale\n"
+        "    @staticmethod\n"
+        "    def clip(v: float) -> float:\n"
+        "        return max(0.0, v)\n"
+        "    def fit(self, y):\n"
+        "        self._last = float(y.iloc[-1])\n"
+        "        return self\n"
+        "    def predict(self, h):\n"
+        "        return [self._last for _ in range(h)]\n"
+    )
+    assert sb.validate_candidate_ast(valid_snippet).valid
+
+
+def test_round3_sandbox_dont_inherit_and_dataclass_support() -> None:
+    """Round 3 Defect 3: dont_inherit=True and sandboxed @dataclass under child audit hook."""
+    from scale_forecasting.evolve import sandbox as sb
+
+    # Host `from __future__ import annotations` must not leak into compiled candidate code.
+    fn = sb.compile_candidate_symbol("def check(x: int) -> int:\n    return x + 1\n", "check")
+    assert fn.__annotations__["x"] is int
+
+    # Module-level @dataclass(frozen=True) + field(), future-annotations @dataclasses.dataclass,
+    # @dataclass(slots=True), and function-local @dataclass after exec lock all succeed.
+    mod_dc = (
+        "from dataclasses import dataclass, field\n"
+        "@dataclass(frozen=True)\n"
+        "class Params:\n"
+        "    alpha: float = 0.5\n"
+        "    tags: list = field(default_factory=list)\n"
+        "def run(x: float) -> float:\n"
+        "    return Params(alpha=x).alpha * 2.0\n"
+    )
+    assert sb.execute_in_sandbox(mod_dc, "run", 3.0) == 6.0
+
+    future_dc = (
+        "from __future__ import annotations\n"
+        "import dataclasses\n"
+        "@dataclasses.dataclass(slots=True)\n"
+        "class Point:\n"
+        "    x: float\n"
+        "    y: float = 1.0\n"
+        "def run(v: float) -> float:\n"
+        "    p = Point(x=v)\n"
+        "    return p.x + p.y\n"
+    )
+    assert sb.execute_in_sandbox(future_dc, "run", 4.0) == 5.0
+
+    local_dc = (
+        "from dataclasses import dataclass\n"
+        "def run(v: float) -> float:\n"
+        "    @dataclass\n"
+        "    class LocalCfg:\n"
+        "        scale: float\n"
+        "    return LocalCfg(scale=v).scale + 10.0\n"
+    )
+    assert sb.execute_in_sandbox(local_dc, "run", 2.5) == 12.5
+
+    # Applying @dataclass to a non-sandbox host class (BaseModel) must be blocked.
+    foreign_dc = (
+        "from dataclasses import dataclass\n"
+        "from scale_forecasting.models.base_model import BaseModel\n"
+        "def run():\n"
+        "    return dataclass(BaseModel)\n"
+    )
+    with pytest.raises(RuntimeError, match="PermissionError"):
+        sb.execute_in_sandbox(foreign_dc, "run")
+
+
+def test_round3_build_future_features_aligns_tz_aware_timestamps() -> None:
+    """Round 3 Defect 4: build_future_features aligns UTC/ISO-Z/non-UTC/tz-aware covariates."""
+    from scale_forecasting.features.feature_engineering import build_future_features
+
+    cfg = RunConfig.model_validate(
+        {
+            "run_name": "tz_align",
+            "data": {"source_table": "proj.ds.tbl", "freq": "D", "horizon": 3},
+            "features": {"future_covariates": ["promo"]},
+            "models": ["theta"],
+        }
+    )
+    y_naive = pd.Series(
+        [10.0, 11.0, 12.0, 13.0, 14.0],
+        index=pd.date_range("2025-01-01", periods=5, freq="D"),
+    )
+    X_hist = pd.DataFrame({"promo": [0.0] * 5}, index=y_naive.index)
+
+    # 1. UTC tz-aware ds column (BigQuery TIMESTAMP)
+    fut_utc = pd.DataFrame(
+        {"ds": pd.date_range("2025-01-06", periods=3, freq="D", tz="UTC"), "promo": [1.0, 0.0, 1.0]}
+    )
+    out_utc = build_future_features(y_naive, X_hist, cfg, horizon=3, future_covariates_df=fut_utc)
+    assert out_utc is not None and out_utc["promo"].tolist() == [1.0, 0.0, 1.0]
+
+    # 2. ISO-8601 'Z' and mixed offset strings
+    fut_mixed = pd.DataFrame(
+        {
+            "ds": [
+                "2025-01-06T00:00:00Z",
+                "2025-01-07T02:00:00+02:00",
+                "2025-01-08T00:00:00+00:00",
+            ],
+            "promo": [2.0, 3.0, 4.0],
+        }
+    )
+    out_mixed = build_future_features(
+        y_naive, X_hist, cfg, horizon=3, future_covariates_df=fut_mixed
+    )
+    assert out_mixed is not None and out_mixed["promo"].tolist() == [2.0, 3.0, 4.0]
+
+    # 3. UTC tz-aware DatetimeIndex
+    fut_idx = pd.DataFrame(
+        {"promo": [5.0, 6.0, 7.0]},
+        index=pd.date_range("2025-01-06", periods=3, freq="D", tz="UTC"),
+    )
+    out_idx = build_future_features(y_naive, X_hist, cfg, horizon=3, future_covariates_df=fut_idx)
+    assert out_idx is not None and out_idx["promo"].tolist() == [5.0, 6.0, 7.0]
+
+    # 4. Non-UTC tz-aware ds column converted cleanly to UTC before naive alignment
+    fut_ny = pd.DataFrame(
+        {
+            "ds": pd.date_range("2025-01-06", periods=3, freq="D", tz="UTC").tz_convert(
+                "America/New_York"
+            ),
+            "promo": [8.0, 9.0, 10.0],
+        }
+    )
+    out_ny = build_future_features(y_naive, X_hist, cfg, horizon=3, future_covariates_df=fut_ny)
+    assert out_ny is not None and out_ny["promo"].tolist() == [8.0, 9.0, 10.0]
+
+    # 5. tz-aware y.index paired with tz-naive future_covariates_df
+    y_utc = pd.Series(
+        [10.0, 11.0, 12.0, 13.0, 14.0],
+        index=pd.date_range("2025-01-01", periods=5, freq="D", tz="UTC"),
+    )
+    X_hist_utc = pd.DataFrame({"promo": [0.0] * 5}, index=y_utc.index)
+    fut_naive = pd.DataFrame(
+        {"ds": pd.date_range("2025-01-06", periods=3, freq="D"), "promo": [11.0, 12.0, 13.0]}
+    )
+    out_rev = build_future_features(
+        y_utc, X_hist_utc, cfg, horizon=3, future_covariates_df=fut_naive
+    )
+    assert out_rev is not None and out_rev["promo"].tolist() == [11.0, 12.0, 13.0]

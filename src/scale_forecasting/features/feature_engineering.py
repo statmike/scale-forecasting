@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -332,6 +333,27 @@ def build_features(
     return y, X
 
 
+def _align_timestamps_to_target_index(
+    values: pd.Series | pd.Index,
+    target_index: pd.DatetimeIndex,
+) -> pd.DatetimeIndex:
+    """Parse ``values`` and match timezone awareness and nanosecond unit to ``target_index``."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            idx = pd.DatetimeIndex(pd.to_datetime(values, errors="coerce"))
+    except (ValueError, FutureWarning):
+        idx = pd.DatetimeIndex(pd.to_datetime(values, utc=True, errors="coerce"))
+    if target_index.tz is None:
+        if idx.tz is not None:
+            idx = idx.tz_convert("UTC").tz_localize(None)
+    elif idx.tz is None:
+        idx = idx.tz_localize(target_index.tz)
+    elif str(idx.tz) != str(target_index.tz):
+        idx = idx.tz_convert(target_index.tz)
+    return idx.as_unit("ns")
+
+
 def build_future_features(
     y: pd.Series,
     X: pd.DataFrame | None,
@@ -390,18 +412,18 @@ def build_future_features(
         aligned_fut: pd.DataFrame | None = None
         if fut_dcol is not None:
             tmp_fut = future_covariates_df.copy()
-            tmp_fut[fut_dcol] = pd.to_datetime(tmp_fut[fut_dcol], errors="coerce").astype(
-                "datetime64[ns]"
-            )
-            tmp_fut = (
-                tmp_fut.dropna(subset=[fut_dcol])
-                .drop_duplicates(subset=[fut_dcol], keep="last")
-                .set_index(fut_dcol)
-            )
+            aligned_idx = _align_timestamps_to_target_index(tmp_fut[fut_dcol], future)
+            valid_mask = aligned_idx.notna()
+            tmp_fut = tmp_fut.loc[valid_mask].copy()
+            tmp_fut.index = aligned_idx[valid_mask]
+            tmp_fut = tmp_fut[~tmp_fut.index.duplicated(keep="last")]
             aligned_fut = tmp_fut.reindex(future)
         elif isinstance(future_covariates_df.index, pd.DatetimeIndex):
             tmp_fut = future_covariates_df.copy()
-            tmp_fut.index = pd.DatetimeIndex(tmp_fut.index).as_unit("ns")
+            aligned_idx = _align_timestamps_to_target_index(tmp_fut.index, future)
+            valid_mask = aligned_idx.notna()
+            tmp_fut = tmp_fut.loc[valid_mask].copy()
+            tmp_fut.index = aligned_idx[valid_mask]
             tmp_fut = tmp_fut[~tmp_fut.index.duplicated(keep="last")]
             aligned_fut = tmp_fut.reindex(future)
 
