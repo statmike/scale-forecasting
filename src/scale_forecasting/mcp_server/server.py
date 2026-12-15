@@ -65,12 +65,25 @@ _WORKBENCH_TOOLS: frozenset[str] = frozenset(
 )
 
 
+def _default_repo_root() -> Path:
+    """Return the source checkout root for editable installs, or cwd for wheel installs.
+
+    Wheel installs place ``server.py`` under ``site-packages/scale_forecasting/mcp_server/``;
+    blindly using ``parents[3]`` would expose the interpreter's ``lib/pythonX.Y`` directory as
+    an allowed MCP workspace root instead of the caller's working directory.
+    """
+    candidate = Path(__file__).resolve().parents[3]
+    if (candidate / "pyproject.toml").is_file() and (candidate / "configs").is_dir():
+        return candidate
+    return Path.cwd().resolve()
+
+
 class McpServer:
     """JSON-RPC 2.0 Model Context Protocol server for ``scale-forecasting``."""
 
     def __init__(self, *, allow_launch: bool = False, repo_root: Path | None = None) -> None:
         self.allow_launch = allow_launch
-        self.repo_root = repo_root or Path(__file__).resolve().parents[3]
+        self.repo_root = repo_root if repo_root is not None else _default_repo_root()
         self._tool_schema_map: dict[str, dict[str, Any]] | None = None
 
     def list_resources(self) -> list[dict[str, str]]:
