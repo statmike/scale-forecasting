@@ -1,8 +1,10 @@
 # Models & ensembles reference
 
-`scale-forecasting` ships **37 built-in forecasting models** (31 Python models, 4 Vertex AI AutoML models, and 2 BigQuery-native SQL models) alongside **8 ensemble blending and stacking strategies**, **9 hierarchical and temporal forecast reconciliation methods**, and **31 composable `<model>@<tag>` variant modifiers**. Every model implements the [`BaseModel`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/models/base_model.py) contract in its own module under [`src/scale_forecasting/models/`](https://github.com/statmike/scale-forecasting/tree/main/src/scale_forecasting/models) and registers itself at import time.
+Picking the right forecasting model rarely comes down to a single algorithm. Retail, supply chain, and capacity panels mix smooth seasonal series, intermittent demand, price-sensitive promotions, and short-history launches—so running multiple model families side by side gives you an honest, evidence-based winner.
 
-When a run is submitted, the orchestrator groups the requested models by **`family`** (`statistical`, `ml`, `deep_learning`, `automl`, and `native`) and routes each family to its designated compute runtime in parallel.
+`scale-forecasting` ships **37 built-in forecasting models** (31 Python models, 4 Vertex AI AutoML models, and 2 BigQuery-native SQL models), **8 ensemble blending and stacking strategies**, **9 hierarchical and temporal forecast reconciliation methods**, and **31 composable `<model>@<tag>` variant modifiers**. Every model implements the [`BaseModel`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/models/base_model.py) contract in its own module under [`src/scale_forecasting/models/`](https://github.com/statmike/scale-forecasting/tree/main/src/scale_forecasting/models) and registers itself at import time.
+
+When you submit a run, the orchestrator groups your requested models by **`family`** (`statistical`, `ml`, `deep_learning`, `automl`, and `native`) and dispatches each family to its own compute runtime in parallel. Fast CPU families finish and shut down immediately instead of waiting on GPU or managed AutoML jobs.
 
 ```mermaid
 flowchart TD
@@ -28,9 +30,9 @@ flowchart TD
         A1 --> N1
     end
 
-    Tags["31 Composable @tag Modifiers (config.py)<br/>@local · @global · @hybrid · @similarity_global · @direct · @recursive<br/>@univariate .. @cov_all · @transform_log1p / boxcox / clr / ilr · @monotone · @aci"]
-    Rec["9 Reconciliation Methods (Spatial + THieF)<br/>bottom_up · top_down · middle_out · ols · wls_struct<br/>wls_var · mint_shrink · mint_nonneg · cross_temporal_mint"]
-    Ens["8 Ensemble Strategies (ensembler.py)<br/>mean · median · inverse_error · champion · horizon_specialist<br/>nnls · ridge · xgb (+ top_k · parsimony_margin)"]
+    Tags["31 Composable @tag Modifiers (config.py)<br/>@local · @global · @hybrid · @similarity_global<br/>@direct · @recursive · @univariate .. @cov_all<br/>@transform_log1p / boxcox / clr / ilr · @monotone · @aci"]
+    Rec["9 Reconciliation Methods (Spatial + THieF)<br/>bottom_up · top_down · middle_out · ols<br/>wls_struct · wls_var · mint_shrink<br/>mint_nonneg · cross_temporal_mint"]
+    Ens["8 Ensemble Strategies (ensembler.py)<br/>mean · median · inverse_error · champion<br/>horizon_specialist · nnls · ridge · xgb<br/>(+ top_k · parsimony_margin)"]
 
     Base --> S1 & M1 & A1
     S3 & D2 & N1 --> Tags --> Rec & Ens
@@ -49,85 +51,93 @@ flowchart TD
 
 ## Complete model catalog
 
-Every model declares its upstream open-source package (`package` and `package_url` on [`BaseModel`](./api/models_base_model.md)), execution family, univariate & three-tier covariate support (`supports_future_covariates`, `supports_past_covariates`, `supports_static_covariates`), two-tier feature attribution support (`supports_explainability`), supported training modes (`local`, `global`, `hybrid`), hierarchical reconciliation support, and fast state updates (`expanding_frozen` backtesting via `supports_recondition`).
+Every model declares its capabilities on [`BaseModel`](./api/models_base_model.md) so preflight validation, feature routing, and backtesting behave consistently across engines. Specifically, each class advertises its upstream package (`package`, `package_url`), execution family, three-tier covariate flags (`supports_future_covariates`, `supports_past_covariates`, `supports_static_covariates`), two-tier explainability (`supports_explainability`), training modes (`local`, `global`, `hybrid`), reconciliation support, and fast state updates (`supports_recondition` for `expanding_frozen` backtesting).
+
+The catalog below summarizes all **37 models** by family, runtime, covariate support, explainability, and methodology:
 
 | Model | Family | Runtime | Upstream Package | Univariate | Covariates (`Future` / `Past` / `Static`) | Explainability (`attributions_df`) | Training Modes | Reconciliation | Native Intervals | Frozen Origin (`recondition`) | Methodology & Summary |
 | :--- | :--- | :--- | :--- | :---: | :---: | :--- | :--- | :---: | :---: | :---: | :--- |
-| **`naive_mean`** | `statistical` | Python | [`numpy`](https://numpy.org/) | Yes | No / No / No | Structural | `local` | All 8 FPP3 | No | No | Constant forecast equal to the training sample mean with empirical residual intervals. |
-| **`naive_seasonal`** | `statistical` | Python | [`numpy`](https://numpy.org/) | Yes | No / No / No | Structural | `local` | All 8 FPP3 | No | Yes | Repeats the final observed seasonal cycle (`m` derived from `data.freq`). |
-| **`naive_drift`** | `statistical` | Python | [`numpy`](https://numpy.org/) | Yes | No / No / No | Structural | `local` | All 8 FPP3 | No | Yes | Linear trend extrapolation between the first and last training observations. |
-| **`naive_moving_average`** | `statistical` | Python | [`numpy`](https://numpy.org/) | Yes | No / No / No | Structural | `local` | All 8 FPP3 | No | Yes | Flat forecast equal to the mean of the trailing `window` observations. |
-| **`croston`** | `statistical` | Python | [`numpy`](https://numpy.org/) | Yes | No / No / No | Structural | `local` | All 8 FPP3 | No | Yes | Intermittent-demand decomposition (`classic`, `sba`, or `tsb` variant) for zero-heavy series. |
-| **`fft`** | `statistical` | Python | [`scipy`](https://scipy.org/) | Yes | No / No / No | Structural | `local` | All 8 FPP3 | No | No | Discrete Fourier Transform spectral extrapolation with polynomial trend detrending (`scipy.fft.rfft`). |
-| **`theta`** | `statistical` | Python | [`statsmodels`](https://www.statsmodels.org/) | Yes | No / No / No | Structural | `local` | All 8 FPP3 | Yes | No | Assimakopoulos-Nikolopoulos Theta decomposition (`statsmodels.tsa.forecasting.theta.ThetaModel`). |
-| **`auto_theta`** | `statistical` | Python | [`statsforecast`](https://nixtlaverse.nixtla.io/statsforecast/) | Yes | No / No / No | Structural | `local` | All 8 FPP3 | Yes | No | Automated Theta selection across Standard, Optimized (`OTM`), Dynamic (`DSTM`, `DOTM`) variants (`AutoTheta`). |
-| **`holtwinters`** | `statistical` | Python | [`statsmodels`](https://www.statsmodels.org/) | Yes | No / No / No | Structural | `local` | All 8 FPP3 | No | Yes | Additive Holt-Winters seasonal exponential smoothing (`ExponentialSmoothing`). |
-| **`autoets`** | `statistical` | Python | [`statsmodels`](https://www.statsmodels.org/) | Yes | No / No / No | Structural | `local` | All 8 FPP3 | Yes | Yes | State-space Error-Trend-Seasonal model (`ETSModel`) with analytical prediction intervals. |
-| **`auto_ces`** | `statistical` | Python | [`statsforecast`](https://nixtlaverse.nixtla.io/statsforecast/) | Yes | No / No / No | Structural | `local` | All 8 FPP3 | Yes | No | Automated Complex Exponential Smoothing (`AutoCES`) across `"N"`, `"S"`, `"P"`, and `"F"` seasonality. |
-| **`tbats`** | `statistical` | Python | [`statsforecast`](https://nixtlaverse.nixtla.io/statsforecast/) | Yes | No / No / No | Structural | `local` | All 8 FPP3 | Yes | No | Trigonometric seasonality, Box-Cox transform, ARMA errors, Trend, and Seasonal components (`AutoTBATS`). |
-| **`stl_bagging`** | `statistical` | Python | [`statsmodels`](https://www.statsmodels.org/) | Yes | No / No / No | Structural | `local` | All 8 FPP3 | Yes | No | Bergmeir-Hyndman-Benítez STL decomposition with moving-block-bootstrapped ETS ensembles. |
-| **`auto_arima`** | `statistical` | Python | [`statsforecast`](https://nixtlaverse.nixtla.io/statsforecast/) | Yes | Yes / Yes / No | Structural | `local` | All 8 FPP3 | Yes | No | Hyndman-Khandakar stepwise AICc seasonal ARIMA order search (`AutoARIMA`) with exogenous regressors. |
-| **`sarimax`** | `statistical` | Python | [`statsmodels`](https://www.statsmodels.org/) | Yes | Yes / Yes / No | Structural | `local` | All 8 FPP3 | Yes | Yes | Seasonal ARIMA with exogenous regressors (`SARIMAX`) and analytical state-space intervals. |
-| **`ucm`** | `statistical` | Python | [`statsmodels`](https://www.statsmodels.org/) | Yes | Yes / Yes / No | Structural | `local` | All 8 FPP3 | Yes | Yes | Structural Unobserved Components state-space model (`UnobservedComponents`) with local linear trend. |
-| **`kalman`** | `statistical` | Python | [`statsmodels`](https://www.statsmodels.org/) | Yes | Yes / Yes / No | Structural | `local` | All 8 FPP3 | Yes | Yes | Linear Gaussian state-space Kalman filter (`UnobservedComponents`) with trigonometric seasonal harmonics. |
-| **`prophet`** | `statistical` | Python | [`prophet`](https://facebook.github.io/prophet/) | Yes | Yes / Yes / No | Structural | `local` | All 8 FPP3 | Yes | No | Piecewise linear/logistic trend, multi-period Fourier seasonality, holidays, and exogenous regressors. |
-| **`regression_lags`** | `ml` | Python | [`scikit-learn`](https://scikit-learn.org/) | Yes | Yes / Yes / No | **Tier 1 + Tier 2** *(Linear)* | `local`, `@monotone` | All 8 FPP3 | No | Yes | L2-regularized `Ridge` regression (`ridge_lags` alias) over recursive or direct target lags (`1, 2, 3, 7, 14, 28`), calendar features, `exog`, bounded `lsq_linear` sign constraints, and exact linear attributions. |
-| **`random_forest`** | `ml` | Python | [`scikit-learn`](https://scikit-learn.org/) | Yes | Yes / Yes / No | **Tier 1 + Tier 2** *(Deviation)* | `local`, `@monotone` | All 8 FPP3 | No | Yes | Bagged decision tree ensemble (`RandomForestRegressor`) over recursive or direct target lags, calendar features, `exog`, and native `monotonic_cst` sign constraints. |
-| **`lightgbm`** | `ml` | Python | [`lightgbm`](https://lightgbm.readthedocs.io/) | Yes | Yes / Yes / No | **Tier 1 + Tier 2** *(TreeSHAP)* | `local`, `@monotone` | All 8 FPP3 | No | Yes | Gradient-boosted decision trees (`LGBMRegressor`) over recursive or direct target lags, calendar features, `exog`, native `monotone_constraints`, and TreeSHAP attributions. |
-| **`xgboost`** | `ml` | Python | [`xgboost`](https://xgboost.readthedocs.io/) | Yes | Yes / Yes / No | **Tier 1 + Tier 2** *(TreeSHAP)* | `local`, `@monotone` | All 8 FPP3 | No | Yes | Histogram-based gradient-boosted trees (`XGBRegressor`) over recursive or direct target lags, calendar features, `exog`, native `monotone_constraints`, and TreeSHAP attributions. |
-| **`catboost`** | `ml` | Python | [`catboost`](https://catboost.ai/) | Yes | Yes / Yes / No | **Tier 1 + Tier 2** *(ShapValues)* | `local`, `@monotone` | All 8 FPP3 | No | Yes | Symmetric (oblivious) gradient-boosted trees (`CatBoostRegressor`) over recursive or direct target lags, calendar, `exog`, native `monotone_constraints`, and `ShapValues`. |
-| **`neuralprophet`** | `deep_learning` | Python | [`neuralprophet`](https://neuralprophet.com/) | Yes | No / No / No | Structural | `local`, `global`, `hybrid` | All 8 FPP3 + Global Panel | Yes | No | PyTorch AR-Net with piecewise trend, Fourier seasonality, and quantile heads (`0.1, 0.5, 0.9`). |
-| **`tide`** | `deep_learning` | Python | [`neuralforecast`](https://nixtlaverse.nixtla.io/neuralforecast/) | Yes | Yes / Yes / Yes | Structural | `local`, `global` | All 8 FPP3 + Global Panel | Yes | No | Time-series Dense Encoder (`TiDE`, Das et al. 2023) with future, past, and static covariates and `MQLoss` quantiles. |
-| **`tft`** | `deep_learning` | Python | [`neuralforecast`](https://nixtlaverse.nixtla.io/neuralforecast/) | Yes | Yes / Yes / Yes | Structural | `local`, `global` | All 8 FPP3 + Global Panel | Yes | No | Temporal Fusion Transformer (`TFT`, Lim et al. 2021) with variable selection networks and interpretable multi-head attention. |
-| **`tsmixer`** | `deep_learning` | Python | [`neuralforecast`](https://nixtlaverse.nixtla.io/neuralforecast/) | Yes | Yes / Yes / Yes | Structural | `local`, `global` | All 8 FPP3 + Global Panel | Yes | No | All-MLP time- and feature-mixing network (`TSMixerx`, Chen et al. 2023) with future, past, and static covariates. |
-| **`patchtst`** | `deep_learning` | Python | [`neuralforecast`](https://nixtlaverse.nixtla.io/neuralforecast/) | Yes | No / No / No | Structural | `local`, `global` | All 8 FPP3 + Global Panel | Yes | No | Channel-independent subseries-patch Transformer (`PatchTST`, Nie et al. 2023) with `MQLoss` quantile heads. |
-| **`chronos_bolt`** | `deep_learning` | Python | [`chronos-forecasting`](https://github.com/amazon-science/chronos-forecasting) | Yes | No / No / No | Structural | `local`, `global` | All 8 FPP3 + Global Panel | Yes | Yes | Amazon Chronos-Bolt zero-shot patch-based T5 foundation model (`amazon/chronos-bolt-base` default, `small` / `mini` / `tiny` selectable) with native decile heads. |
-| **`chronos2`** | `deep_learning` | Python | [`chronos-forecasting`](https://github.com/amazon-science/chronos-forecasting) | Yes | Yes / Yes / Yes | Structural | `local`, `global` | All 8 FPP3 + Global Panel | Yes | Yes | Amazon Chronos-2 zero-shot foundation model (`amazon/chronos-2`) with group attention across future, past, and static covariates and panel `cross_learning`. |
-| **`timesfm_torch`** | `deep_learning` | Python | [`timesfm`](https://github.com/google-research/timesfm) | Yes | Yes / Yes / Yes | Structural | `local`, `global` | All 8 FPP3 + Global Panel | Yes | Yes | Google Research open-weight PyTorch `TimesFM 3.0` (`google/timesfm-3.0-pytorch` default with native Variate Attention over covariates) and `TimesFM 2.5` (`version="2.5"` / `@v2.5`). |
-| **`vertex_l2l`** | `automl` | Vertex AutoML | [`google-cloud-pipeline-components`](https://docs.cloud.google.com/gemini-enterprise-agent-platform/machine-learning/tabular-data/tabular-workflows/forecasting) | Yes | Yes / Yes / Yes | **Tier 1 + Tier 2** *(Vertex Baseline)* | `global` | All 8 FPP3 + Global Panel | Yes | No | Managed Vertex AI AutoML / Learn-to-Learn neural architecture search & ensemble with reusable Stage-1 HPO and explainability. |
-| **`vertex_tide`** | `automl` | Vertex AutoML | [`google-cloud-pipeline-components`](https://docs.cloud.google.com/gemini-enterprise-agent-platform/machine-learning/tabular-data/tabular-workflows/forecasting) | Yes | Yes / Yes / Yes | **Tier 1 + Tier 2** *(Vertex Baseline)* | `global` | All 8 FPP3 + Global Panel | Yes | No | Managed Vertex AI Time-series Dense Encoder (`TiDE`) Tabular Workflow with reusable Stage-1 HPO and explainability. |
-| **`vertex_tft`** | `automl` | Vertex AutoML | [`google-cloud-pipeline-components`](https://docs.cloud.google.com/gemini-enterprise-agent-platform/machine-learning/tabular-data/tabular-workflows/forecasting) | Yes | Yes / Yes / Yes | **Tier 1 + Tier 2** *(Vertex Baseline)* | `global` | All 8 FPP3 + Global Panel | Yes | No | Managed Vertex AI Temporal Fusion Transformer (`TFT`) Tabular Workflow with attention & baseline attributions. |
-| **`vertex_seq2seq`** | `automl` | Vertex AutoML | [`google-cloud-pipeline-components`](https://docs.cloud.google.com/gemini-enterprise-agent-platform/machine-learning/tabular-data/tabular-workflows/forecasting) | Yes | Yes / Yes / Yes | **Tier 1 + Tier 2** *(Vertex Baseline)* | `global` | All 8 FPP3 + Global Panel | Yes | No | Managed Vertex AI Sequence-to-Sequence (`Seq2Seq+`) encoder-decoder Tabular Workflow with two-tier explainability. |
+| **`naive_mean`** | `statistical` | Python | [`numpy`](https://numpy.org/) | Yes | No / No / No | Structural | `local` | All 9 | No | No | Constant forecast equal to the training sample mean with empirical residual intervals. |
+| **`naive_seasonal`** | `statistical` | Python | [`numpy`](https://numpy.org/) | Yes | No / No / No | Structural | `local` | All 9 | No | Yes | Repeats the final observed seasonal cycle (`m` derived from `data.freq`). |
+| **`naive_drift`** | `statistical` | Python | [`numpy`](https://numpy.org/) | Yes | No / No / No | Structural | `local` | All 9 | No | Yes | Linear trend extrapolation between the first and last training observations. |
+| **`naive_moving_average`** | `statistical` | Python | [`numpy`](https://numpy.org/) | Yes | No / No / No | Structural | `local` | All 9 | No | Yes | Flat forecast equal to the mean of the trailing `window` observations. |
+| **`croston`** | `statistical` | Python | [`numpy`](https://numpy.org/) | Yes | No / No / No | Structural | `local` | All 9 | No | Yes | Intermittent-demand decomposition (`classic`, `sba`, or `tsb` variant) for zero-heavy series. |
+| **`fft`** | `statistical` | Python | [`scipy`](https://scipy.org/) | Yes | No / No / No | Structural | `local` | All 9 | No | No | Discrete Fourier Transform spectral extrapolation with polynomial trend detrending (`scipy.fft.rfft`). |
+| **`theta`** | `statistical` | Python | [`statsmodels`](https://www.statsmodels.org/) | Yes | No / No / No | Structural | `local` | All 9 | Yes | No | Assimakopoulos-Nikolopoulos Theta decomposition (`statsmodels.tsa.forecasting.theta.ThetaModel`). |
+| **`auto_theta`** | `statistical` | Python | [`statsforecast`](https://nixtlaverse.nixtla.io/statsforecast/) | Yes | No / No / No | Structural | `local` | All 9 | Yes | No | Automated Theta selection across Standard, Optimized (`OTM`), and Dynamic (`DSTM`, `DOTM`) variants (`AutoTheta`). |
+| **`holtwinters`** | `statistical` | Python | [`statsmodels`](https://www.statsmodels.org/) | Yes | No / No / No | Structural | `local` | All 9 | No | Yes | Additive Holt-Winters seasonal exponential smoothing (`ExponentialSmoothing`). |
+| **`autoets`** | `statistical` | Python | [`statsmodels`](https://www.statsmodels.org/) | Yes | No / No / No | Structural | `local` | All 9 | Yes | Yes | State-space Error-Trend-Seasonal model (`ETSModel`) with analytical prediction intervals. |
+| **`auto_ces`** | `statistical` | Python | [`statsforecast`](https://nixtlaverse.nixtla.io/statsforecast/) | Yes | No / No / No | Structural | `local` | All 9 | Yes | No | Automated Complex Exponential Smoothing (`AutoCES`) across `"N"`, `"S"`, `"P"`, and `"F"` seasonality. |
+| **`tbats`** | `statistical` | Python | [`statsforecast`](https://nixtlaverse.nixtla.io/statsforecast/) | Yes | No / No / No | Structural | `local` | All 9 | Yes | No | Trigonometric seasonality, Box-Cox transform, ARMA errors, Trend, and Seasonal components (`AutoTBATS`). |
+| **`stl_bagging`** | `statistical` | Python | [`statsmodels`](https://www.statsmodels.org/) | Yes | No / No / No | Structural | `local` | All 9 | Yes | No | Bergmeir-Hyndman-Benítez STL decomposition with moving-block-bootstrapped ETS ensembles. |
+| **`auto_arima`** | `statistical` | Python | [`statsforecast`](https://nixtlaverse.nixtla.io/statsforecast/) | Yes | Yes / Yes / No | Structural | `local` | All 9 | Yes | No | Hyndman-Khandakar stepwise AICc seasonal ARIMA order search (`AutoARIMA`) with exogenous regressors. |
+| **`sarimax`** | `statistical` | Python | [`statsmodels`](https://www.statsmodels.org/) | Yes | Yes / Yes / No | Structural | `local` | All 9 | Yes | Yes | Seasonal ARIMA with exogenous regressors (`SARIMAX`) and analytical state-space intervals. |
+| **`ucm`** | `statistical` | Python | [`statsmodels`](https://www.statsmodels.org/) | Yes | Yes / Yes / No | Structural | `local` | All 9 | Yes | Yes | Structural Unobserved Components state-space model (`UnobservedComponents`) with local linear trend. |
+| **`kalman`** | `statistical` | Python | [`statsmodels`](https://www.statsmodels.org/) | Yes | Yes / Yes / No | Structural | `local` | All 9 | Yes | Yes | Linear Gaussian state-space Kalman filter (`UnobservedComponents`) with trigonometric seasonal harmonics. |
+| **`prophet`** | `statistical` | Python | [`prophet`](https://facebook.github.io/prophet/) | Yes | Yes / Yes / No | Structural | `local` | All 9 | Yes | No | Piecewise linear/logistic trend, multi-period Fourier seasonality, holidays, and exogenous regressors. |
+| **`regression_lags`** | `ml` | Python | [`scikit-learn`](https://scikit-learn.org/) | Yes | Yes / Yes / No | **Tier 1 + Tier 2** *(Linear)* | `local`, `@monotone` | All 9 | No | Yes | L2-regularized `Ridge` regression (`ridge_lags` alias) over recursive or direct target lags (`1, 2, 3, 7, 14, 28`), calendar features, `exog`, bounded `lsq_linear` sign constraints, and exact linear attributions. |
+| **`random_forest`** | `ml` | Python | [`scikit-learn`](https://scikit-learn.org/) | Yes | Yes / Yes / No | **Tier 1 + Tier 2** *(Deviation)* | `local`, `@monotone` | All 9 | No | Yes | Bagged decision tree ensemble (`RandomForestRegressor`) over recursive or direct target lags, calendar features, `exog`, and native `monotonic_cst` sign constraints. |
+| **`lightgbm`** | `ml` | Python | [`lightgbm`](https://lightgbm.readthedocs.io/) | Yes | Yes / Yes / No | **Tier 1 + Tier 2** *(TreeSHAP)* | `local`, `@monotone` | All 9 | No | Yes | Gradient-boosted decision trees (`LGBMRegressor`) over recursive or direct target lags, calendar features, `exog`, native `monotone_constraints`, and TreeSHAP attributions. |
+| **`xgboost`** | `ml` | Python | [`xgboost`](https://xgboost.readthedocs.io/) | Yes | Yes / Yes / No | **Tier 1 + Tier 2** *(TreeSHAP)* | `local`, `@monotone` | All 9 | No | Yes | Histogram-based gradient-boosted trees (`XGBRegressor`) over recursive or direct target lags, calendar features, `exog`, native `monotone_constraints`, and TreeSHAP attributions. |
+| **`catboost`** | `ml` | Python | [`catboost`](https://catboost.ai/) | Yes | Yes / Yes / No | **Tier 1 + Tier 2** *(ShapValues)* | `local`, `@monotone` | All 9 | No | Yes | Symmetric (oblivious) gradient-boosted trees (`CatBoostRegressor`) over recursive or direct target lags, calendar, `exog`, native `monotone_constraints`, and `ShapValues`. |
+| **`neuralprophet`** | `deep_learning` | Python | [`neuralprophet`](https://neuralprophet.com/) | Yes | No / No / No | Structural | `local`, `global`, `hybrid` | All 9 + Global Panel | Yes | No | PyTorch AR-Net with piecewise trend, Fourier seasonality, and quantile heads (`0.1, 0.5, 0.9`). |
+| **`tide`** | `deep_learning` | Python | [`neuralforecast`](https://nixtlaverse.nixtla.io/neuralforecast/) | Yes | Yes / Yes / Yes | Structural | `local`, `global` | All 9 + Global Panel | Yes | No | Time-series Dense Encoder (`TiDE`, Das et al. 2023) with future, past, and static covariates and `MQLoss` quantiles. |
+| **`tft`** | `deep_learning` | Python | [`neuralforecast`](https://nixtlaverse.nixtla.io/neuralforecast/) | Yes | Yes / Yes / Yes | Structural | `local`, `global` | All 9 + Global Panel | Yes | No | Temporal Fusion Transformer (`TFT`, Lim et al. 2021) with variable selection networks and interpretable multi-head attention. |
+| **`tsmixer`** | `deep_learning` | Python | [`neuralforecast`](https://nixtlaverse.nixtla.io/neuralforecast/) | Yes | Yes / Yes / Yes | Structural | `local`, `global` | All 9 + Global Panel | Yes | No | All-MLP time- and feature-mixing network (`TSMixerx`, Chen et al. 2023) with future, past, and static covariates. |
+| **`patchtst`** | `deep_learning` | Python | [`neuralforecast`](https://nixtlaverse.nixtla.io/neuralforecast/) | Yes | No / No / No | Structural | `local`, `global` | All 9 + Global Panel | Yes | No | Channel-independent subseries-patch Transformer (`PatchTST`, Nie et al. 2023) with `MQLoss` quantile heads. |
+| **`chronos_bolt`** | `deep_learning` | Python | [`chronos-forecasting`](https://github.com/amazon-science/chronos-forecasting) | Yes | No / No / No | Structural | `local`, `global` | All 9 + Global Panel | Yes | Yes | Amazon Chronos-Bolt zero-shot patch-based T5 foundation model (`amazon/chronos-bolt-base` default, `small` / `mini` / `tiny` selectable) with native decile heads. |
+| **`chronos2`** | `deep_learning` | Python | [`chronos-forecasting`](https://github.com/amazon-science/chronos-forecasting) | Yes | Yes / Yes / Yes | Structural | `local`, `global` | All 9 + Global Panel | Yes | Yes | Amazon Chronos-2 zero-shot foundation model (`amazon/chronos-2`) with group attention across future, past, and static covariates and panel `cross_learning`. |
+| **`timesfm_torch`** | `deep_learning` | Python | [`timesfm`](https://github.com/google-research/timesfm) | Yes | Yes / Yes / Yes | Structural | `local`, `global` | All 9 + Global Panel | Yes | Yes | Google Research open-weight PyTorch `TimesFM 3.0` (`google/timesfm-3.0-pytorch` default with native Variate Attention over covariates) and `TimesFM 2.5` (`version="2.5"` / `@v2.5`). |
+| **`vertex_l2l`** | `automl` | Vertex AutoML | [`google-cloud-pipeline-components`](https://docs.cloud.google.com/gemini-enterprise-agent-platform/machine-learning/tabular-data/tabular-workflows/forecasting) | Yes | Yes / Yes / Yes | **Tier 1 + Tier 2** *(Vertex Baseline)* | `global` | All 9 + Global Panel | Yes | No | Managed Vertex AI AutoML / Learn-to-Learn neural architecture search & ensemble with reusable Stage-1 Hyperparameter Optimization (HPO) and explainability. |
+| **`vertex_tide`** | `automl` | Vertex AutoML | [`google-cloud-pipeline-components`](https://docs.cloud.google.com/gemini-enterprise-agent-platform/machine-learning/tabular-data/tabular-workflows/forecasting) | Yes | Yes / Yes / Yes | **Tier 1 + Tier 2** *(Vertex Baseline)* | `global` | All 9 + Global Panel | Yes | No | Managed Vertex AI Time-series Dense Encoder (`TiDE`) Tabular Workflow with reusable Stage-1 HPO and explainability. |
+| **`vertex_tft`** | `automl` | Vertex AutoML | [`google-cloud-pipeline-components`](https://docs.cloud.google.com/gemini-enterprise-agent-platform/machine-learning/tabular-data/tabular-workflows/forecasting) | Yes | Yes / Yes / Yes | **Tier 1 + Tier 2** *(Vertex Baseline)* | `global` | All 9 + Global Panel | Yes | No | Managed Vertex AI Temporal Fusion Transformer (`TFT`) Tabular Workflow with attention & baseline attributions. |
+| **`vertex_seq2seq`** | `automl` | Vertex AutoML | [`google-cloud-pipeline-components`](https://docs.cloud.google.com/gemini-enterprise-agent-platform/machine-learning/tabular-data/tabular-workflows/forecasting) | Yes | Yes / Yes / Yes | **Tier 1 + Tier 2** *(Vertex Baseline)* | `global` | All 9 + Global Panel | Yes | No | Managed Vertex AI Sequence-to-Sequence (`Seq2Seq+`) encoder-decoder Tabular Workflow with two-tier explainability. |
 | **`arima_plus`** *(+ `arima_plus_xreg`)* | `native` | BigQuery | [`bigquery-ml`](https://cloud.google.com/bigquery/docs/bqml-introduction) | Yes | Yes / No / No | **Tier 1 + Tier 2** *(ML.EXPLAIN_FORECAST)* | `local` | N/A (SQL) | Yes | No | Runs BigQuery ML `ARIMA_PLUS` when univariate and upgrades automatically to **`ARIMA_PLUS_XREG`** when `future_covariates` are configured (or when written as `arima_plus_xreg` / `arima_plus@xreg`), with custom country holidays, `ML.EXPLAIN_FORECAST` attributions, and `ML.ARIMA_EVALUATE` / `ML.ARIMA_COEFFICIENTS` diagnostics. |
 | **`timesfm`** | `native` | BigQuery | [`bigquery-ml`](https://cloud.google.com/bigquery/docs/bqml-introduction) | Yes | Yes / Yes / No | Structural | `local` (zero-shot) | N/A (SQL) | Yes | No | Zero-shot foundation-model forecasting via BigQuery `AI.FORECAST` (`bq_timesfm` alias; `TimesFM 2.0`, `TimesFM 2.5` univariate default, or `TimesFM 3.0` with `future_covariates` and `past_covariates` via `target_cols => ['y']`) plus `AI.DETECT_ANOMALIES`. |
 
 ### Covariate tiers & mixed-model fallback policy
 
+Not every model accepts external drivers, yet you often want to benchmark univariate baselines against covariate-rich models in the same run. `scale-forecasting` solves this by separating external features into three tiers and enforcing an explicit fallback policy:
+
 - **Univariate-only runs** require no `features` covariate fields (`future_covariates: []`, `past_covariates: []`, `static_covariates: []`, `exog: []`). All 37 models support univariate forecasting.
 - **Three covariate tiers** when configured under `features`:
-  - **`future_covariates`** (`exog` alias): known across both history and the forecast horizon (e.g. promotions, scheduled prices, calendar events). Supported by 21 models (`auto_arima`, `sarimax`, `ucm`, `kalman`, `prophet`, all 5 `ml` models, `tide`, `tft`, `tsmixer`, `chronos2`, `timesfm_torch`, all 4 `automl` models, `arima_plus` via `ARIMA_PLUS_XREG`, and `timesfm` via `TimesFM 3.0`).
-  - **`past_covariates`**: observed historically up to `cutoff_date` and masked in validation/future windows during rolling-origin backtesting and HPO so future actuals never leak. Supported by 20 dynamic-covariate models (natively as historical encoders in `tide`, `tft`, `tsmixer`, `chronos2`, `timesfm_torch`, `automl` models, and `timesfm` via `TimesFM 3.0`, or via `exog_lags` / cutoff carry-forward in `ml` and `statistical` models).
+  - **`future_covariates`** (`exog` alias): known across both history and the forecast horizon (such as promotions, scheduled prices, and calendar events). Supported by 21 models (`auto_arima`, `sarimax`, `ucm`, `kalman`, `prophet`, all 5 `ml` models, `tide`, `tft`, `tsmixer`, `chronos2`, `timesfm_torch`, all 4 `automl` models, `arima_plus` via `ARIMA_PLUS_XREG`, and `timesfm` via `TimesFM 3.0`).
+  - **`past_covariates`**: observed historically up to `cutoff_date` and masked in validation and future windows during rolling-origin backtesting and Hyperparameter Optimization (HPO) so future actuals never leak. Supported by 20 dynamic-covariate models (natively as historical encoders in `tide`, `tft`, `tsmixer`, `chronos2`, `timesfm_torch`, `automl` models, and `timesfm` via `TimesFM 3.0`, or via `exog_lags` / cutoff carry-forward in `ml` and `statistical` models).
   - **`static_covariates`**: time-invariant per-series metadata (`region`, `category`). Consumed by the cross-series `neuralforecast` and open-weight foundation architectures (`tide`, `tft`, `tsmixer`, `chronos2`, `timesfm_torch`) and all 4 `automl` models (`vertex_l2l`, `vertex_tide`, `vertex_tft`, `vertex_seq2seq`).
 - **Mixed univariate + covariate runs (`features.on_unsupported_covariates`):**
-  - **`"fallback"` (default):** A multi-model run mixing covariate-capable and univariate models (e.g. `["theta", "xgboost", "tide"]` with all three covariate tiers) logs a clear preflight warning per model and strips unsupported tiers (and their `exog_lags`) for that model across fit, backtesting, and HPO—so univariate models run on their full, un-truncated target history.
+  - **`"fallback"` (default):** When a run mixes covariate-capable and univariate models (for example, `["theta", "xgboost", "tide"]` with all three covariate tiers), preflight logs a clear warning per model and strips unsupported tiers (plus their `exog_lags`) for that model across fit, backtesting, and HPO. Univariate models still train on their full target history.
   - **`"error"` (override):** Fails fast at `dag.check_model_params` with a `ConfigError` naming every model and the covariate tier(s) it does not support.
 
 ---
 
 ## Model families & hyperparameter reference
 
-Per-model hyperparameters can be authored statically under `model_params.<model_name>` in the run configuration or tuned automatically with Optuna when `hpo.enabled: true`.
+You can set model hyperparameters statically under `model_params.<model_name>` in your run config, or let Optuna tune them automatically via Hyperparameter Optimization (HPO) when `hpo.enabled: true`.
 
 ### Tagged model variants (`<base_model>@<tag>`)
 
-Any of the 37 registered models can be listed multiple times in `models` using the **`<base_model>@<tag>`** syntax (for example, `xgboost@univariate`, `xgboost@direct`, `lightgbm@monotone`, `regression_lags@monotone` / `ridge_lags@monotone`, `tide@global_cov_all`, `tide@local_univariate`, `neuralprophet@hybrid_univariate`, `chronos_bolt@tiny`, `timesfm_torch@v2.5`, `croston@classic`, `croston@tsb`). Each tagged entry executes as an independent model in `forecast_predictions`, `backtest_oof`, `forecast_metadata`, and ensemble/reconciliation pipelines while resolving to `<base_model>` for class lookup:
+Comparing two configurations of the same model—such as recursive vs. direct multi-step forecasting, or unconstrained trees vs. price-monotone trees—should not require two separate runs. Any of the 37 registered models can appear multiple times in `models` using the **`<base_model>@<tag>`** syntax (for example, `xgboost@univariate`, `xgboost@direct`, `lightgbm@monotone`, `regression_lags@monotone`, `tide@global_cov_all`, `chronos_bolt@tiny`, `timesfm_torch@v2.5`, or `croston@tsb`).
 
-- **Per-variant hyperparameter overrides:** `model_params` accepts keys for either the base name (`model_params.xgboost`) or the full tagged name (`model_params["xgboost@direct"]`), merging variant-specific overrides on top of base defaults. When `hpo.enabled: true`, Optuna tunes tunable hyperparameters while **preserving explicit variant pins** (such as `strategy: "direct"`, `variant: "tsb"`, or `training_mode: "global"`).
-- **Per-variant covariate, feature-ablation & economic sign-constraint tags:** Suffixes declared in [`features.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/features.py) and [`monotonicity.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/monotonicity.py) automatically filter the exogenous feature matrix `X` or enforce directional monotonicity for that variant so side-by-side ablations run in a single job:
-  - `@monotone` (composable with `+`, e.g., `lightgbm@monotone`, `xgboost@direct+monotone`, `catboost@monotone`, `random_forest@monotone`, `regression_lags@monotone` / `ridge_lags@monotone`; discoverable programmatically via `list_models(supports_monotonic_constraints=True)` or `list_monotonic_models()`) — enforces directional economic sign constraints (`features.monotonic_constraints`, or auto-inferred `price* -> -1`, `promo* / discount* -> +1` when `monotonic_constraints` is empty) on that variant while leaving untagged sibling models unconstrained for A/B comparison.
-  - `@univariate` / `@local_univariate` / `@global_univariate` / `@hybrid_univariate` — strips all exogenous covariates (`X = None`), fitting the model purely on the target history.
+Each tagged variant executes as an independent model across `forecast_predictions`, `backtest_oof`, `forecast_metadata`, ensembles, and reconciliation, while resolving back to `<base_model>` for class lookup:
+
+- **Per-variant hyperparameter overrides:** `model_params` accepts keys for either the base name (`model_params.xgboost`) or the full tagged name (`model_params["xgboost@direct"]`), merging variant overrides on top of base defaults. When `hpo.enabled: true`, Optuna tunes open hyperparameters while preserving explicit variant pins (such as `strategy: "direct"`, `variant: "tsb"`, or `training_mode: "global"`).
+- **Per-variant covariate, feature-ablation & economic sign-constraint tags:** Suffixes declared in [`features.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/features/__init__.py) and [`monotonicity.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/monotonicity.py) automatically filter the exogenous feature matrix `X` or enforce directional monotonicity for that variant so side-by-side ablations run in a single job:
+  - `@monotone` (composable with `+`, such as `lightgbm@monotone`, `xgboost@direct+monotone`, `catboost@monotone`, `random_forest@monotone`, `regression_lags@monotone` / `ridge_lags@monotone`; queryable via `list_models(supports_monotonic_constraints=True)` or `list_monotonic_models()`) — enforces directional economic sign constraints (`features.monotonic_constraints`, or auto-inferred `price* -> -1`, `promo* / discount* -> +1` when empty) while leaving untagged sibling models unconstrained for A/B comparison.
+  - `@univariate` / `@local_univariate` / `@global_univariate` / `@hybrid_univariate` — strips all exogenous covariates (`X = None`), fitting the model purely on target history.
   - `@cov_<col>` — restricts `X` to a single covariate column `<col>` (plus any matching `<col>_lag_*` columns).
-  - `@cov_drop_<col>` — drops `<col>` (and `<col>_lag_*`) while keeping all other covariates (leave-one-covariate-out ablation).
+  - `@cov_drop_<col>` — drops `<col>` (and `<col>_lag_*`) while keeping all other covariates for leave-one-covariate-out ablation.
   - `@no_holidays` — drops country-holiday indicator columns while keeping all other features.
   - `@no_lags` — drops engineered exogenous lag columns (`*_lag_*`) while keeping contemporaneous covariates.
-  - `@similarity_global` — partitions the panel into $K$ homogeneous behavioral clusters via [`similarity.cluster_by_similarity_df()`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/similarity.py) strictly within each fold cutoff (`features.similarity_method`, `features.similarity_n_clusters`) and fits a dedicated cross-series global model per cluster (`_run_similarity_global_panel_model` in [`worker.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/worker.py) and cluster-isolated Spark buckets in [`engines/spark_io.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/engines/spark_io.py)), preventing negative cross-learning transfer across incompatible regimes.
-  - `@similarity_cold_start` — routes short-history cold-start / NPI series (`n < cold_start_min_obs`) through multi-lens & multi-modal digital-twin donor matching (`cold_start_matching="hybrid"` / `"similarity"` via [`similarity.match_cold_start_launch_prefix_df()`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/similarity.py)) for that variant so attribute-only vs. similarity-based cold-start transfer can be compared side-by-side in a single run.
+  - `@similarity_global` — partitions the panel into $K$ homogeneous behavioral clusters via [`similarity.cluster_by_similarity_df()`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/similarity/__init__.py) strictly within each fold cutoff (`features.similarity_method`, `features.similarity_n_clusters`) and fits a dedicated cross-series global model per cluster, preventing negative cross-learning transfer across incompatible regimes.
+  - `@similarity_cold_start` — routes short-history New Product Introduction (NPI) cold-start series (`n < cold_start_min_obs`) through multi-lens digital-twin donor matching (`cold_start_matching="hybrid"` or `"similarity"` via [`similarity.match_cold_start_launch_prefix_df()`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/similarity/__init__.py)) so you can benchmark attribute-only vs. similarity-based cold-start transfer in one run.
 
 ### 1. Statistical family (`statistical`)
 
-Models in the `statistical` family fit per-series time-series equations on CPU workers (Spark, Ray, Vertex CustomJob, GCE, or GKE).
+Models in the `statistical` family fit one classical equation per series on CPU workers across Spark, Ray, Vertex CustomJob, Compute Engine (GCE), or Google Kubernetes Engine (GKE). They are fast to run, require no GPU, and provide the primary Forecast Value Added (FVA) benchmark for every ML and neural contender.
 
 #### Baselines, intermittent demand & spectral models
+
+Use these six models as fast naive baselines or specialized estimators for zero-heavy intermittent demand and periodic signals:
 
 | Model | Upstream Package | Authored `model_params` & Defaults | Optuna `search_space` | Notes |
 | :--- | :--- | :--- | :--- | :--- |
@@ -139,6 +149,8 @@ Models in the `statistical` family fit per-series time-series equations on CPU w
 | `fft` | [`scipy`](https://scipy.org/) | `K: 10` (top frequencies), `trend_poly_degree: 1` (`0..3`) | `K` $\in [2, 30]$, `trend_poly_degree` $\in [0, 2]$ | Detrends with a polynomial of degree `trend_poly_degree`, filters to the `K` highest-amplitude `rfft` harmonics, and projects forward analytically. |
 
 #### Exponential smoothing, Theta & decomposition models
+
+These seven univariate models handle trend, additive or multiplicative seasonality, and complex multi-period cycles cleanly without needing exogenous features:
 
 | Model | Upstream Package | Authored `model_params` & Defaults | Optuna `search_space` | Notes |
 | :--- | :--- | :--- | :--- | :--- |
@@ -152,6 +164,8 @@ Models in the `statistical` family fit per-series time-series equations on CPU w
 
 #### ARIMA, state-space & structural additive models
 
+Reach for these five models when you want classical statistical structure paired with external drivers (`future_covariates` and `past_covariates`), holidays, or explicit state-space components:
+
 | Model | Upstream Package | Authored `model_params` & Defaults | Optuna `search_space` | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | `auto_arima` | [`statsforecast`](https://nixtlaverse.nixtla.io/statsforecast/) | `max_p: 3`, `max_q: 3`, `max_P: 1`, `max_Q: 1`, `max_d: 2`, `max_D: 1`, `stepwise: True`, `seasonal: True` | `max_p` $\in [1, 5]$, `max_q` $\in [1, 5]$, `seasonal` $\in \lbrace\text{True}, \text{False}\rbrace$ | Hyndman-Khandakar automatic seasonal ARIMA order selection (`AutoARIMA`) with native exogenous regressor support. |
@@ -164,15 +178,17 @@ Models in the `statistical` family fit per-series time-series equations on CPU w
 
 ### 2. Tabular machine learning family (`ml`)
 
-All five models in the `ml` family share the autoregressive lag engine in [`_lag_forecaster.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/models/_lag_forecaster.py):
+When demand responds non-linearly to prices, promotions, calendar interactions, and lag structure, tabular machine learning models often beat purely linear statistical equations. All five models in the `ml` family share the autoregressive lag engine in [`_lag_forecaster.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/models/_lag_forecaster.py):
 
-- **Feature matrix construction:** Automatically constructs target lags (default `lags: [1, 2, 3, 7, 14, 28]`, customizable per model and automatically dropping any lag $\ge \lfloor T/2 \rfloor$ on short series), four deterministic calendar features (`dow`, `dom`, `month`, `doy`), and any configured dynamic `features` columns (`holidays`, `holiday_window`, `fourier`, `level_shift`, `exog`, `future_covariates`, `past_covariates`, `exog_lags`).
+- **Feature matrix construction:** Automatically builds target lags (default `lags: [1, 2, 3, 7, 14, 28]`, dropping any lag $\ge \lfloor T/2 \rfloor$ on short series), four calendar features (`dow`, `dom`, `month`, `doy`), and any configured dynamic `features` columns (`holidays`, `holiday_window`, `fourier`, `level_shift`, `exog`, `future_covariates`, `past_covariates`, `exog_lags`).
 - **Recursive vs. direct multi-step forecasting (`strategy: "recursive" | "direct"`):**
-  - **`"recursive"` (default):** Fits a single 1-step-ahead estimator (`build_lag_matrix`) and rolls predictions forward across $h \in \lbrace 1, \dots, H \rbrace$ (`recursive_predict`), appending each predicted $\hat{y}_{T+h}$ to the target history buffer so subsequent steps read recursive lags. Historical-only `past_covariates` are carried forward from the last observed cutoff value without lookahead into the validation window.
-  - **`"direct"`:** Fits an independent horizon-specific estimator $f_h$ for each step $h \in \lbrace 1, \dots, H \rbrace$ directly against $y_{t+h-1}$ using fixed forecast-origin target lags $y_{t-\ell}$ alongside step-$h$ calendar and future covariates (`fit_direct_models` / `direct_predict` / `direct_explain`), eliminating recursive error accumulation at longer horizons. Compare both side-by-side in a single run using tagged model variants (for example, `["xgboost", "xgboost@direct"]` with `model_params: {"xgboost@direct": {"strategy": "direct"}}`).
-- **Economic sign & monotonicity constraints (`features.monotonic_constraints` & `@monotone`):** All five `ml` models (`lightgbm`, `xgboost`, `catboost`, `random_forest`, and `regression_lags` / `ridge_lags` alias) declare `supports_monotonic_constraints = True` (queryable via `list_models(supports_monotonic_constraints=True)`) and enforce directional sign constraints $c_j \in \lbrace -1, 0, +1 \rbrace$ aligned to `self._features` via [`monotonicity.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/monotonicity.py) — passing `monotone_constraints` to `LGBMRegressor`, `XGBRegressor`, and `CatBoostRegressor`, `monotonic_cst` to `RandomForestRegressor`, and solving box-constrained Ridge (`scipy.optimize.lsq_linear`) in `RegressionLagsModel`.
+  - **`"recursive"` (default):** Fits a single 1-step-ahead estimator and rolls predictions forward across $h \in \lbrace 1, \dots, H \rbrace$, appending each predicted $\hat{y}_{T+h}$ to the history buffer. Historical-only `past_covariates` carry forward from the last observed cutoff value so validation actuals never leak.
+  - **`"direct"`:** Fits an independent horizon-specific estimator $f_h$ for each step $h \in \lbrace 1, \dots, H \rbrace$ against $y_{t+h-1}$ using fixed forecast-origin lags alongside step-$h$ calendar and future covariates. This eliminates recursive error accumulation at longer horizons, and you can compare both side by side via `["xgboost", "xgboost@direct"]`.
+- **Economic sign & monotonicity constraints (`features.monotonic_constraints` & `@monotone`):** All five `ml` models declare `supports_monotonic_constraints = True` and enforce directional sign constraints $c_j \in \lbrace -1, 0, +1 \rbrace$ via [`monotonicity.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/monotonicity.py). Tree models pass native `monotone_constraints` / `monotonic_cst`, while `regression_lags` solves box-constrained Ridge via `scipy.optimize.lsq_linear`.
 - **Two-tier feature attributions (`supports_explainability = True`):** Computes exact per-horizon-step local attributions (`forecast_predictions.explanations`) and series-level driver importance (`forecast_metadata.fit_diagnostics["feature_attributions"]`) for both `"recursive"` and `"direct"` strategies using native C++ TreeSHAP (`xgboost`, `lightgbm`, `catboost`), closed-form linear weights (`regression_lags`), or importance-weighted feature deviations (`random_forest`).
 - **Fast state updates (`expanding_frozen`):** Appends newly observed actuals to the lag history buffer without re-fitting tree or regression weights (`supports_recondition = True`).
+
+The table below lists defaults and Optuna search spaces for all five `ml` models:
 
 | Model | Upstream Package | Authored `model_params` & Defaults | Optuna `search_space` | Notes |
 | :--- | :--- | :--- | :--- | :--- |
@@ -186,12 +202,14 @@ All five models in the `ml` family share the autoregressive lag engine in [`_lag
 
 ### 3. Deep learning & open-weight foundation family (`deep_learning`)
 
-Models in the `deep_learning` family execute on CPU by default and support optional GPU acceleration (`gpu_usefulness = "beneficial"`) across all compute runtimes alongside configurable **`training_mode`** (`model_params.<model>.training_mode`):
+Deep learning and pretrained foundation models shine when you have hundreds or thousands of related series that benefit from cross-series representation learning, static metadata, or zero-shot transfer. Models in the `deep_learning` family run on CPU by default, accelerate cleanly on GPUs (`gpu_usefulness = "beneficial"`), and support configurable **`training_mode`** (`model_params.<model>.training_mode`):
 
-- **`"local"` (default):** Fits or conditions one model per `(ts_id, model)` cell across Spark, Ray, Vertex CustomJob, GCE, or GKE workers.
-- **`"global"`:** Fits a single shared cross-series network or runs batched panel foundation inference across the entire panel (`worker.run_panel_model`). Supported by all eight `deep_learning` models (`neuralprophet`, `tide`, `tft`, `tsmixer`, `patchtst`, `chronos_bolt`, `chronos2`, `timesfm_torch`).
-- **`"hybrid"`:** Supported by `neuralprophet`, combining global shared AR-Net / seasonality weights with per-series local trend (`trend_global_local="local"`, `season_global_local="global"`).
-- **Separated Optional Extras (`[models-dl]` vs. `[models-foundation]`):** Trained neural architectures (`neuralprophet`, `tide`, `tft`, `tsmixer`, `patchtst`) belong to `scale-forecasting[models-dl]`, while open-weight pretrained foundation models (`chronos_bolt`, `chronos2`, `timesfm_torch`) belong to `scale-forecasting[models-foundation]`. Both run on CPU out-of-the-box and leverage GPU tensor cores when `compute.families.deep_learning.use_gpu: true` (`"T4"` or `"L4"`).
+- **`"local"` (default):** Fits or conditions one model per `(ts_id, model)` cell across Spark, Ray, Vertex CustomJob, Compute Engine (GCE), or Google Kubernetes Engine (GKE) workers.
+- **`"global"`:** Fits a single shared cross-series network or runs batched panel foundation inference across the entire panel (`worker.run_panel_model`). All eight `deep_learning` models support `"global"` mode.
+- **`"hybrid"`:** Supported by `neuralprophet`, pairing shared global autoregressive and seasonal weights with per-series local trend (`trend_global_local="local"`, `season_global_local="global"`).
+- **Separated optional extras (`[models-dl]` vs. `[models-foundation]`):** Trained neural architectures (`neuralprophet`, `tide`, `tft`, `tsmixer`, `patchtst`) install via `scale-forecasting[models-dl]`, while zero-shot open-weight foundation models (`chronos_bolt`, `chronos2`, `timesfm_torch`) install via `scale-forecasting[models-foundation]`. Both run on CPU out of the box and activate GPU acceleration when `compute.families.deep_learning.use_gpu: true` (`"T4"`, `"L4"`, `"A100"`, or `"A100_80GB"`).
+
+The table below details defaults, HPO search spaces, and covariate support for all eight `deep_learning` models:
 
 | Model | Upstream Package | Authored `model_params` & Defaults | Optuna `search_space` | Covariate Tiers & Notes |
 | :--- | :--- | :--- | :--- | :--- |
@@ -208,7 +226,11 @@ Models in the `deep_learning` family execute on CPU by default and support optio
 
 ### 4. Vertex AI AutoML & Tabular Workflows family (`automl`)
 
-Models in the `automl` family execute as global cross-series models on **`runtime = "vertex_automl"`** via [`engines/automl_engine.py`](./api/engines_automl_engine.md). By default (`automl_mode = "tabular_workflow"`), each model compiles and runs a managed Kubeflow Pipelines v2 DAG (`google-cloud-pipeline-components`) that exports its Stage-1 hyperparameter tuning artifact (`stage_1_tuning_result_artifact_uri`) to GCS (`forecast_metadata.model_artifact`) so subsequent runs can warm-start (`reuse_tuning_from_run_id`) without re-running architecture search. Batch predictions automatically request `generate_explanation = True`, populating both Tier-1 (`forecast_metadata.fit_diagnostics["feature_attributions"]`) and Tier-2 (`forecast_predictions.explanations`) attributions.
+When you want Google Cloud to manage architecture search, distributed training, and batch explainability on a large cross-series panel, use the `automl` family. These four models run as global models on **`runtime = "vertex_automl"`** via [`engines/automl_engine.py`](./api/engines_automl_engine.md).
+
+By default (`automl_mode = "tabular_workflow"`), each model compiles a managed Kubeflow Pipelines v2 Directed Acyclic Graph (DAG) using `google-cloud-pipeline-components`. It exports its Stage-1 Hyperparameter Optimization (HPO) artifact (`stage_1_tuning_result_artifact_uri`) to Cloud Storage (`forecast_metadata.model_artifact`) so later runs can warm-start with `reuse_tuning_from_run_id` and skip architecture search. Batch predictions automatically set `generate_explanation = True`, populating both Tier-1 (`forecast_metadata.fit_diagnostics["feature_attributions"]`) and Tier-2 (`forecast_predictions.explanations`) attributions.
+
+The table below lists pipeline builders and tuning parameters for all four managed Vertex AI forecasting architectures:
 
 | Model | Upstream Package | Pipeline Builder / Training Mode | Authored `model_params` & Defaults | Notes |
 | :--- | :--- | :--- | :--- | :--- |
@@ -221,15 +243,17 @@ Models in the `automl` family execute as global cross-series models on **`runtim
 
 ### 5. BigQuery-native SQL family (`native`)
 
-Models in the `native` family run directly inside BigQuery via [`engines/bigquery_engine.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/engines/bigquery_engine.py) (`use_query_cache=False`) in parallel with any Spark, Ray, Vertex CustomJob, GCE, GKE, or Vertex AutoML families. Each model submits the entire panel in a single SQL statement (`time_series_id_col = 'ts_id'` for `arima_plus` and `id_cols => ['ts_id']` for `timesfm`), and BigQuery forecasts each series independently (**`local`**).
+If your time series already live in BigQuery and you want serverless forecasting without provisioning Python compute clusters, use the `native` family. Both models run directly inside BigQuery via [`engines/bigquery_engine.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/engines/bigquery_engine.py) (`use_query_cache=False`) in parallel with any Spark, Ray, Vertex CustomJob, Compute Engine (GCE), Google Kubernetes Engine (GKE), or Vertex AI AutoML families. Each model submits the entire panel in a single SQL statement (`time_series_id_col = 'ts_id'` for `arima_plus` and `id_cols => ['ts_id']` for `timesfm`), and BigQuery forecasts each series independently (**`local`**).
 
 - **How `arima_plus` & `ARIMA_PLUS_XREG` work with covariates:** `"arima_plus"` covers both BigQuery ML ARIMA model types without adding a duplicate entry to the 37-model catalog:
   - **Univariate (no covariates):** Runs `OPTIONS(model_type='ARIMA_PLUS')` on target history and optional country holidays.
   - **With future covariates (automatic upgrade):** Whenever `features.future_covariates` (`exog`) is configured, `"arima_plus"` upgrades automatically to `OPTIONS(model_type='ARIMA_PLUS_XREG')` so known future drivers (promotions, price changes, calendar events) are fit as external regressors.
   - **Side-by-side comparison (`"arima_plus_xreg"` alias):** You can also write `"arima_plus_xreg"` (or `"arima_plus@xreg"`) directly in `models` and `model_params`. Listing `["arima_plus", "arima_plus_xreg"]` in the same run pins `"arima_plus"` to univariate `ARIMA_PLUS` and runs `"arima_plus_xreg"` (`"arima_plus@xreg"`) as `ARIMA_PLUS_XREG` so you can measure exact covariate lift.
-- **`timesfm` & `bq_timesfm` alias vs. `timesfm_torch`:** BigQuery's managed `AI.FORECAST` SQL function is registered as `"timesfm"` and also accepts `"bq_timesfm"` (or `"bq_timesfm@<tag>"`) in `models` and `model_params`, normalizing `"bq_timesfm"` to `"timesfm"` with identical `run_id` hashes so configs can distinguish serverless BigQuery `AI.FORECAST` from open-weight PyTorch `timesfm_torch`.
-- **Per-series `ML.ARIMA_EVALUATE` & `ML.ARIMA_COEFFICIENTS` diagnostics:** After fitting the final `ARIMA_PLUS` or `ARIMA_PLUS_XREG` model, `bigquery_engine` queries `ML.ARIMA_EVALUATE` and `ML.ARIMA_COEFFICIENTS` to store each series' selected `(p, d, q)` order (`non_seasonal_order`), `aic`, `seasonal_periods`, `has_holiday_effect`, `has_spikes_and_dips`, `has_step_changes`, `ar_coefficients`, `ma_coefficients`, and linear covariate `xreg_weights` inside `forecast_metadata.fit_diagnostics["arima_diagnostics"]`.
-- **In-database anomaly & change-point detection (`Forecaster` SDK):** Both native models support historical outlier detection via `forecaster.detect_anomalies_df(model_name="arima_plus" | "timesfm", anomaly_prob_threshold=0.95)` (`ML.DETECT_ANOMALIES` for `arima_plus` / `arima_plus@xreg` and `AI.DETECT_ANOMALIES` for `timesfm`), and `arima_plus` supports structural regime-break detection via `forecaster.detect_change_points_df(model_name="arima_plus")` (`ML.DETECT_CHANGE_POINTS`).
+- **`timesfm` & `bq_timesfm` alias vs. `timesfm_torch`:** BigQuery's managed `AI.FORECAST` SQL function is registered as `"timesfm"` and also accepts `"bq_timesfm"` (or `"bq_timesfm@<tag>"`) in `models` and `model_params`. Both normalize to `"timesfm"` with identical `run_id` hashes, keeping configs readable when comparing serverless BigQuery `AI.FORECAST` against open-weight PyTorch `timesfm_torch`.
+- **Per-series `ML.ARIMA_EVALUATE` & `ML.ARIMA_COEFFICIENTS` diagnostics:** After fitting the final `ARIMA_PLUS` or `ARIMA_PLUS_XREG` model, `bigquery_engine` queries `ML.ARIMA_EVALUATE` and `ML.ARIMA_COEFFICIENTS`. It persists each series' selected `(p, d, q)` order (`non_seasonal_order`), `aic`, `seasonal_periods`, holiday/spike/step flags, AR/MA coefficients, and linear `xreg_weights` inside `forecast_metadata.fit_diagnostics["arima_diagnostics"]`.
+- **In-database anomaly & change-point detection (`Forecaster` SDK):** Both native models support historical outlier detection via `forecaster.detect_anomalies_df(model_name="arima_plus" | "timesfm", anomaly_prob_threshold=0.95)` (`ML.DETECT_ANOMALIES` for `arima_plus` and `AI.DETECT_ANOMALIES` for `timesfm`). `arima_plus` also supports structural regime-break detection via `forecaster.detect_change_points_df(model_name="arima_plus")` (`ML.DETECT_CHANGE_POINTS`).
+
+The table below summarizes the SQL constructs and parameters for BigQuery-native models:
 
 | Config Name / Mode | Covariates | Underlying BigQuery SQL Construct | Authored `model_params` & Defaults | Notes |
 | :--- | :--- | :--- | :--- | :--- |
@@ -242,33 +266,33 @@ Models in the `native` family run directly inside BigQuery via [`engines/bigquer
 <a id="two-tier-explainability-and-attribution-mechanics"></a>
 ## Two-tier explainability & model-level attribution mechanics
 
-`scale-forecasting` provides two complementary explainability surfaces so forecasters can inspect both **feature-level causal attributions** (`attributions_df` / `plot_attributions`) and **structural time-series decomposition** (`explain_forecast` / `plot_forecast_explanation`):
+Accuracy scores tell you *which* model won, while explainability tells stakeholders *why* a forecast moved up or down next week. `scale-forecasting` pairs two complementary explainability surfaces: **feature-level causal attributions** (`attributions_df` / `plot_attributions`) for native explainable models, and **structural time-series decomposition** (`explain_forecast` / `plot_forecast_explanation`) across all 37 models.
 
 ```mermaid
 flowchart TD
-    classDef mods fill:#eff6ff,stroke:#2563eb,stroke-width:1.5px,color:#1e3a8a
-    classDef tiers fill:#f0fdf4,stroke:#16a34a,stroke-width:1.5px,color:#14532d
-    classDef sdk fill:#faf5ff,stroke:#9333ea,stroke-width:1.5px,color:#581c87
+    classDef mods fill:#E8F0FE,stroke:#4285F4,stroke-width:1.5px,color:#174EA6
+    classDef tiers fill:#E6F4EA,stroke:#34A853,stroke-width:1.5px,color:#0D652D
+    classDef sdk fill:#FEF7E0,stroke:#F9AB00,stroke-width:1.5px,color:#7A5A00
 
-    subgraph Models["10 Native Attribution Models (supports_explainability = True)"]
+    subgraph Models["10 Native Attribution Models"]
         direction TB
-        ML_MODS["5 Python ML Models (_lag_forecaster.py)<br/>xgboost · lightgbm · catboost · regression_lags · random_forest"]:::mods
-        AML_MODS["4 Vertex AI AutoML Models (automl_engine.py)<br/>vertex_l2l · vertex_tide · vertex_tft · vertex_seq2seq"]:::mods
-        BQ_MODS["1 BigQuery ML Model (bigquery_engine.py)<br/>arima_plus (ARIMA_PLUS / ARIMA_PLUS_XREG · ML.EXPLAIN_FORECAST)"]:::mods
+        ML_MODS["5 Python ML Models<br/>xgboost · lightgbm · catboost<br/>regression_lags · random_forest"]:::mods
+        AML_MODS["4 Vertex AI AutoML Models<br/>vertex_l2l · vertex_tide<br/>vertex_tft · vertex_seq2seq"]:::mods
+        BQ_MODS["1 BigQuery ML Model<br/>arima_plus (ARIMA_PLUS / XREG)<br/>ML.EXPLAIN_FORECAST"]:::mods
         ML_MODS --> AML_MODS --> BQ_MODS
     end
 
     subgraph Tiers["Two-Tier BigQuery Attribution Storage"]
         direction TB
-        T1_BQ["Tier 1: Global / Per-Series Driver Importance<br/>forecast_metadata.fit_diagnostics · $.feature_attributions = {feature: importance}"]:::tiers
-        T2_BQ["Tier 2: Per-Horizon-Step Local Attributions<br/>forecast_predictions.explanations · {baseline_score: float, attributions: {feature: signed_delta}}"]:::tiers
+        T1_BQ["Tier 1: Global / Series Importance<br/>forecast_metadata.fit_diagnostics<br/>$.feature_attributions"]:::tiers
+        T2_BQ["Tier 2: Per-Horizon-Step Local<br/>forecast_predictions.explanations<br/>baseline_score + signed deltas"]:::tiers
         T1_BQ --> T2_BQ
     end
 
-    subgraph SDK["Unified SDK & Offline Helpers (sdk.py · review.py)"]
+    subgraph SDK["Unified SDK & Offline Helpers"]
         direction TB
-        DF["forecaster.attributions_df(level='both' | 'global' | 'local')<br/>build_attributions_frame(meta_rows, pred_rows)"]:::sdk
-        PLT["forecaster.plot_attributions(ts_id, model_type)<br/>2-Panel Global Bar Chart + Horizon-Step Stacked Bar"]:::sdk
+        DF["forecaster.attributions_df()<br/>level='both' | 'global' | 'local'"]:::sdk
+        PLT["forecaster.plot_attributions()<br/>Global Bar + Horizon Stacked Bar"]:::sdk
         DF --> PLT
     end
 
@@ -277,7 +301,7 @@ flowchart TD
 
 ### Model-level attribution mechanics (`supports_explainability = True`)
 
-All **10 models** with native explainability (`ml`, `automl`, and `arima_plus` in `native`) populate Tier-1 (`forecast_metadata.fit_diagnostics["feature_attributions"]`) and Tier-2 (`forecast_predictions.explanations`) attributions automatically:
+All **10 models** with native explainability (`ml`, `automl`, and `arima_plus` in `native`) populate Tier-1 (`forecast_metadata.fit_diagnostics["feature_attributions"]`) and Tier-2 (`forecast_predictions.explanations`) attributions automatically. The table below maps each explainable model to its exact Tier-1 and Tier-2 calculation contract:
 
 | Model(s) | Family | Tier 1 (Series / Global Importance) | Tier 2 (Per-Horizon-Step Local Attribution) | Additivity & Baseline Contract |
 | :--- | :--- | :--- | :--- | :--- |
@@ -295,58 +319,66 @@ All **10 models** with native explainability (`ml`, `automl`, and `arima_plus` i
 <a id="hierarchical-forecasting-coherent-reconciliation"></a>
 ## Hierarchical forecasting & coherent reconciliation
 
-When `hierarchy.enabled: true`, the platform aggregates the bottom-level series across `hierarchy.levels` (or latent behavioral clusters when `hierarchy.similarity_hierarchy: true`, including `"__total__"` at the root) and/or non-overlapping temporal aggregation factors (`hierarchy.reconcile_temporal: true`), fits base models across all hierarchy nodes, and reconciles base forecasts into coherent forecasts $\tilde{y_h} = S G \hat{y_h}$ ([`reconciliation.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/reconciliation.py) and [`temporal_reconciliation.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/temporal_reconciliation.py)) following [Hyndman & Athanasopoulos (*Forecasting: Principles and Practice*, 3rd ed., Ch. 11)](https://otexts.com/fpp3/hierarchical.html), [Wickramasuriya et al. (2019) *MinT*](https://doi.org/10.1080/01621459.2018.1448825), [Athanasopoulos et al. (2017) *THieF*](https://doi.org/10.1016/j.ejor.2017.02.046), and [Di Fonzo & Girolimetto (2023)](https://doi.org/10.1016/j.ijforecast.2022.01.005). See [Hierarchical, Temporal & Goal-Seek Reconciliation](hierarchical_forecasting.md) for the complete 3-mode spatial, temporal (`THieF`), and cross-temporal reconciliation architecture.
+Independent forecasts across stores, categories, and regions almost never add up to the company total—and daily forecasts rarely add up to weekly or monthly totals. When `hierarchy.enabled: true`, the platform aggregates bottom-level series across `hierarchy.levels` (or latent behavioral clusters when `hierarchy.similarity_hierarchy: true`, including `"__total__"` at the root) and optionally across non-overlapping temporal aggregation factors (`hierarchy.reconcile_temporal: true`).
+
+Base models fit every hierarchy node, and [`reconciliation.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/reconciliation/__init__.py) and [`temporal_reconciliation.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/temporal_reconciliation.py) project those base forecasts onto the coherent subspace $\tilde{y_h} = S G \hat{y_h}$. The implementation follows [Hyndman & Athanasopoulos (*Forecasting: Principles and Practice*, 3rd ed., Ch. 11)](https://otexts.com/fpp3/hierarchical.html), Minimum Trace (MinT) optimal reconciliation ([Wickramasuriya et al. 2019](https://doi.org/10.1080/01621459.2018.1448825)), Temporal Hierarchies for Forecasting (THieF; [Athanasopoulos et al. 2017](https://doi.org/10.1016/j.ejor.2017.02.046)), and cross-temporal reconciliation ([Di Fonzo & Girolimetto 2023](https://doi.org/10.1016/j.ijforecast.2022.01.005)). See [Hierarchical, Temporal & Goal-Seek Reconciliation](hierarchical_forecasting.md) for the complete 3-mode architecture.
+
+The table below compares all **9 reconciliation methods** and their weighting matrices:
 
 | Reconciliation Method | Matrix $G$ / Weighting $W_h$ | Methodology |
 | :--- | :--- | :--- |
 | **`bottom_up`** | $G = [0 \mid I_{n_b}]$ | Preserves bottom-level (or finest-frequency $k=1$) forecasts verbatim and sums them upward via the summing matrix $S$. |
 | **`top_down`** | $G = [p \mid 0]$ | Disaggregates the top-level (`"__total__"` or macro-cycle $k_{\max}$) forecast downward using average historical proportions $p_j = \frac{1}{T}\sum_t y_{j,t} / y_{\text{Total},t}$. |
 | **`middle_out`** | Disaggregate from `middle_level`, sum upward | Preserves base forecasts at `hierarchy.middle_level` (or the median temporal factor $k_{\text{mid}}$), sums upward to higher levels, and disaggregates downward to bottom series by historical proportions. |
-| **`ols`** | $W_h = I_n$ | Ordinary least squares MinT projection $G = (S^\top S)^{-1} S^\top$. |
-| **`wls_struct`** | $W_h = \text{diag}(S \mathbf{1})$ | Structural scaling weighted least squares ($w_i = k$ in temporal `THieF`); requires only the hierarchy structure $S$. |
-| **`wls_var`** | $W_h = \text{diag}(W_1)$ | Variance scaling weighted least squares using 1-step/OOF residual variances per node or temporal bucket. |
-| **`mint_shrink`** | $W_h = \lambda_D W_{1,D} + (1 - \lambda_D) W_1$ | [Wickramasuriya et al. (2019)](https://doi.org/10.1080/01621459.2018.1448825) Minimum Trace optimal reconciliation with analytical [Schäfer-Strimmer (2005)](https://doi.org/10.2202/1544-6115.1175) shrinkage covariance of residuals; guaranteed positive-definite even when $n_{\text{series}} \gg T_{\text{obs}}$. |
-| **`mint_nonneg`** | $\min_{\tilde{b} \ge 0} (S\tilde{b} - \hat{y})^\top W_h^{-1} (S\tilde{b} - \hat{y})$ | Non-negative constrained MinT quadratic program ([Wickramasuriya, Turlach & Hyndman 2020](https://doi.org/10.1007/s11222-020-09930-0)) solved via `scipy.optimize.minimize(method="SLSQP", bounds=[(0, None)])`; guarantees $\tilde{y} = S\tilde{b} \ge 0$ at every node while preserving exact hierarchy coherence without post-hoc clipping distortion. |
+| **`ols`** | $W_h = I_n$ | Ordinary Least Squares (OLS) MinT projection $G = (S^\top S)^{-1} S^\top$. |
+| **`wls_struct`** | $W_h = \text{diag}(S \mathbf{1})$ | Structural-scaling Weighted Least Squares (WLS; $w_i = k$ in temporal `THieF`); requires only the hierarchy structure $S$. |
+| **`wls_var`** | $W_h = \text{diag}(W_1)$ | Variance-scaling WLS using 1-step Out-of-Fold (OOF) residual variances per node or temporal bucket. |
+| **`mint_shrink`** | $W_h = \lambda_D W_{1,D} + (1 - \lambda_D) W_1$ | [Wickramasuriya et al. (2019)](https://doi.org/10.1080/01621459.2018.1448825) Minimum Trace (MinT) optimal reconciliation with analytical [Schäfer-Strimmer (2005)](https://doi.org/10.2202/1544-6115.1175) shrinkage covariance of residuals; guaranteed positive-definite even when $n_{\text{series}} \gg T_{\text{obs}}$. |
+| **`mint_nonneg`** | $\min_{\tilde{b} \ge 0} (S\tilde{b} - \hat{y})^\top W_h^{-1} (S\tilde{b} - \hat{y})$ | Non-negative constrained MinT Quadratic Program (QP; [Wickramasuriya, Turlach & Hyndman 2020](https://doi.org/10.1007/s11222-020-09930-0)) solved via `scipy.optimize.minimize(method="SLSQP", bounds=[(0, None)])`; guarantees $\tilde{y} = S\tilde{b} \ge 0$ at every node while preserving exact coherence without post-hoc clipping distortion. |
 | **`cross_temporal_mint`** | $\tilde{\mathbf{Y}}_{\text{ct}} = \alpha \tilde{\mathbf{Y}}_{\text{tcs}} + (1 - \alpha) \tilde{\mathbf{Y}}_{\text{cst}}$ | Iterative / convex-blended cross-temporal MinT ([Di Fonzo & Girolimetto 2023](https://doi.org/10.1016/j.ijforecast.2022.01.005)) simultaneously enforcing cross-sectional ($\mathbf{S}_{\text{cs}} \tilde{\mathbf{B}} = \tilde{\mathbf{Y}}$) and temporal ($\tilde{\mathbf{Y}}^{(k)} = \tilde{\mathbf{Y}}^{(1)} (\mathbf{S}_{\text{temp}}^{(k)})^\top$) coherence to $< 10^{-6}$ via `hierarchy.spatial_temporal_weight`. |
 
 ### Post-hoc matrix reconciliation vs. cross-series global models
 
 - **All 35 Python and Vertex AI AutoML models** (`statistical`, `ml`, `deep_learning`, `automl`) support all **9 post-hoc reconciliation methods** above.
-- **Local per-series models (`training_mode: "local"`):** Fit each bottom and aggregated upper-level node (`"__total__"`, `"region=NA"`, `"region=NA/category=SMB"`, `"s_000000"`, $\dots$) independently, then apply the reconciliation projection ($\tilde{y_h} = S G \hat{y_h}$ or constrained QP $\tilde{y_h} = S\tilde{b}_h \ge 0$) across both backtest OOF folds and the final horizon forecast.
-- **Global & hybrid panel models (`training_mode: "global"` or `"hybrid"`):** Models like `tide`, `tft`, `tsmixer`, `patchtst`, `neuralprophet`, `chronos_bolt`, `chronos2`, `timesfm_torch`, `vertex_l2l`, `vertex_tide`, `vertex_tft`, and `vertex_seq2seq` fit or condition a single shared network simultaneously across all hierarchy levels (and any homogeneous `static_covariates` inherited by upper-level nodes), learning cross-level interactions inside the network weights during training or batched foundation inference. Because shared neural weights alone do not enforce strict linear additivity ($y_{\text{upper}} = \sum y_{\text{bottom}}$), the platform still applies the configured post-hoc reconciliation projection to both point forecasts and prediction intervals (`yhat_lower`, `yhat_upper`), guaranteeing exact coherence across the entire tree.
-- **BigQuery-native models (`arima_plus`, `timesfm`):** Execute directly in BigQuery SQL on the source table without driver-side hierarchy rollups (`hierarchy.enabled: true` is rejected at preflight for `native` models with a clear `ConfigError`).
+- **Local per-series models (`training_mode: "local"`):** Fit each bottom and aggregated upper-level node (`"__total__"`, `"region=NA"`, `"region=NA/category=SMB"`, `"s_000000"`, $\dots$) independently. The platform then applies the reconciliation projection ($\tilde{y_h} = S G \hat{y_h}$ or constrained QP $\tilde{y_h} = S\tilde{b}_h \ge 0$) across both backtest OOF folds and the final horizon forecast.
+- **Global & hybrid panel models (`training_mode: "global"` or `"hybrid"`):** Models like `tide`, `tft`, `tsmixer`, `patchtst`, `neuralprophet`, `chronos_bolt`, `chronos2`, `timesfm_torch`, and the four `vertex_*` architectures learn cross-level patterns inside shared weights. Because shared weights alone do not guarantee strict additivity ($y_{\text{upper}} = \sum y_{\text{bottom}}$), the platform still applies post-hoc reconciliation to both point forecasts and prediction intervals (`yhat_lower`, `yhat_upper`).
+- **BigQuery-native models (`arima_plus`, `timesfm`):** Execute directly in BigQuery SQL on the source table without driver-side hierarchy rollups. Setting `hierarchy.enabled: true` on `native` models is rejected at preflight with a `ConfigError`.
 
 ---
 
 ## Ensemble blending & stacking strategies
 
-When `ensemble.enabled: true`, the driver combines base-model forecasts into one or more `ensemble_<strategy>` pseudo-models and writes them to `forecast_predictions`, `backtest_oof`, and `forecast_metadata` alongside the base models:
+No single model dominates every series and every horizon step. Combining diverse base models reduces variance and routinely outperforms the best individual contender on Out-of-Fold (OOF) accuracy.
+
+When `ensemble.enabled: true`, the driver builds one or more `ensemble_<strategy>` pseudo-models and writes them to `forecast_predictions`, `backtest_oof`, and `forecast_metadata` alongside your base models. The table below compares all **8 ensemble strategies**:
 
 | Strategy | Type | Requires Backtest | Upstream Package | Methodology |
 | :--- | :--- | :---: | :--- | :--- |
 | **`mean`** | Calculated | No | [`numpy`](https://numpy.org/) | Unweighted arithmetic average across all available base models per `(ts_id, forecast_date)`. |
 | **`median`** | Calculated | No | [`numpy`](https://numpy.org/) | Row-wise median across base models; robust to single-model divergence. |
 | **`inverse_error`** | Calculated | Recommended | [`numpy`](https://numpy.org/) | Weighted average with weights $w_m \propto 1 / \text{loss}_m$ under `backtest.decision_metric` (with optional shrinkage toward uniform $1/K$ via `ensemble.weight_shrinkage`), normalized to sum to $1$. |
-| **`champion`** | Calculated Selection | Yes | [`numpy`](https://numpy.org/) | Per-series winner-take-all selector ($w_{m^*} = 1.0$, $0$ elsewhere) picking the single model with the lowest out-of-fold `backtest.decision_metric` loss on that `ts_id`. |
-| **`horizon_specialist`** | Learned Horizon Blending | Yes | [`numpy`](https://numpy.org/) | Partitions the forecast horizon into 3 buckets (short `1..H/3`, medium, long) and computes inverse-RMSE weights per `(ts_id, bucket)` so fast autoregressive models dominate near-term steps and trend/seasonal models dominate long-horizon steps. |
-| **`nnls`** | Learned Stacking | Yes | [`scipy`](https://scipy.org/) | Non-Negative Least Squares (`scipy.optimize.nnls`) fit on out-of-fold predictions (`w_m >= 0`, normalized to sum to $1$, with optional shrinkage toward $1/K$ via `ensemble.weight_shrinkage`). |
-| **`ridge`** | Learned Stacking | Yes | [`numpy`](https://numpy.org/) | Closed-form L2-regularized linear meta-learner ($\alpha = 1.0$) fit on the out-of-fold matrix; allows negative corrective weights. |
-| **`xgb`** | Learned Stacking | Yes | [`xgboost`](https://xgboost.readthedocs.io/) | Non-linear gradient-boosted tree meta-learner (`XGBRegressor`) trained on out-of-fold predictions. |
+| **`champion`** | Calculated Selection | Yes | [`numpy`](https://numpy.org/) | Per-series winner-take-all selector ($w_{m^*} = 1.0$, $0$ elsewhere) picking the single model with the lowest Out-of-Fold (OOF) `backtest.decision_metric` loss on that `ts_id`. |
+| **`horizon_specialist`** | Learned Horizon Blending | Yes | [`numpy`](https://numpy.org/) | Partitions the forecast horizon into 3 buckets (short `1..H/3`, medium, long) and computes inverse Root Mean Squared Error (RMSE) weights per `(ts_id, bucket)` so autoregressive models lead near-term steps and trend/seasonal models lead long-horizon steps. |
+| **`nnls`** | Learned Stacking | Yes | [`scipy`](https://scipy.org/) | Non-Negative Least Squares (NNLS; `scipy.optimize.nnls`) fit on OOF predictions (`w_m >= 0`, normalized to sum to $1$, with optional shrinkage toward $1/K$ via `ensemble.weight_shrinkage`). |
+| **`ridge`** | Learned Stacking | Yes | [`numpy`](https://numpy.org/) | Closed-form L2-regularized linear meta-learner ($\alpha = 1.0$) fit on the OOF matrix; allows negative corrective weights. |
+| **`xgb`** | Learned Stacking | Yes | [`xgboost`](https://xgboost.readthedocs.io/) | Non-linear gradient-boosted tree meta-learner (`XGBRegressor`) trained on OOF predictions. |
 
-When `ensemble.similarity_smoothing` is set to a positive weight $\alpha \in (0.0, 1.0]$ (e.g., `0.25`), per-series out-of-fold losses are smoothed across each series' top-$K$ digital-twin neighbors via $\tilde{L}_{i,m} = (1 - \alpha) L_{i,m} + \alpha \sum_{j \ne i} \tilde{S}_{i,j} L_{j,m}$ ([`similarity.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/similarity.py)) before `"champion"` winner selection or `"inverse_error"` weight computation, stabilizing model selection on short or noisy series.
+On short or noisy series, raw per-series OOF losses can overfit to a single quirky fold. Setting `ensemble.similarity_smoothing` to a positive weight $\alpha \in (0.0, 1.0]$ (such as `0.25`) blends each series' OOF loss with its top-$K$ digital-twin neighbors via $\tilde{L}_{i,m} = (1 - \alpha) L_{i,m} + \alpha \sum_{j \ne i} \tilde{S}_{i,j} L_{j,m}$ ([`similarity.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/similarity/__init__.py)) before `"champion"` selection or `"inverse_error"` weighting.
 
 ---
 
 ## Environment agility & optional package management
 
-All third-party model libraries are imported **lazily inside `fit()`** rather than at module import time. This design ensures that:
+Forecasting environments vary widely—some teams run a lightweight CPU image with only `statsmodels` and `lightgbm`, while others install PyTorch and foundation models on GPUs. To keep startup fast and avoid hard failures in restricted environments, every third-party model library is imported **lazily inside `fit()`** rather than at module import time:
 
 1. **Every model registers unconditionally** in `scale_forecasting.models` with zero heavy imports at startup.
-2. **Restricted or air-gapped environments** that omit specific packages (for example, omitting `catboost` or `neuralprophet`) can still import `scale_forecasting` and run every other model whose upstream package is installed.
+2. **Restricted or air-gapped environments** that omit specific packages (such as `catboost` or `neuralprophet`) can still import `scale_forecasting` and run every other model whose upstream package is installed.
 
 ### Granular installation extras
 
-`pyproject.toml` layers the install (see [runtime_dependencies.md](./runtime_dependencies.md#dependency-extras) for the whole table): the bare package already fits 15 of the 37 models, and family-scoped extras add the rest so you install only the packages approved for your environment. Each model declares the extra it needs (`optional_extra`) and the message it raises when that package is missing names it.
+`pyproject.toml` layers the install (see [runtime_dependencies.md](./runtime_dependencies.md#dependency-extras) for the full dependency matrix): the core package already fits 15 of the 37 models, and family-scoped extras add the rest so you install only what your environment approves. Each model declares its required extra (`optional_extra`), and missing-package errors name that exact extra.
+
+The table below maps each installation extra to its upstream packages and enabled models:
 
 | Extra | Installed upstream packages | Models enabled |
 | :--- | :--- | :--- |

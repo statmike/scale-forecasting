@@ -87,7 +87,7 @@ def test_create_model_backtest_fold_trains_pre_cutoff() -> None:
     # A backtest fold trains on ds <= cutoff (MAX(ds) - back_steps) into a fold-suffixed object.
     cfg = _cfg(["arima_plus"], series_limit=None)
     sql = build_create_model_sql(cfg, "arima_plus", _DS, back_steps=28, fold_id=0)
-    assert "ds <= (SELECT DATE_SUB(MAX(ds), INTERVAL 28 DAY)" in sql
+    assert "`ds` <= (SELECT DATE_SUB(MAX(`ds`), INTERVAL 28 DAY)" in sql
     # Fold-suffixed model object so folds + the final model never clobber each other.
     assert "_f0`" in sql
 
@@ -107,9 +107,9 @@ def test_create_model_sliding_fold_has_fixed_window() -> None:
         },
     )
     sql = build_create_model_sql(cfg, "arima_plus", _DS, back_steps=28, fold_id=0)
-    assert "ds <= (SELECT DATE_SUB(MAX(ds), INTERVAL 28 DAY)" in sql
+    assert "`ds` <= (SELECT DATE_SUB(MAX(`ds`), INTERVAL 28 DAY)" in sql
     # lower bound = cutoff - min_train = MAX(ds) - (28 + 180)
-    assert "ds > (SELECT DATE_SUB(MAX(ds), INTERVAL 208 DAY)" in sql
+    assert "`ds` > (SELECT DATE_SUB(MAX(`ds`), INTERVAL 208 DAY)" in sql
 
 
 def test_create_model_name_embeds_run_id_and_is_sanitized() -> None:
@@ -273,7 +273,7 @@ def test_a_native_sliding_window_is_window_wide_not_min_train_wide() -> None:
     cfg = _bt_cfg(scheme="sliding", min_train=180, window=60)
     sql = build_create_model_sql(cfg, "arima_plus", _DS, back_steps=28, fold_id=0)
     # lower bound = cutoff - window = MAX(ds) - (28 + 60), not - (28 + 180)
-    assert "ds > (SELECT DATE_SUB(MAX(ds), INTERVAL 88 DAY)" in sql
+    assert "`ds` > (SELECT DATE_SUB(MAX(`ds`), INTERVAL 88 DAY)" in sql
 
 
 def test_fold_create_and_drop_target_the_same_object() -> None:
@@ -427,8 +427,8 @@ def test_history_query_is_all_history() -> None:
 
 def test_series_ids_query_lists_the_subset() -> None:
     sql = build_series_ids_query(_cfg(["arima_plus"], series_limit=100), _DS)
-    assert "SELECT DISTINCT ts_id AS ts_id" in sql
-    assert "ORDER BY ts_id LIMIT 100" in sql
+    assert "SELECT DISTINCT `ts_id` AS ts_id" in sql
+    assert "ORDER BY `ts_id` LIMIT 100" in sql
 
 
 def test_series_count_query_counts_exactly_what_the_ids_query_lists() -> None:
@@ -442,8 +442,8 @@ def test_series_count_query_counts_exactly_what_the_ids_query_lists() -> None:
 
     count = build_series_count_query(cfg, _DS, snapshot_millis=_SNAP_MS)
     ids = build_series_ids_query(cfg, _DS, snapshot_millis=_SNAP_MS)
-    assert "SELECT COUNT(DISTINCT ts_id) AS n_series" in count
-    assert "ORDER BY ts_id LIMIT 100" in count
+    assert "SELECT COUNT(DISTINCT `ts_id`) AS n_series" in count
+    assert "ORDER BY `ts_id` LIMIT 100" in count
     # Same source, same pin, same subset filter — and the count never orders or lists.
     assert count.count(f"`{_SRC}{_SNAP}") == ids.count(f"`{_SRC}{_SNAP}") == 2
     assert "ORDER BY ts_id;" not in count
@@ -461,7 +461,7 @@ def test_series_count_query_drops_the_subset_when_there_is_no_limit() -> None:
 
 def test_series_limit_subset_present_and_omitted() -> None:
     limited = build_create_model_sql(_cfg(["arima_plus"], series_limit=100), "arima_plus", _DS)
-    assert "ORDER BY ts_id LIMIT 100" in limited
+    assert "ORDER BY `ts_id` LIMIT 100" in limited
     unlimited = build_create_model_sql(_cfg(["arima_plus"], series_limit=None), "arima_plus", _DS)
     assert "LIMIT" not in unlimited
 
@@ -601,7 +601,7 @@ def test_history_query_includes_hierarchy_levels_when_enabled() -> None:
         hierarchy={"enabled": True, "levels": [["region"], ["region", "category"]]},
     )
     sql = build_history_query(cfg, _DS)
-    assert "SELECT ts_id AS ts_id, ds AS ds, y AS y, category, region" in sql
+    assert "SELECT `ts_id` AS ts_id, `ds` AS ds, `y` AS y, `category`, `region`" in sql
 
 
 def test_timesfm_version_and_context_window_sql_and_options() -> None:
@@ -690,7 +690,7 @@ def test_build_forecast_insert_sql_and_score_fold_apply_output_constraints() -> 
     )
     sql = build_forecast_insert_sql(cfg, "arima_plus", _DS)
     assert "GREATEST(LEAST(forecast_value, 5000.0), 0.0) AS _val_c" in sql
-    assert "ROUND(SUM(_val_c) OVER (PARTITION BY ts_id ORDER BY forecast_timestamp))" in sql
+    assert "ROUND(SUM(_val_c) OVER (PARTITION BY `ts_id` ORDER BY forecast_timestamp))" in sql
     assert "LEAST(_lo_r, _yhat_r), GREATEST(_hi_r, _yhat_r)" in sql
 
     cfg_round = cfg.model_copy(
@@ -738,17 +738,17 @@ def test_arima_plus_xreg_and_explain_forecast_sql() -> None:
 
     create_xreg = build_create_model_sql(cfg, "arima_plus", _DS)
     assert "model_type = 'ARIMA_PLUS_XREG'" in create_xreg
-    assert "SELECT ts_id, ds, y, is_holiday, promo_flag, price_index" in create_xreg
+    assert "SELECT `ts_id`, `ds`, `y`, `is_holiday`, `promo_flag`, `price_index`" in create_xreg
 
     create_single = build_create_model_sql(cfg, "arima_plus@cov_promo_flag", _DS)
     assert "model_type = 'ARIMA_PLUS_XREG'" in create_single
-    assert "SELECT ts_id, ds, y, promo_flag\n" in create_single
+    assert "SELECT `ts_id`, `ds`, `y`, `promo_flag`\n" in create_single
     assert "price_index" not in create_single
 
     create_drop = build_create_model_sql(cfg, "arima_plus@cov_drop_price_index", _DS)
     assert "model_type = 'ARIMA_PLUS_XREG'" in create_drop
-    assert "SELECT ts_id, ds, y, is_holiday, promo_flag\n" in create_drop
-    assert ", price_index" not in create_drop
+    assert "SELECT `ts_id`, `ds`, `y`, `is_holiday`, `promo_flag`\n" in create_drop
+    assert ", `price_index`" not in create_drop
 
     create_uni = build_create_model_sql(cfg, "arima_plus@univariate", _DS)
     assert "model_type = 'ARIMA_PLUS'" in create_uni
@@ -764,17 +764,17 @@ def test_arima_plus_xreg_and_explain_forecast_sql() -> None:
 
     eval_xreg = build_eval_query(cfg, "arima_plus", _DS, back_steps=56, fold_id=0)
     expected_xreg = (
-        "SELECT ts_id, ds, is_holiday, promo_flag, price_index "
+        "SELECT `ts_id`, `ds`, `is_holiday`, `promo_flag`, `price_index` "
         "FROM `proj.scale_forecasting.source_series_native`"
     )
     assert expected_xreg in eval_xreg
-    assert "ds <= (SELECT DATE_SUB(MAX(ds), INTERVAL 28 DAY)" in eval_xreg
+    assert "`ds` <= (SELECT DATE_SUB(MAX(`ds`), INTERVAL 28 DAY)" in eval_xreg
 
     explain_xreg = build_explain_forecast_query(cfg, "arima_plus", _DS)
     assert explain_xreg is not None
     assert "ML.EXPLAIN_FORECAST(MODEL" in explain_xreg
     assert "WHERE time_series_type = 'forecast'" in explain_xreg
-    assert "is_holiday, promo_flag, price_index" in explain_xreg
+    assert "`is_holiday`, `promo_flag`, `price_index`" in explain_xreg
 
     explain_uni = build_explain_forecast_query(cfg, "arima_plus@univariate", _DS)
     assert explain_uni is not None
@@ -835,7 +835,7 @@ def test_arima_plus_xreg_alias_and_arima_plus_model_params() -> None:
     sql_xreg = build_create_model_sql(cfg_both, "arima_plus@xreg", _DS)
     assert "model_type = 'ARIMA_PLUS_XREG'" in sql_xreg
     assert "auto_arima_max_order = 4" in sql_xreg
-    assert "SELECT ts_id, ds, y, is_holiday, promo_flag, price_index" in sql_xreg
+    assert "SELECT `ts_id`, `ds`, `y`, `is_holiday`, `promo_flag`, `price_index`" in sql_xreg
 
     # Requesting `arima_plus_xreg` without future covariates fails fast at config load.
     with pytest.raises(
@@ -897,8 +897,8 @@ def test_timesfm_multivariate_covariates_and_fallback_sql() -> None:
     assert "past_covariate_cols => ['temperature']" in insert_cov
     assert "future_covariate_cols => ['is_holiday', 'promo_flag', 'price_index']" in insert_cov
     assert "model => 'TimesFM 3.0'" in insert_cov
-    assert "y.value AS forecast_value" in insert_cov
-    assert "IF(LOWER(CAST(is_holiday AS STRING)) = 'true', 1.0, 0.0)" in insert_cov
+    assert "`y`.value AS forecast_value" in insert_cov
+    assert "IF(LOWER(CAST(`is_holiday` AS STRING)) = 'true', 1.0, 0.0)" in insert_cov
     assert "UNION ALL" in insert_cov
 
     insert_uni = build_forecast_insert_sql(cfg, "timesfm@univariate", _DS)

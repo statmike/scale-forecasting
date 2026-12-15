@@ -1,20 +1,22 @@
 # Adding a metric
 
-A metric is **one file** in `src/scale_forecasting/metrics/` that ends with a `register(...)`
-call, plus **one import line** and **one entry in `METRIC_NAMES`** in `metrics/__init__.py`.
-Nothing else changes — not the worker, not the engines, not the DDL, not the write path, not
-the views. The metric panel is generated from that one list, so a metric you add is a real
-column with a real value on the next run.
+Adding a business-specific accuracy metric should not require hand-editing BigQuery schemas, protobuf descriptors, or every compute engine. In `scale-forecasting`, a metric is **one file** in `src/scale_forecasting/metrics/` ending with `register(...)`, plus **one import line** and **one entry in `METRIC_NAMES`** in `metrics/__init__.py`.
 
-This mirrors [adding a model](./adding_a_model.md) deliberately: same factory pattern, same
-one-thing-one-file rule, same `register(...)` at the bottom of the file.
+The BigQuery Data Definition Language (DDL), schema migrations, write paths, and leaderboard projections are generated directly from `METRIC_NAMES`. This deliberately mirrors [adding a model](./adding_a_model.md): same factory pattern, same one-thing-one-file rule, same `register(...)` hook.
 
 ```mermaid
 flowchart TD
-    M["1. Copy docs/metric_template.py<br/>→ metrics/my_metric.py"] --> Reg["2. Register in metrics/__init__.py<br/>+ append to METRIC_NAMES"]
-    Reg --> DDL["3. registry/ddl.py & write_api.py<br/>CREATE TABLE + ADD COLUMN IF NOT EXISTS + Storage Write API Proto Field"]
-    DDL --> Score["4. metrics.compute_metrics<br/>Spark · Ray · Vertex · AutoML · BigQuery · Ensembles"]
-    Score --> Rev["5. registry/reads.py & review.py<br/>mean_ / p10_ / p50_ / p90_ Leaderboard Aggregations"]
+    M["1. Copy docs/metric_template.py<br/>-> metrics/my_metric.py"] --> Reg["2. Register in metrics/__init__.py<br/>+ append to METRIC_NAMES"]
+    Reg --> DDL["3. registry/ddl.py & write_api.py<br/>CREATE TABLE · ADD COLUMN · Proto Field"]
+    DDL --> Score["4. metrics.compute_metrics<br/>Spark · Ray · Vertex · AutoML · BigQuery"]
+    Score --> Rev["5. registry/reads.py & review.py<br/>mean_ / p10_ / p50_ / p90_ Aggregations"]
+
+    classDef config fill:#FEF7E0,stroke:#F9AB00,stroke-width:1.5px,color:#7A5A00
+    classDef compute fill:#E6F4EA,stroke:#34A853,stroke-width:1.5px,color:#0D652D
+    classDef data fill:#E8F0FE,stroke:#4285F4,stroke-width:1.5px,color:#174EA6
+    class M,Reg config
+    class DDL,Score compute
+    class Rev data
 ```
 
 ## The 4-step checklist
@@ -45,22 +47,16 @@ Your metric is now selectable as the run's decision metric — `"backtest": {"de
 
 ## What you get for free
 
-Four things that look like they'd need editing don't, because all four are generated from
-`METRIC_NAMES`:
+Four downstream surfaces stay in sync automatically because all four generate their column definitions directly from `METRIC_NAMES`:
 
 | Derived thing | Where | What happens |
-|---|---|---|
+| :--- | :--- | :--- |
 | The `forecast_metadata` column | `registry/ddl.py` | A `my_metric FLOAT64` line is rendered into the `CREATE TABLE`. |
-| The migration for existing deployments | `registry/ddl.render_migrations` | An `ADD COLUMN IF NOT EXISTS my_metric FLOAT64` is emitted, and `ensure_tables` runs it **at the start of every run** — so an existing deployment gains the column with no manual step. |
+| The migration for existing deployments | `registry/ddl.render_migrations` | An `ADD COLUMN IF NOT EXISTS my_metric FLOAT64` is emitted, and `ensure_tables` runs it **at the start of every run**—so an existing deployment gains the column with no manual step. |
 | The Storage Write API field spec | `registry/write_api.py` | The proto descriptor picks the column up, so rows carry the value. |
 | The leaderboard aggregate projection | `registry/reads.py`, `review.py` | `mean_my_metric` / `p10_` / `p50_` / `p90_` appear in the per-run aggregate and in `review_run`. |
 
-Also free: **every engine computes it.** There is exactly one function that turns arrays into
-metric numbers — `metrics.compute_metrics` — and the Spark worker, the Ray worker, the Vertex/GCE/GKE worker, the Vertex AI AutoML engine, the ensemble
-scorer, and the BigQuery-native path all call it. (The native and AutoML paths pull each fold's eval frame
-back to the driver and score it in Python precisely so that a `wape` from `arima_plus` or `vertex_tide` and a
-`wape` from `xgboost` are the same quantity.) There is no SQL implementation of any metric
-anywhere, so a Python metric works for all five families the day you write it.
+Also free: **every engine computes it.** There is one shared scoring function—`metrics.compute_metrics`—called by Spark, Ray, Vertex AI, Compute Engine (GCE), Google Kubernetes Engine (GKE), Vertex AI AutoML, ensembles, and BigQuery-native runs. Native and AutoML paths pull each fold's evaluation frame back to the driver and score it in Python so Weighted Absolute Percentage Error (`wape`) from `arima_plus` or `vertex_tide` matches `xgboost` exactly.
 
 **Two things are *not* generated**, by design:
 
@@ -72,10 +68,10 @@ anywhere, so a Python metric works for all five families the day you write it.
 
 ## The contract every metric owes
 
-A metric is a `BaseMetric` subclass (see `metrics/base_metric.py`). The seams:
+Every metric subclasses `BaseMetric` (see `metrics/base_metric.py`). The table below lists the attributes and method every metric class defines:
 
 | Piece | What it is |
-|-------|------------|
+| :--- | :--- |
 | `name` | unique, lowercase, snake_case, **valid SQL identifier** — it becomes a column |
 | `direction` | `"lower"` \| `"higher"` \| `"zero"` |
 | `needs_intervals` | `True` if you read `ctx.lower` / `ctx.upper` |
@@ -85,8 +81,8 @@ A metric is a `BaseMetric` subclass (see `metrics/base_metric.py`). The seams:
 | `compute(ctx)` | the value for one scored window, or NaN — **never raises** |
 
 **`direction` is not cosmetic.** `loss_of` reads it to turn any metric into a comparable loss,
-and three separate places consume that loss: `inverse_error` ensemble weighting, HPO's
-objective, and `prune_threshold`. Three answers, not two:
+and three separate places consume that loss: `inverse_error` ensemble weighting, Hyperparameter
+Optimization (HPO) objectives, and `prune_threshold`. Three answers, not two:
 
 - `"lower"` — an error. Smaller is better, zero is perfect. Most of the panel.
 - `"higher"` — a fraction of successes or variance explained. Larger is better, one is perfect (`coverage` and `r2`).
@@ -109,8 +105,8 @@ a point forecast your own leaderboard punishes.
 **`compute(ctx)` sees `ctx` and nothing else.** `MetricContext` carries `y_true` and `yhat`
 (equal-length float arrays, never empty), the precomputed `err = yhat − y_true` and `abs_err`,
 and the optional `y_train`, `lower`, `upper`, `seasonal_period`. A metric never reads global
-config — that is what lets the identical code score a Spark cell, a Ray cell, an ensemble's
-out-of-fold predictions and a BigQuery-native fold.
+config—that is what lets the identical code score a Spark cell, a Ray cell, an ensemble's
+Out-of-Fold (OOF) predictions, and a BigQuery-native fold.
 
 **Return NaN, don't raise.** A metric that can't be computed for one cell must not sink the
 batch, so guard every divisor and every optional input and return `float("nan")`. The only two
@@ -130,10 +126,10 @@ it. No model may hand back a value for a registered metric name, because the mom
 a column that still looks uniform stops meaning one thing — `wape` would be "whatever each
 library calls wape" rather than a single function of `(y_true, yhat)`.
 
-Numbers only a fitting library can produce — AIC, a log-likelihood, a training loss, an
-early-stopping iteration, a selected `(p,d,q)` — are **fit diagnostics**, not metrics. They
-exist for some models and not others and are not comparable across them, so they do not belong
-in the panel. They get their own JSON channel beside `best_params`.
+Numbers only a fitting library can produce—Akaike Information Criterion (AIC), a log-likelihood,
+a training loss, an early-stopping iteration, or a selected `(p,d,q)`—are **fit diagnostics**,
+not metrics. They exist for some models and not others and are not comparable across them, so they
+do not belong in the panel. They get their own JSON channel beside `best_params`.
 
 ### Why the order is written twice
 
@@ -148,7 +144,7 @@ want.
 ## Rules that keep the product coherent
 
 - **One metric, one file.** Shared helpers go in a private module (see `_intervals.py`, which
-  holds the interval quantiles the four interval metrics agree on).
+  holds the interval quantiles the five interval metrics agree on).
 - **Never read global config.** Everything arrives on `ctx`.
 - **Never raise from `compute`.** NaN is the answer for "undefined here".
 - **The `needs_*` flags are declarative, not enforcement.** They exist so config validation can

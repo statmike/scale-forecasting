@@ -146,14 +146,14 @@ def _assemble_cancel_plan(report: ProbeReport) -> CancelPlan:
     submitting process, and cancelling a cloud job that was never created cannot reach it.
     """
     base_cancelled = any(
-        fv.family != "ensemble" and (fv.registry_status or "") not in _TERMINAL
+        fv.family != "ensemble" and (fv.registry_status or "").upper() not in _TERMINAL
         for fv in report.families
     )
     has_ensemble = any(fv.family == "ensemble" for fv in report.families)
     ensemble_suppressed = base_cancelled and has_ensemble
     items: list[CancelPlanItem] = []
     for fv in report.families:
-        cancellable = (fv.registry_status or "") not in _TERMINAL
+        cancellable = (fv.registry_status or "").upper() not in _TERMINAL
         exp = fv.n_expected if fv.n_expected is not None else "?"
         if not cancellable:
             note = f"already {fv.registry_status or 'terminal'}, untouched"
@@ -218,7 +218,7 @@ def _roll_header_after_cancel(statuses: list[str | None]) -> str | None:
     """
     if not statuses:
         return None
-    if any((s or "") not in _TERMINAL for s in statuses):
+    if any((s or "").upper() not in _TERMINAL for s in statuses):
         return None
     normalized = [(s or "").upper() for s in statuses]
     if _CANCELLED not in normalized:
@@ -259,6 +259,8 @@ def _cancel_steps(
     steps: list[_CancelTarget | CancelOutcome] = []
     for item in plan.items:
         if not item.cancellable:
+            continue
+        if (item.registry_status or "").upper() == _AWAITING_CAPACITY:
             continue
         row = rows_by_family.get(item.family)
         if row is None:
@@ -315,10 +317,11 @@ def _finalize_cancelled(
     started = _parse_ts(row.get("started_at"))
     fields: dict[str, Any] = {"status": _CANCELLED, "ended_at": cancelled_at}
     if started is not None:
-        fields["runtime_seconds"] = (cancelled_at - started).total_seconds()
+        fields["runtime_seconds"] = max(0.0, (cancelled_at - started).total_seconds())
     update_job(
         row["job_id"],
         settings=settings,
+        unless_status_in=tuple(_TERMINAL),
         merge_telemetry={"probe_handle": handle.to_blob(), "cancel": audit},
         **fields,
     )
@@ -373,7 +376,8 @@ def cancel_run(
             outcomes.append(step)
             continue
         result = get_probe(step.handle.runtime).cancel(step.handle, settings=s)
-        finalized = result.stopped or result.already_gone
+        already_finished = bool(result.already_completed or result.already_failed)
+        finalized = (result.stopped or result.already_gone) and not already_finished
         if finalized:
             _finalize_cancelled(
                 step.row,
@@ -404,7 +408,12 @@ def cancel_run(
     all_statuses = [r.get("status") for r in read_run_jobs(run_id, settings=s)]
     header_status = _roll_header_after_cancel(all_statuses)
     if header_status is not None:
-        update_header(run_id, settings=s, status=header_status)
+        update_header(
+            run_id,
+            settings=s,
+            status=header_status,
+            unless_status_in=tuple(_TERMINAL),
+        )
     return CancelReport(
         run_id=run_id,
         plan=plan,

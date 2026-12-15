@@ -16,6 +16,7 @@ both native models are authored here against the same BigQuery contract).
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
@@ -33,14 +34,16 @@ _EXECUTED_IN_BIGQUERY = (
 
 # Canonical BigQuery AI.FORECAST model names (`model => '...'`).
 # Shorthands ("2.0", "2.5", "3.0") normalize to the canonical BigQuery literal.
-TIMESFM_VERSIONS: dict[str, str] = {
-    "2.0": "TimesFM 2.0",
-    "2.5": "TimesFM 2.5",
-    "3.0": "TimesFM 3.0",
-    "timesfm 2.0": "TimesFM 2.0",
-    "timesfm 2.5": "TimesFM 2.5",
-    "timesfm 3.0": "TimesFM 3.0",
-}
+TIMESFM_VERSIONS: Mapping[str, str] = MappingProxyType(
+    {
+        "2.0": "TimesFM 2.0",
+        "2.5": "TimesFM 2.5",
+        "3.0": "TimesFM 3.0",
+        "timesfm 2.0": "TimesFM 2.0",
+        "timesfm 2.5": "TimesFM 2.5",
+        "timesfm 3.0": "TimesFM 3.0",
+    }
+)
 
 _TIMESFM_2X_CONTEXT_WINDOWS: frozenset[int] = frozenset(
     {64, 128, 256, 512, 1024, 2048, 4096, 8192, 15360}

@@ -88,10 +88,10 @@ dry_resp = server.handle_message({{
     "method": "tools/call",
     "params": {{
         "name": "validate_and_dry_run",
-        "arguments": {{"config": {str(CONFIG)!r}, "ignore_unavailable_models": True}},
+        "arguments": {{"config": "mixed_demo.json", "ignore_unavailable_models": True}},
     }},
 }})
-assert dry_resp is not None and "result" in dry_resp and not dry_resp["result"]["isError"]
+assert dry_resp is not None and "result" in dry_resp and not dry_resp["result"]["isError"], dry_resp
 
 # The playground is the whole point of the bare install: fit + 3-fold backtest, no cloud.
 assert playground._main(["--model", "holtwinters", "--horizon", "7", "--backtest"]) == 0
@@ -139,6 +139,7 @@ print("ok")
 
 
 def test_core_install_runs_the_pure_layer_and_names_the_missing_extra(tmp_path: Path) -> None:
+    (tmp_path / "mixed_demo.json").write_text(CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
     proc = subprocess.run(
         [sys.executable, "-c", _SCRIPT],
         capture_output=True,

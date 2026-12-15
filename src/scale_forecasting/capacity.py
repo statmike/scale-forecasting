@@ -39,10 +39,11 @@ entire time budget on the region that was arithmetically impossible.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TypeVar
 
 from .errors import EngineError, get_logger
@@ -233,11 +234,21 @@ def classify(message: str, exc: BaseException | None = None) -> str:
     the message names a cause that travels with the request.
     """
     low = message.lower()
-    if exc is not None and type(exc).__name__ in _CAPACITY_EXCEPTION_NAMES:
+    is_quota_exhausted = any(q in low for q in _QUOTA_WORDS) and any(
+        e in low for e in _EXHAUSTION_WORDS
+    )
+    exc_name = type(exc).__name__ if exc is not None else ""
+    if exc_name in _CAPACITY_EXCEPTION_NAMES and not (
+        exc_name == "ResourceExhausted" and is_quota_exhausted
+    ):
         return TRANSIENT_CAPACITY
-    if any(marker in low for marker in _CAPACITY_MARKERS):
+    if any(
+        marker in low
+        for marker in _CAPACITY_MARKERS
+        if not (marker == "resource exhausted" and is_quota_exhausted)
+    ):
         return TRANSIENT_CAPACITY
-    if any(q in low for q in _QUOTA_WORDS) and any(e in low for e in _EXHAUSTION_WORDS):
+    if is_quota_exhausted:
         return HARD_CEILING
     if any(marker in low for marker in _CONFIG_FAULT_MARKERS):
         return CONFIG_FAULT
@@ -245,12 +256,10 @@ def classify(message: str, exc: BaseException | None = None) -> str:
         absent in low for absent in _ABSENCE_MARKERS
     ):
         return HARD_CEILING
-    if exc is not None:
-        name = type(exc).__name__
-        if name in _CONFIG_FAULT_EXCEPTION_NAMES:
-            return CONFIG_FAULT
-        if name in _HARD_CEILING_EXCEPTION_NAMES:
-            return HARD_CEILING
+    if exc_name in _CONFIG_FAULT_EXCEPTION_NAMES:
+        return CONFIG_FAULT
+    if exc_name in _HARD_CEILING_EXCEPTION_NAMES:
+        return HARD_CEILING
     return TRANSIENT_CAPACITY
 
 
@@ -317,36 +326,46 @@ class CapacityPolicy:
 # be wrong for three of them. Overridable per run via `compute.capacity` (config), which is excluded
 # from the run_id digest — a retry policy is an operational knob, and if it moved identity then
 # changing your patience would fork your run.
-DEFAULT_POLICIES: dict[str, CapacityPolicy] = {
-    # ~12 min per GPU provision: the fewest attempts and the longest per-attempt budget.
-    "ray": CapacityPolicy(
-        max_attempts=6, max_wall_seconds=3600.0, backoff_seconds=120.0, backoff_max_seconds=600.0
-    ),
-    # ~1-3 min per CustomJob VM provision: regional candidate walk without a head-node bootstrap.
-    "vertex": CapacityPolicy(
-        max_attempts=6, max_wall_seconds=3600.0, backoff_seconds=60.0, backoff_max_seconds=600.0
-    ),
-    # Vertex AI AutoML Tabular Workflow PipelineJob / ForecastingTrainingJob + BatchPredictionJob.
-    "vertex_automl": CapacityPolicy(
-        max_attempts=6, max_wall_seconds=3600.0, backoff_seconds=60.0, backoff_max_seconds=600.0
-    ),
-    # ~30-90s per single-VM GCE instance insert across explicit zones.
-    "gce": CapacityPolicy(
-        max_attempts=8, max_wall_seconds=2700.0, backoff_seconds=45.0, backoff_max_seconds=300.0
-    ),
-    # ~1-3 min per GKE node-pool scale-up or ephemeral cluster provision across candidate zones.
-    "gke": CapacityPolicy(
-        max_attempts=8, max_wall_seconds=2700.0, backoff_seconds=45.0, backoff_max_seconds=300.0
-    ),
-    # ~5-7 min per create, and the richest candidate list (zones as well as regions).
-    "dataproc_cluster": CapacityPolicy(
-        max_attempts=8, max_wall_seconds=2700.0, backoff_seconds=60.0, backoff_max_seconds=300.0
-    ),
-    # Seconds to reject, so patience is cheap; the bound that matters here is the clock.
-    "dataproc_serverless": CapacityPolicy(
-        max_attempts=10, max_wall_seconds=1800.0, backoff_seconds=30.0, backoff_max_seconds=120.0
-    ),
-}
+DEFAULT_POLICIES: Mapping[str, CapacityPolicy] = MappingProxyType(
+    {
+        # ~12 min per GPU provision: the fewest attempts and the longest per-attempt budget.
+        "ray": CapacityPolicy(
+            max_attempts=6,
+            max_wall_seconds=3600.0,
+            backoff_seconds=120.0,
+            backoff_max_seconds=600.0,
+        ),
+        # ~1-3 min per CustomJob VM provision: regional candidate walk without a head-node
+        # bootstrap.
+        "vertex": CapacityPolicy(
+            max_attempts=6, max_wall_seconds=3600.0, backoff_seconds=60.0, backoff_max_seconds=600.0
+        ),
+        # Vertex AI AutoML Tabular Workflow PipelineJob / ForecastingTrainingJob +
+        # BatchPredictionJob.
+        "vertex_automl": CapacityPolicy(
+            max_attempts=6, max_wall_seconds=3600.0, backoff_seconds=60.0, backoff_max_seconds=600.0
+        ),
+        # ~30-90s per single-VM GCE instance insert across explicit zones.
+        "gce": CapacityPolicy(
+            max_attempts=8, max_wall_seconds=2700.0, backoff_seconds=45.0, backoff_max_seconds=300.0
+        ),
+        # ~1-3 min per GKE node-pool scale-up or ephemeral cluster provision across candidate zones.
+        "gke": CapacityPolicy(
+            max_attempts=8, max_wall_seconds=2700.0, backoff_seconds=45.0, backoff_max_seconds=300.0
+        ),
+        # ~5-7 min per create, and the richest candidate list (zones as well as regions).
+        "dataproc_cluster": CapacityPolicy(
+            max_attempts=8, max_wall_seconds=2700.0, backoff_seconds=60.0, backoff_max_seconds=300.0
+        ),
+        # Seconds to reject, so patience is cheap; the bound that matters here is the clock.
+        "dataproc_serverless": CapacityPolicy(
+            max_attempts=10,
+            max_wall_seconds=1800.0,
+            backoff_seconds=30.0,
+            backoff_max_seconds=120.0,
+        ),
+    }
+)
 
 # Named so the omission is deliberate rather than forgotten: BigQuery slot contention is resolved
 # BigQuery-side (reservations, on-demand queueing) and surfaces as latency, not as a create that

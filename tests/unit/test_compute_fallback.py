@@ -68,7 +68,7 @@ def test_load_zone_catalog_builtin_when_no_file(
     monkeypatch.chdir(tmp_path)  # no configs/compute_fallback.json here
     catalog = cf.load_zone_catalog()
     assert set(catalog) == set(cf.US_ZONES)
-    assert catalog["us-central1"]["zones"] == cf.US_ZONES["us-central1"]
+    assert catalog["us-central1"]["zones"] == list(cf.US_ZONES["us-central1"])
     assert all(entry["subnetwork_uri"] is None for entry in catalog.values())
 
 

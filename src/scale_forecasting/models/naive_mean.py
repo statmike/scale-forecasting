@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 from ..errors import ModelError
-from ..features import invert_transform
+from ..transforms import invert_transform
 from .base_model import DEFAULT_QUANTILES, BaseModel, register
 
 
@@ -51,9 +51,13 @@ class NaiveMean(BaseModel):
         return self._assemble_frame(ds, qmap, raw=invert_transform(mean, t, lam))
 
     def recondition(self, y_new: pd.Series, X_new: pd.DataFrame | None = None) -> None:
+        if len(y_new) == 0:
+            return
         self._history = np.concatenate([self._history, y_new.astype(float).to_numpy()])
         self._mean = float(np.mean(self._history))
         self._last_date = y_new.index[-1]
+        self._origin_offset = 0
+        self._gap_exog = None
         self._set_residuals(self._history - self._mean)
 
 

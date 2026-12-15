@@ -53,6 +53,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 
 from .errors import RegistryError
 
@@ -119,16 +120,18 @@ PROBE_ABANDONED_WAIT = "ABANDONED_WAIT"
 #: deterministic in everything the retry could change, so retrying it burns a fleet to reproduce a
 #: failure. It is filed as deterministic and surfaces in the report, where the fix is a config
 #: change (different model, different search space) rather than a resubmission.
-ERROR_CLASS_VERDICTS: dict[str, str] = {
-    "OOM": RETRY_WITH_MORE_MEMORY,
-    "CAPACITY": RETRY_LATER,
-    "TRANSIENT_INFRA": RETRY_AS_IS,
-    "SHORT_HISTORY": SKIP_DETERMINISTIC,
-    "BAD_DATA": SKIP_DETERMINISTIC,
-    "MODEL_ERROR": SKIP_DETERMINISTIC,
-    "CONFIG_REPAIRABLE": CONFIG_REPAIRABLE,
-    "UNKNOWN": UNKNOWN,
-}
+ERROR_CLASS_VERDICTS: Mapping[str, str] = MappingProxyType(
+    {
+        "OOM": RETRY_WITH_MORE_MEMORY,
+        "CAPACITY": RETRY_LATER,
+        "TRANSIENT_INFRA": RETRY_AS_IS,
+        "SHORT_HISTORY": SKIP_DETERMINISTIC,
+        "BAD_DATA": SKIP_DETERMINISTIC,
+        "MODEL_ERROR": SKIP_DETERMINISTIC,
+        "CONFIG_REPAIRABLE": CONFIG_REPAIRABLE,
+        "UNKNOWN": UNKNOWN,
+    }
+)
 
 
 @dataclass(frozen=True)

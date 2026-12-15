@@ -1,49 +1,62 @@
 # Opt-In AlphaEvolve & Vertex AI Gemini Evolutionary Harness (`src/scale_forecasting/evolve/`)
 
-While `Forecaster.auto()` (`auto.py` and `auto_policy.py`) ships with **pre-calibrated, zero-license pure-Python evolutionary policies** that execute offline in milliseconds, the `evolve` subpackage provides an **opt-in runtime evolutionary harness** (`Forecaster.evolve()` and `python -m scale_forecasting.evolve`) for organizations that want to synthesize custom causal covariates, out-of-fold ensemble blending rules, custom `BaseModel` plugins, dataset-specific policy thresholds, or custom multi-lens time-series similarity kernels (`target="similarity_kernel"`) on their own time-series panels.
+While `Forecaster.auto()` ships pre-calibrated, zero-license pure-Python policies, this subpackage provides an opt-in runtime evolutionary harness (`Forecaster.evolve()` and `python -m scale_forecasting.evolve`). Teams can synthesize custom features, Out-of-Fold (OOF) ensemble weights, `BaseModel` plugins, policy thresholds, or multi-lens similarity kernels directly on their panels with zero base-model re-fitting.
 
-Every evolutionary run builds directly on either `Forecaster.auto()` (reusing its `PanelAutoProfile` and cached model bank) **or** any existing manual run / pool of prior runs (`f.evolve()`, `Forecaster.evolve(from_runs=[...])`, or `Forecaster.evolve(from_run_ids=[...])` with **zero base-model re-fitting**), and is governed by an AST security sandbox, a $+10^6$ temporal lookahead perturbation probe, and a **3-Gate Anti-Overfitting Ratchet** that must beat the reigning `#1` single model or built-in `ensemble_*` strategy.
+Every candidate runs inside an Abstract Syntax Tree (AST) security sandbox, passes a $+10^6$ future-leakage perturbation probe, and must clear a **3-Gate Anti-Overfitting Ratchet** against the reigning `#1` model or built-in ensemble before promotion.
 
 ```mermaid
-flowchart LR
-    input["Time-Series Panel or<br/>Prior Run Pool (from_runs / from_run_ids)"]
+flowchart TD
+    input["1. Panel or Prior Run Pool<br/>(from_runs / from_run_ids)<br/>Baseline & Lockdown Split"]
 
-    subgraph baseline["1. Baseline &amp; Pool Alignment (evaluator.py)"]
-        auto["Forecaster.auto() or verify_oof_pool_compatibility()<br/>Reigning #1 Model / Ensemble Baseline<br/>+ Inner CV vs. Lockdown OOF Split"]
+    subgraph transport["2. Dual-Backend Transport (client.py)"]
+        ae["alphaevolve (Default)<br/>Discovery Engine REST API<br/>(Gemini Enterprise)"]
+        vg["vertex_gemini (Backup)<br/>Vertex AI Gemini +<br/>IslandPopulationBuffer"]
+        mk["mock (Offline CI)<br/>Deterministic replay"]
     end
 
-    subgraph transport["2. Dual-Backend Evolution Transport (client.py)"]
-        ae["backend='alphaevolve' (Default)<br/>Discovery Engine AlphaEvolve REST API<br/>(:acquirePrograms / :submitProgramsEvaluations)<br/>Requires Gemini Enterprise License"]
-        vg["backend='vertex_gemini' (Backup)<br/>Standard Vertex AI Gemini (gemini-3.8-flash)<br/>+ In-Memory IslandPopulationBuffer"]
-        mk["backend='mock' (Offline CI/Test)<br/>Deterministic Zero-Network Replay"]
+    subgraph sandbox["3. Security & Causality (sandbox*.py)"]
+        ast["validate_candidate_ast()<br/>Allowlisted imports + zero-RCE wire"]
+        leak["verify_no_future_leakage()<br/>y[T-H:] += 1e6 probe"]
     end
 
-    subgraph sandbox["3. Pre-Gate Security &amp; Causality (sandbox.py)"]
-        ast["validate_candidate_ast()<br/>Whitelisted Scientific Imports Only"]
-        leak["verify_no_future_leakage()<br/>y[T-H:] += 1e6 Perturbation Probe"]
+    subgraph ratchet["4. 3-Gate Anti-Overfitting Ratchet"]
+        g1["Gate 1: Inner CV Lift<br/>(beats reigning #1 baseline)"]
+        g2["Gate 2: Diebold-Mariano<br/>& worst-decile FVA guard"]
+        g3["Gate 3: Held-Out Lockdown<br/>(strictly beats baseline)"]
     end
 
-    subgraph ratchet["4. 3-Gate Anti-Overfitting Ratchet (evaluator.py &amp; runner.py)"]
-        g1["Gate 1: Inner Walk-Forward CV Lift<br/>(inner_cv_score &lt; baseline_score)"]
-        g2["Gate 2: Diebold-Mariano &amp; Tail Guard<br/>(dm_pvalue &lt;= alpha &amp; worst_decile &gt;= -0.02)"]
-        g3["Gate 3: Held-Out Lockdown Fold<br/>(lockdown_candidate &lt; lockdown_baseline)"]
-    end
+    out["5. EvolveResult<br/>Promoted code + predictions_df<br/>or Ratcheted Baseline + DAG"]
 
-    out["EvolveResult<br/>Promoted Champion Code + predictions_df<br/>or Ratcheted Baseline + Airflow DAG"]
-
-    input --> baseline --> transport --> sandbox --> g1 --> g2 --> g3 --> out
+    input --> ae & vg & mk
+    ae & vg & mk --> ast & leak
+    ast & leak --> g1 & g2 & g3
+    g1 & g2 & g3 --> out
 ```
 
 ---
 
 ## Modules in This Subpackage
 
+The 19 modules below isolate mutation transport, `# EVOLVE-BLOCK` templates, zero-Remote Code Execution (RCE) sandboxing, Cross-Validation (CV) scoring, and orchestration:
+
 | File | Role |
 | :--- | :--- |
-| [`__init__.py`](./__init__.py) | Public subpackage surface re-exporting `EvolveConfig`, `EvolveResult`, `run_evolution`, `verify_oof_pool_compatibility`, client classes, target seeds, and sandbox validators. |
-| [`client.py`](./client.py) | Dual-backend evolution transport (`AlphaEvolveClient` for `discoveryengine.googleapis.com/v1alpha` with `probe_alphaevolve_access` raising `ConfigError` when Gemini Enterprise entitlement is absent, `VertexGeminiEvolutionClient` with `IslandPopulationBuffer` on standard Vertex AI `aiplatform.googleapis.com`, and `MockEvolutionClient` for offline tests). |
-| [`targets.py`](./targets.py) | Defines `EVOLVE_TARGETS` (`"features"`, `"ensemble"`, `"model"`, `"policy"`, `"similarity_kernel"`), `TargetSpec`, `AutoPolicyWeights` (including `enable_similarity_global` and `similarity_silhouette_threshold`), `extract_evolve_block`, `inject_evolve_block`, `build_mutation_prompt`, and the 5 reference `# EVOLVE-BLOCK` seed implementations (`synthesize_evolved_features`, `compute_evolved_weights` supporting global and per-series adaptive weights, `EvolvedForecaster`, `evolve_policy_weights`, `compute_evolved_similarity_kernel`). |
-| [`sandbox.py`](./sandbox.py) | Static AST security validator (`validate_candidate_ast`), temporal future-leakage perturbation probe (`verify_no_future_leakage`), and bounded wall-clock sandbox executor (`execute_in_sandbox`). |
-| [`evaluator.py`](./evaluator.py) | Temporal panel splitter (`split_inner_and_lockdown_panel`), cross-run OOF compatibility verifier and model disambiguator (`verify_oof_pool_compatibility`), and `EvolutionEvaluator` implementing Gate 1 (Inner CV lift over the reigning `#1` model or built-in `ensemble_*`), Gate 2 (Diebold–Mariano significance & worst-decile FVA guard), Gate 3 (Held-Out Lockdown Fold verification), and forward forecast materialization (`materialize_ensemble_predictions`). |
-| [`runner.py`](./runner.py) | End-to-end orchestrator (`EvolveConfig`, `EvolveResult` with `predictions_df` and `pool_diagnostics`, `run_evolution`) and Cloud Composer 3 / Airflow DAG generator (`EvolveResult.emit_airflow_dag`). |
-| [`__main__.py`](./__main__.py) | CLI entry point (`python -m scale_forecasting.evolve`) supporting `--target`, `--backend`, `--from-run-ids`, `--dataset-id`, `--max-evaluations`, `--dry-run`, `--export-path`, and `--emit-dag`. |
+| [`__init__.py`](./__init__.py) | Public facade exporting `EvolveConfig`, `EvolveResult`, `run_evolution`, pool validators, clients, and sandbox guards. |
+| [`__main__.py`](./__main__.py) | Package launcher delegating `python -m scale_forecasting.evolve` to `cli.py`. |
+| [`cli.py`](./cli.py) | CLI flag parser supporting `--target`, `--backend`, `--from-run-ids`, `--max-evaluations`, `--dry-run`, `--export-path`, and `--emit-dag`. |
+| [`client.py`](./client.py) | Dual-backend transport (`AlphaEvolveClient` with `probe_alphaevolve_access()`, `VertexGeminiEvolutionClient` with `IslandPopulationBuffer`, and `MockEvolutionClient`). |
+| [`runner.py`](./runner.py) | End-to-end evolutionary controller (`EvolveConfig`, `EvolveResult`, `run_evolution`) and Cloud Composer Directed Acyclic Graph (DAG) emitter. |
+| [`targets.py`](./targets.py) | Backward-compatible facade combining `block_markers.py`, `policy_weights.py`, and `seed_implementations.py`. |
+| [`block_markers.py`](./block_markers.py) | Extracts `# EVOLVE-BLOCK` regions, injects mutations with indentation safety, and builds structured LLM prompts. |
+| [`seed_implementations.py`](./seed_implementations.py) | Defines `EVOLVE_TARGETS`, `TargetSpec`, and reference seeds for all 5 targets (`features`, `ensemble`, `model`, `policy`, `similarity_kernel`). |
+| [`policy_weights.py`](./policy_weights.py) | Layer-1 `AutoPolicyWeights` schema controlling evolvable Auto-Forecaster thresholds and similarity gating. |
+| [`mock_candidates.py`](./mock_candidates.py) | Deterministic offline candidate mutations and lockdown-overfit stress fixtures for unit testing. |
+| [`sandbox_policy.py`](./sandbox_policy.py) | Immutable allowlists of safe scientific modules/symbols and deny lists for I/O, reflection, and private attributes. |
+| [`sandbox_ast.py`](./sandbox_ast.py) | Static AST validator (`validate_candidate_ast`), read-only module proxies, guarded class builders, and restricted builtins. |
+| [`_sandbox_wire.py`](./_sandbox_wire.py) | Zero-RCE passive primitive wire codec (`dumps_safe_wire`, `loads_safe_wire`) restricting sandbox Inter-Process Communication (IPC) opcodes. |
+| [`sandbox.py`](./sandbox.py) | Isolated subprocess timeout executor enforcing audit hooks, Resource Limits (`RLIMIT`), and the `+1e6` future-leakage probe. |
+| [`oof_pooling.py`](./oof_pooling.py) | Extracts, aligns, disambiguates, and validates multi-run OOF and prediction pools (`verify_oof_pool_compatibility`). |
+| [`ensemble_blending.py`](./ensemble_blending.py) | Resolves global or per-series evolved ensemble weights and projects blended forecasts onto hierarchy or simplex constraints. |
+| [`ratchet_metrics.py`](./ratchet_metrics.py) | Computes inner-CV vs. held-out lockdown splits, Diebold–Mariano significance statistics, and worst-decile Forecast Value Added (FVA) guards. |
+| [`target_scorers.py`](./target_scorers.py) | Evaluates inner-CV and held-out lockdown lift independently for each of the 5 evolvable targets. |
+| [`evaluator.py`](./evaluator.py) | Orchestrates the 3-Gate Anti-Overfitting Ratchet (`EvolutionEvaluator`) and materializes forward forecasts (`materialize_ensemble_predictions`). |

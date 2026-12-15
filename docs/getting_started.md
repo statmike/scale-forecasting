@@ -1,6 +1,6 @@
 # Getting started
 
-This guide takes you from a fresh Python environment to your first local forecast in five minutes, and from there to your first distributed forecast run on Google Cloud.
+This guide takes you from a fresh Python environment to your first local forecast in five minutes, then walks you through running your first distributed forecast on Google Cloud. Every step includes a verification check so you know what good looks like before moving on.
 
 ```mermaid
 flowchart TD
@@ -14,13 +14,15 @@ flowchart TD
 
 ## 1. Choose your starting point and install
 
-`scale-forecasting` separates its pure offline forecasting layer from Google Cloud clients and optional third-party model libraries so you can install only what you need (requires **Python 3.11–3.12**; the cloud runtimes themselves run 3.11 — see [version_matrix.md](./version_matrix.md)):
+`scale-forecasting` separates its pure offline forecasting layer from Google Cloud clients and optional third-party model libraries so you install only what you need. The package requires **Python 3.11–3.12**, while cloud runtimes run Python 3.11 for client/executor parity (see [version_matrix.md](./version_matrix.md)).
+
+Pick the install target that matches what you want to do first:
 
 | Goal | Install command (`uv` or `pip`) | What you get |
 | :--- | :--- | :--- |
-| **Try locally (no Google Cloud account needed)** | `pip install scale-forecasting` | 15 built-in models (NumPy, SciPy, statsmodels, scikit-learn), all 21 evaluation metrics, rolling-origin backtesting, conformal calibration, 7 FPP3 reconciliation methods, ensembling, synthetic data, and `RunConfig` dry-run planning. |
+| **Try locally (no Google Cloud account needed)** | `pip install scale-forecasting` | 15 built-in models (NumPy, SciPy, statsmodels, scikit-learn), all 21 evaluation metrics, rolling-origin backtesting, conformal calibration, all 9 hierarchical and temporal reconciliation methods, ensembling, synthetic data, and `RunConfig` dry-run planning. |
 | **Try locally with all open-source models + plots** | `pip install "scale-forecasting[models-stats,models-trees,models-prophet,models-dl,models-foundation,notebook]"` | Adds StatsForecast, LightGBM, XGBoost, CatBoost, Prophet, NeuralProphet, NeuralForecast (`TiDE`, `TFT`, `TSMixer`, `PatchTST`), open-weight foundation models (`Chronos-Bolt`, `Chronos-2`, `TimesFM`), and matplotlib plotting helpers. |
-| **Submit and review runs on Google Cloud** | `pip install "scale-forecasting[gcp,notebook]"` | Adds the Google Cloud clients (BigQuery, Storage, Dataproc, Vertex AI) plus plotting helpers for reviewing runs from a laptop or notebook. |
+| **Submit and review runs on Google Cloud** | `pip install "scale-forecasting[gcp,notebook]"` | Adds the Google Cloud clients (BigQuery, Cloud Storage, Dataproc, Vertex AI) plus plotting helpers for reviewing runs from a laptop or notebook. |
 | **Full contributor / workstation checkout** | `git clone https://github.com/statmike/scale-forecasting.git && cd scale-forecasting && uv sync --all-extras` | Locked environment with every runtime client (`spark`, `ray`, `gcp`), every model family, and notebook tooling. |
 
 Full extra-by-extra breakdown: [Runtime dependencies](./runtime_dependencies.md#dependency-extras).
@@ -29,7 +31,7 @@ Full extra-by-extra breakdown: [Runtime dependencies](./runtime_dependencies.md#
 
 ## 2. Fit your first forecast locally (no cloud, no credentials)
 
-Run the built-in playground from your terminal to list available models, fit a single model with rolling-origin backtesting, or compare multiple models head-to-head on synthetic series:
+Start with the built-in playground so you can verify model fitting, rolling-origin backtesting, and leaderboard scoring in local memory before configuring any cloud infrastructure. The commands below list installed models, fit a single `theta` model, and run a 3-model bake-off ranked by Weighted Absolute Percentage Error (WAPE):
 
 ```bash
 # List all 37 registered models and which ones are installed in your environment
@@ -42,7 +44,9 @@ python -m scale_forecasting.playground --model theta --backtest --horizon 14
 python -m scale_forecasting.playground --bakeoff theta,holtwinters,naive_seasonal --horizon 14
 ```
 
-Or run the same worker contract directly from Python:
+**What good looks like:** `--model theta` prints `status: ok`, a 14-step forecast window, and finite values across all 21 evaluation metrics; `--bakeoff` prints a ranked comparison table with the lowest WAPE model on top.
+
+You can run the exact same worker contract directly from Python — or let the glass-box auto-forecaster profile the panel and select models automatically:
 
 ```python
 import scale_forecasting as sf
@@ -66,7 +70,9 @@ Want a guided interactive walkthrough with plots, covariates, feature attributio
 
 ## 3. Author (or auto-compile) a `RunConfig` and run an offline preflight
 
-Every cloud or local experiment is defined by a declarative [`RunConfig`](./configuration_reference.md) JSON file (or Python dictionary). You can author one by hand or let [`Forecaster.build_config()`](./auto_forecaster.md) (`python -m scale_forecasting.main --init-config`) generate one from your dataset with a plain-English rationale table. The configuration hashes to a deterministic `<slug>-<12hex>` `run_id` and can be validated and sized completely offline before touching Google Cloud:
+Every cloud or local experiment is declared in a single [`RunConfig`](./configuration_reference.md) JSON file (or Python dictionary). You can write one by hand or let [`Forecaster.build_config()`](./auto_forecaster.md) (`python -m scale_forecasting.main --init-config`) generate one from your dataset with a plain-English rationale table.
+
+Because semantic inputs hash to a deterministic `<slug>-<12hex>` `run_id`, you can validate schema rules, inspect the parallel family plan, and check cell fan-out completely offline before touching Google Cloud:
 
 ```json
 {
@@ -96,7 +102,7 @@ Every cloud or local experiment is defined by a declarative [`RunConfig`](./conf
 }
 ```
 
-Preview the execution DAG, family routing, and total model fits offline with `--dry-run` or `Forecaster.dry_run()`:
+Preview the execution Directed Acyclic Graph (DAG), per-family runtime routing, and total model fits offline with `--dry-run` or `Forecaster.dry_run()`:
 
 ```bash
 python -m scale_forecasting.main --config configs/ensemble_demo.json --dry-run
@@ -112,13 +118,17 @@ print(f"Families : {[job.family for job in plan.dag.python_jobs]} + native={plan
 print(f"Fan-out  : {plan.fanout.n_series} series × {len(plan.python_models) + len(plan.bq_models)} models")
 ```
 
+**What good looks like:** Both commands return the same deterministic `run_id`, list the active family nodes (`statistical`, `ml`, `native`, `ensemble`), and confirm total `(series, model)` cell count with zero cloud API calls.
+
 ---
 
 ## 4. Connect to (or deploy) your Google Cloud project
 
+Before running on Google Cloud, authenticate locally with Application Default Credentials (`gcloud auth application-default login`) and either deploy a fresh environment or point your shell at an existing one.
+
 ### Option A: Deploy a new environment with Terraform (~15 minutes)
 
-If your Google Cloud project does not have the `scale-forecasting` dataset, buckets, service accounts, container image, and 100,000-series seed tables yet, apply the two-stage Terraform in [`terraform/README.md`](https://github.com/statmike/scale-forecasting/blob/main/terraform/README.md):
+If your Google Cloud project does not yet have the `scale-forecasting` dataset, Cloud Storage buckets, service accounts, container image, and 100,000-series seed tables, apply the two-stage Terraform configuration in [`terraform/README.md`](https://github.com/statmike/scale-forecasting/blob/main/terraform/README.md):
 
 ```bash
 # Stage 1: bootstrap the project APIs and remote state bucket
@@ -126,17 +136,17 @@ cd terraform/bootstrap
 terraform init
 terraform apply -var="project_id=YOUR_PROJECT_ID" -var="billing_account=YOUR_BILLING_ID"
 
-# Stage 2: provision BigQuery, buckets, VPC, service accounts, container image, and 100k seed data
+# Stage 2: provision BigQuery, buckets, Virtual Private Cloud (VPC), service accounts, container image, and 100k seed data
 cd ../main
 terraform init
 terraform apply -var="project_id=YOUR_PROJECT_ID"
 ```
 
-> **Estimated deployment cost:** The one-time container build (Cloud Build + Artifact Registry) and 100,000-series seed batch (Dataproc Serverless) typically cost an estimated **~\$0.15–\$0.50**. At rest, the provisioned BigQuery dataset, Cloud Storage buckets, VPC network, and service accounts have no running compute cost (only standard storage rates for stored bytes). Optional Cloud Composer 3 (`create_composer = false` by default) bills continuously while provisioned. Full walkthrough: [Deploying on GCP](./deploying_on_gcp.md).
+> **Estimated deployment cost:** The one-time container build (Cloud Build and Artifact Registry) and 100,000-series seed batch (Dataproc Serverless) typically cost an estimated **~\$0.15–\$0.50**. At rest, the provisioned BigQuery dataset, Cloud Storage buckets, Virtual Private Cloud (VPC) network, and service accounts have no running compute cost — only standard storage rates for stored bytes. Optional Cloud Composer 3 (`create_composer = false` by default) bills continuously while provisioned. Full walkthrough: [Deploying on GCP](./deploying_on_gcp.md).
 
 ### Option B: Point your shell or notebook at an existing deployment
 
-Export the deployment's identity environment variables (printed by `terraform output` in Stage 2, and pre-set automatically inside the `sf-main` Colab Enterprise runtime template):
+Export the deployment's `SF_*` identity environment variables (printed by `terraform output` in Stage 2, and pre-set automatically inside the `sf-main` Colab Enterprise runtime template):
 
 ```bash
 export SF_PROJECT_ID="your-project-id"
@@ -152,11 +162,13 @@ Run the read-only health check to confirm your credentials, dataset, buckets, an
 python -m scale_forecasting.registry.ops doctor
 ```
 
+**What good looks like:** Every line reports `OK` (BigQuery dataset reachable, BigLake connection valid, Cloud Storage code bucket writable).
+
 ---
 
 ## 5. Launch your first cloud run and review the leaderboard
 
-Submit the run from the CLI or Python SDK:
+Once `doctor` passes, submit the config from the CLI or Python SDK. The orchestrator dispatches each model family in parallel across its configured Directed Acyclic Graph (DAG) runtime and streams scored results back to BigQuery:
 
 ```bash
 python -m scale_forecasting.main --config configs/ensemble_demo.json
@@ -184,7 +196,7 @@ review = sf.review_run(result.run_id)
 sf.plot_leaderboard(review)
 ```
 
-Or query the curated BigQuery views directly from SQL or Looker:
+You can also query the curated BigQuery views directly from SQL or Looker to inspect pooled Weighted Absolute Percentage Error (WAPE), Mean Absolute Error (MAE), and per-job runtime telemetry:
 
 ```sql
 -- Comparable holdout-fold leaderboard (pooled WAPE and MAE across identical series)
@@ -199,6 +211,8 @@ FROM `YOUR_PROJECT_ID.scale_forecasting.v_run_summary`
 WHERE run_id = 'YOUR_RUN_ID';
 ```
 
+**What good looks like:** `v_run_summary` reports `status = 'COMPLETED'`, and `v_model_leaderboard_comparable` ranks all base models and ensembles on the exact same holdout folds.
+
 ---
 
 ## Where to go next
@@ -206,6 +220,6 @@ WHERE run_id = 'YOUR_RUN_ID';
 - **[Platform overview](./overview.md):** Conceptual tour of the 7 runtimes, 37 models, 21 metrics, and 11 analytical SQL views.
 - **[Auto-forecaster & `autofocus`](./auto_forecaster.md):** Compile explained configs (`Forecaster.build_config`) or run multi-branch `autofocus=True` tournaments (`Forecaster.auto`).
 - **[Running and reviewing](./running_and_reviewing.md):** Full operator loop — feasibility checks, quota preflight, live monitoring, and re-ensembling.
-- **[Notebook tour](./notebooks/README.md):** 13 end-to-end notebooks (`00`–`12`) across local sandbox, auto-forecaster, cloud runtimes, covariates/hierarchy/HPO, operations, and conversational analytics.
+- **[Notebook tour](./notebooks/README.md):** 13 end-to-end notebooks (`00`–`12`) across local sandbox, auto-forecaster, cloud runtimes, covariates, hierarchy, Hyperparameter Optimization (HPO), operations, and conversational analytics.
 - **[Compute runtimes reference](./runtimes_reference.md):** Detailed guide to `spark`, `ray`, `vertex`, `gce`, `gke`, `vertex_automl`, and `bigquery`.
 - **[Configuration reference](./configuration_reference.md):** Every `RunConfig` section, field, default, and validation rule.

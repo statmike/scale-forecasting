@@ -1,6 +1,6 @@
 # BigQuery Run Registry (`src/scale_forecasting/registry/`)
 
-This subpackage owns the **data and metadata layer** of `scale-forecasting`: the five native BigQuery registry tables, the four source panel tables (`source_series_iceberg`, `source_series_native`, `source_series_covariates_iceberg`, and `source_series_covariates_native`), the eleven self-documenting analytical SQL views, the high-throughput Storage Write API writer, the deterministic `run_id` hash calculator, and the eight-verb operator maintenance surface (`Registry` / `python -m scale_forecasting.registry.ops`).
+This subpackage owns the persistent BigQuery and Cloud Storage (GCS) data layer for `scale-forecasting`. It defines **4 source panel tables**, **5 native registry tables**, **11 self-documenting analytical SQL views**, high-throughput Storage Write API streaming, deterministic `run_id` hashing, and an 8-verb operator maintenance CLI (`python -m scale_forecasting.registry.ops`).
 
 ```mermaid
 erDiagram
@@ -59,44 +59,71 @@ erDiagram
 
 ---
 
+## The 11 Analytical SQL Views (`views.py`)
+
+Every view below is generated with full BigQuery `OPTIONS(description=...)` metadata so analysts and BigQuery `DataAgent` can query runs directly in SQL:
+
+| View | Purpose |
+| :--- | :--- |
+| `v_run_summary` | One row per run with scaling knobs, wall-time ledger, Dataproc Serverless Data Compute Unit (DCU) counts, and unpacked sizing telemetry. |
+| `v_run_jobs` | Deduplicated latest attempt per `(run_id, family)` across all **7 runtimes**, including provision vs. execute timing and GPU `device_verdict`. |
+| `v_model_leaderboard` | Per-run model roll-up (`fold_id IS NULL`) summarizing `n_cells`, `median_fit_seconds`, `mean_wape`, `mean_mae`, and staleness gap. |
+| `v_model_leaderboard_comparable` | Holdout-fold pooled Weighted Absolute Percentage Error (WAPE) and MAE ensuring apples-to-apples comparisons across models. |
+| `v_backtest_coverage` | Achieved-fold histogram per model (`backtest_status`, `n_folds_achieved`, `series_share`) auditing short-series coverage. |
+| `v_fva_waterfall` | Six-stage Forecast Value Added (FVA) progression (`baseline` $\rightarrow$ `statistical` $\rightarrow$ `ml/dl` $\rightarrow$ `covariates` $\rightarrow$ `ensemble` $\rightarrow$ `reconciled`) with relative lift. |
+| `v_horizon_decay` | Step-by-step pooled WAPE, MAE, signed bias, empirical coverage, and interval width across forecast steps $h = 1 \dots H$. |
+| `v_bias_and_exceptions` | Series-level Trigg tracking signal, Syntetos–Boylan–Croston (SBC) class, and exception reason flags (`CHRONIC_OVER_FORECAST`, `WORSE_THAN_NAIVE`, etc.). |
+| `v_anomalies` | Out-of-Fold (OOF) residual outliers (`|residual_zscore| >= 2.5`) and prediction-interval breaches labeled `POSITIVE_SPIKE` or `NEGATIVE_DIP`. |
+| `v_feature_attributions` | Unified `UNNEST` view combining Tier-1 `fit_diagnostics.feature_attributions` and Tier-2 `forecast_predictions.explanations`. |
+| `v_executive_sop_summary` | Single-row-per-run Sales and Operations Planning (S&OP) scorecard uniting champion accuracy, FVA lift, total units, exceptions, and GPU waste counts. |
+
+---
+
 ## Modules in This Subpackage
 
-### 1. Schema, Views & Identity
-- **[`metadata.py`](./metadata.py):** Canonical registry of table, view, and column `OPTIONS(description='...')` metadata across all 4 source tables, 5 registry tables, and 11 analytical SQL views, exposing `column_description`, `object_description`, `metric_description`, `sql_escape_description`, and `sync_existing_descriptions` for zero-downtime upgrade backfill.
-- **[`ddl.py`](./ddl.py):** Pure SQL DDL generator for the four source tables (`source_series_iceberg`, `source_series_native`, `source_series_covariates_iceberg`, `source_series_covariates_native`) and five registry tables (`run_registry`, `run_jobs`, `forecast_metadata`, `forecast_predictions`, `backtest_oof`) with inline `OPTIONS(description=...)`, plus idempotent `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` migrations derived from `METRIC_NAMES` and `explanations JSON`.
-- **[`views.py`](./views.py):** Pure SQL definitions for the eleven self-documenting analytical SQL views created over the registry:
-  - `v_run_summary`: One row per run — the header's scaling knobs and `runtime_seconds`, a time ledger rolled up from the run's current `run_jobs` rows (`n_jobs`, `longest_job_seconds`, `jobs_seconds`, `jobs_span_seconds`, `overhead_seconds = span − longest`, `overhead_fraction`), and the Dataproc Serverless executor/DCU scalars plus raw `sizing` / `capacity` unpacked from the header's `job_telemetry`.
-  - `v_run_jobs`: Deduplicated per-family job execution trace — the current attempt per `(run_id, family)` with runtime, hardware, platform job id, `started_at` / `ended_at` bracket, the platform's own `provision_seconds` / `execute_seconds` split of it (Dataproc Serverless and Vertex `CustomJob` families), `failure_reason`, and the `device_verdict` / `capacity` unpacked from the job's telemetry.
-  - `v_model_leaderboard`: Per-run model roll-up over final rows (`fold_id IS NULL`) — `n_cells`, `no_artifact_rate`, `median_fit_seconds`, `mean_wape` / `mean_mae`, `mean_staleness_gap`, `refit_modes` — one row per `(run_id, model_type, ensemble_id)`.
-  - `v_model_leaderboard_comparable`: The same ranking held to one question — restricted to the holdout fold of `backtest_oof` and pooled (`SUM(|y_true − yhat|) / SUM(|y_true|)` as `pooled_wape`, plus `pooled_mae`) so the number is one WAPE of the whole panel, with `n_series` / `n_points` carried as the evidence the rows are comparable.
-  - `v_backtest_coverage`: The achieved-fold histogram per model — one row per `(run_id, model_type, ensemble_id, backtest_status, n_folds_achieved, backtest_refit)` with `n_series` and `series_share`.
-  - `v_fva_waterfall`: Ordered 6-stage Forecast Value Added (`FVA`) progression (`1_baseline_naive` $\rightarrow$ `2_statistical` $\rightarrow$ `3_univariate_ml_dl` $\rightarrow$ `4_covariate_ml_dl` $\rightarrow$ `5_ensemble` $\rightarrow$ `6_reconciled`) with `fva_wape_delta` and `fva_relative_lift_pct`.
-  - `v_horizon_decay`: Step-by-step accuracy (`pooled_wape`, `pooled_mae`), `signed_bias`, `empirical_coverage`, and `mean_interval_width` by `horizon_step` ($h = 1 \dots H$).
-  - `v_bias_and_exceptions`: Series-level Trigg `tracking_signal`, `sbc_class`, `is_exception`, and operational `exception_reason` flags (`OK`, `CHRONIC_OVER_FORECAST`, `CHRONIC_UNDER_FORECAST`, `WORSE_THAN_NAIVE`, `STALE_REFIT_DRIFT`, `CELL_FIT_ERROR`).
-  - `v_anomalies`: Out-of-fold (`backtest_oof`) residual outliers (`|residual_zscore| >= 2.5`) and prediction-interval breaches (`outside_interval = TRUE`) labeled `POSITIVE_SPIKE` or `NEGATIVE_DIP`.
-  - `v_feature_attributions`: Unified `UNNEST` view over Tier 1 (`fit_diagnostics.feature_attributions`) and Tier 2 (`forecast_predictions.explanations`) feature attributions (`mean_attribution`, `mean_abs_attribution`).
-  - `v_executive_sop_summary`: Single-row-per-run S&OP executive scorecard combining champion accuracy, `fva_relative_lift_pct`, `total_forecast_units`, `n_exception_series`, and `n_gpu_waste_jobs`.
-- **[`tables.py`](./tables.py):** Idempotent `ensure_tables(settings)` and `sync_existing_descriptions(settings)` helpers that create missing tables, apply additive column migrations, backfill missing or outdated table/column descriptions onto pre-existing registries, and refresh all eleven analytical SQL views.
-- **[`ids.py`](./ids.py):** Computes deterministic `<slug>-<12hex>` `run_id`s (`make_run_id`) from canonicalized `RunConfig` JSON, maintaining historical `run_id` stability via `_REMOVED_DEFAULTS` and `_DEFAULT_ELIDED`.
+### 1. Schema, Metadata, Views & Identity
 
-### 2. High-Throughput Writing & Lifecycle
-- **[`write_api.py`](./write_api.py):** Streams rows to BigQuery using the **BigQuery Storage Write API** (`append_rows` over dynamically generated Protobuf descriptors), supporting native `JSON` columns (`raw_config`, `run_telemetry`, `job_telemetry`, `best_params`, `quantiles`, `explanations`) without load-job quota limits.
-- **[`rows.py`](./rows.py) & [`params.py`](./params.py):** Pure row assemblers (`assemble_metadata_row`, `assemble_prediction_rows`, `assemble_oof_rows`, `assemble_run_row`, `assemble_job_row`) and JSON-safe parameter serializers.
-- **[`cells.py`](./cells.py) & [`harvest.py`](./harvest.py):** Coordinates streaming batches of `CellResult` objects into `forecast_metadata`, `forecast_predictions`, and `backtest_oof`, and tallies cell completion outcomes (`JobHarvest`).
-- **[`header.py`](./header.py), [`jobs.py`](./jobs.py) & [`lifecycle.py`](./lifecycle.py):** Context managers (`run_header`, `job_trace`) and append-only status transitions for `run_registry` and `run_jobs`.
-- **[`artifacts.py`](./artifacts.py):** Uploads pickled fitted models and ensemble artifacts to GCS (`gs://<warehouse>/artifacts/<project>/<registry_dataset>/<run_id>/...`) and builds BigQuery `ObjectRef` structs.
+These 12 modules define BigQuery Data Definition Language (DDL), table/view descriptions, canonical status sets, and deterministic hashes:
 
-### 3. Queries & Operator Maintenance
-- **[`reads.py`](./reads.py):** Read queries backing the SDK, ensembler, and run reviewer (`run_exists`, `read_run_config`, `read_progress`, `read_metric_aggregates`, `read_cell_metrics`, `read_feature_attributions`, `fetch_oof_and_forecasts`, `fetch_completed_cells`).
-- **[`ops.py`](./ops.py):** Implements the 8 operator maintenance verbs (exposed via `python -m scale_forecasting.registry.ops <verb>` and the `Registry` SDK class in [`sdk.py`](../sdk.py)):
-  - `init`: Ensure all registry tables and analyst views exist.
-  - `doctor`: Read-only health check reporting table row counts, runs stuck at `RUNNING`, and orphaned GCS/BQML artifacts.
-  - `close-runs`: Roll terminal `run_jobs` rows up against the run's planned DAG to close abandoned `RUNNING`/`STAGED` headers (`preview=True` by default).
-  - `drop-run`: Delete a run's GCS artifacts, BQML `sf_model_*` objects, and rows across all five registry tables (`preview=True` by default).
-  - `sweep-orphans`: Reclaim GCS artifact prefixes and BQML models whose `run_id` has no header in `run_registry`.
-  - `reap-clusters`: Delete leaked Vertex AI Ray clusters whose owning `run_id` is already terminal in `run_registry`.
-  - `snapshot`: Copy a run's rows across all five registry tables into a backup dataset.
-  - `export`: Export a run's forecasts and metadata to Parquet on GCS.
+| File | Role |
+| :--- | :--- |
+| [`__init__.py`](./__init__.py) | Public facade exporting registry tables, writers, readers, identity helpers, and maintenance ops. |
+| [`ddl.py`](./ddl.py) | Generates `CREATE TABLE` DDL for all **4 source tables** and **5 registry tables** plus additive `METRIC_NAMES` migrations. |
+| [`metadata.py`](./metadata.py) | Orchestrates table, view, and column `OPTIONS(description=...)` lookup and zero-downtime description backfill. |
+| [`descriptions_tables.py`](./descriptions_tables.py) | Canonical descriptions for all 4 source tables, 5 registry tables, and **21 metrics**. |
+| [`descriptions_views.py`](./descriptions_views.py) | Canonical object and column descriptions for all **11 analytical SQL views**. |
+| [`views.py`](./views.py) | Public registry and renderer combining core and diagnostic SQL views (`VIEW_NAMES`). |
+| [`views_core.py`](./views_core.py) | SQL view bodies for `v_run_summary`, `v_run_jobs`, `v_model_leaderboard`, `v_model_leaderboard_comparable`, and `v_backtest_coverage`. |
+| [`views_diagnostics.py`](./views_diagnostics.py) | SQL view bodies for `v_fva_waterfall`, `v_horizon_decay`, `v_bias_and_exceptions`, `v_anomalies`, `v_feature_attributions`, and `v_executive_sop_summary`. |
+| [`tables.py`](./tables.py) | Idempotent `ensure_tables()` and `sync_existing_descriptions()` reconciling tables, columns, descriptions, and views. |
+| [`ids.py`](./ids.py) | Computes deterministic `<slug>-<12hex>` `run_id`s (`make_run_id`) with backward-compatible default elision. |
+| [`spec_hash.py`](./spec_hash.py) | Layer-0 deterministic `model_spec_hash` digest enabling safe cross-run model borrowing. |
+| [`statuses.py`](./statuses.py) & [`time_parse.py`](./time_parse.py) | Layer-0 canonical run/job status sets and shared UTC timestamp parsing helpers. |
+
+### 2. High-Throughput Write Path & Lineage
+
+These 9 modules stream cell batches without load-job quota limits, track run/job lifecycles, and store model artifacts:
+
+| File | Role |
+| :--- | :--- |
+| [`write_api.py`](./write_api.py) | BigQuery Storage Write API client streaming dynamic Protobuf rows (including native `JSON` columns) with chunked retry. |
+| [`rows.py`](./rows.py) & [`params.py`](./params.py) | Pure `CellResult`-to-row assemblers and BigQuery parameterized query type binders. |
+| [`cells.py`](./cells.py) & [`harvest.py`](./harvest.py) | Bulk writers for `forecast_metadata`, `forecast_predictions`, and `backtest_oof`, plus empirical compute-harvest readers (`JobHarvest`). |
+| [`header.py`](./header.py), [`jobs.py`](./jobs.py) & [`lifecycle.py`](./lifecycle.py) | Append-only `run_registry` and `run_jobs` writers and context managers (`run_header`, `job_trace`). |
+| [`artifacts.py`](./artifacts.py) & [`borrowing.py`](./borrowing.py) | Uploads model artifacts to GCS (`ObjectRef`) and implements zero-second cross-run cell borrowing via `model_spec_hash`. |
+
+### 3. Read Path & Operator Maintenance
+
+These 12 modules back the Python SDK, run review, and the 8 operator verbs (`init`, `doctor`, `close-runs`, `drop-run`, `sweep-orphans`, `reap-clusters`, `snapshot`, `export`):
+
+| File | Role |
+| :--- | :--- |
+| [`reads.py`](./reads.py) | Backward-compatible facade combining all BigQuery registry read modules below. |
+| [`run_reads.py`](./run_reads.py) & [`metric_reads.py`](./metric_reads.py) | Readers for run headers, configs, recent runs, progress, leaderboards, metric aggregates, and tuned parameters. |
+| [`series_reads.py`](./series_reads.py) & [`diagnostic_view_reads.py`](./diagnostic_view_reads.py) | Readers for predictions, OOF folds, source covariates, attributions, and the 6 analytical/S&OP views. |
+| [`ops.py`](./ops.py) & [`ops_cli.py`](./ops_cli.py) | Operator maintenance facade and CLI entrypoint (`python -m scale_forecasting.registry.ops <verb>`). |
+| [`doctor.py`](./doctor.py) & [`close_runs.py`](./close_runs.py) | Registry initialization (`init`), read-only health audit (`doctor`), and preview-first Directed Acyclic Graph (DAG) header roll-up (`close-runs`). |
+| [`drop_run.py`](./drop_run.py), [`orphans.py`](./orphans.py) & [`backup.py`](./backup.py) | Scoped teardown (`drop-run`), orphaned GCS/BigQuery ML cleanup (`sweep-orphans`), BigQuery `CLONE` snapshots (`snapshot`), and Parquet export (`export`). |
 
 ---
 

@@ -2,15 +2,16 @@
 
 > **Glass-Box Auto-Forecaster Documentation Suite:** [**Main Guide & Architecture (`auto_forecaster.md`)**](./auto_forecaster.md) · [**29 Benchmarks & AlphaEvolve (`auto_forecaster_benchmarks.md`)**](./auto_forecaster_benchmarks.md) · [**7-Runtime Cloud Scale & AutoML (`auto_forecaster_cloud_scale.md`)**](./auto_forecaster_cloud_scale.md) · **AlphaEvolve Runtime Harness (`alphaevolve_runner.md`)**
 
-Out of the box, [`Forecaster.build_config()`](api/sdk.md) and [`Forecaster.auto()`](api/sdk.md) use a **pre-calibrated, zero-LLM pure-Python decision policy** ([`scale_forecasting.auto_policy`](api/auto.md)) that was evolved offline with **AlphaEvolve on Gemini Enterprise** across **20 synthetic ground-truth Data-Generating Processes (DGPs)** and **9 public open-data benchmarks**. For `95%+` of production forecasting workloads, `Forecaster.auto(..., autofocus=True)` delivers immediate, reproducible accuracy with **zero external LLM calls and zero special licensing**.
+Out of the box, [`Forecaster.build_config()`](api/sdk.md) and [`Forecaster.auto()`](api/sdk.md) run a **pre-calibrated, pure-Python decision policy** ([`scale_forecasting.auto_policy`](api/auto.md)). That policy was evolved offline with **AlphaEvolve on Gemini Enterprise** across **20 synthetic Data-Generating Processes (DGPs)** and **9 public open-data benchmarks**. For `95%+` of production forecasting workloads, `Forecaster.auto(..., autofocus=True)` gives you reproducible accuracy with **zero Large Language Model (LLM) calls and zero special licensing**.
 
-When your organization operates a proprietary dataset with domain-specific non-linearities, custom promotional decay curves, or specialized ensemble weighting structures that go beyond the pre-compiled rules in `auto_policy.py`, **`scale-forecasting` also ships an opt-in runtime evolutionary harness**: **[`Forecaster.evolve()`](api/sdk.md)** ([`scale_forecasting.evolve`](api/evolve.md)).
+When your dataset has domain-specific nonlinearities, unusual promotional decay curves, or bespoke ensemble weighting rules beyond `auto_policy.py`, **`scale-forecasting` also provides an opt-in runtime evolutionary harness**: **[`Forecaster.evolve()`](api/sdk.md)** ([`scale_forecasting.evolve`](api/evolve.md)).
 
-`Forecaster.evolve()` works in **two complementary modes**—either on top of `Forecaster.auto()` and `autofocus`, or **directly on top of any completed manual `Forecaster` run (`f.evolve()`) or pool of prior BigQuery runs (`from_run_ids=[...]`) without using `autofocus` or Auto-Forecaster exposure tiers**:
-1. **Mode 1 — Raw-Panel Evolution on Top of `Forecaster.auto()`:** Splits your panel into an **Inner Evolution Panel** and an **Unseen Held-Out Lockdown Fold**, runs `Forecaster.auto()` once on the inner panel to establish the baseline accuracy score and out-of-fold (`backtest_oof`) prediction bank, and **reuses ("borrows") finished `(ts_id, model_type)` cells** across candidate evaluations via `make_model_spec_hash`.
-2. **Mode 2 — Post-Run & Multi-Run Super-Ensembling (`f.evolve()`, `from_runs`, `from_run_ids` — Zero Base-Model Refitting):** Accepts an already-executed manual `Forecaster` instance (`f.evolve(target="ensemble")`) or a list of completed BigQuery `run_id`s (`Forecaster.evolve(from_run_ids=["run_a", "run_b"], target="ensemble")`). It pools all base models across those runs (disambiguating distinct HPO/feature fits as `<model_type>@<run_short_id>`), sets the baseline to beat as the **reigning #1 single model or built-in `ensemble_*` strategy** (`ensemble_inverse_error`, `ensemble_nnls`, `ensemble_champion`, `ensemble_horizon_specialist`), withholds the final OOF window as the **Gate 3 Held-Out Lockdown Fold**, evolves **per-series adaptive ensemble weights**, and materializes the blended forward forecast with empirical conformal intervals in `result.predictions_df`—in seconds, with **zero base-model refitting**.
-3. **Evolves Bounded `# EVOLVE-BLOCK` Python Code Across 5 Targets:** You choose whether to evolve causal domain covariates (`target="features"`), global or per-series adaptive out-of-fold ensemble blending logic (`target="ensemble"`), a custom `BaseModel` residual/state-space forecaster (`target="model"`), custom `AutoPolicyWeights` thresholds (`target="policy"`), or a custom positive semi-definite (PSD) multi-lens similarity kernel (`target="similarity_kernel"`).
-4. **Enforces an AST Security Sandbox, Temporal Lookahead Probe & 3-Gate Anti-Overfitting Ratchet:** Every mutated candidate is statically verified via Python's `ast` module, tested against a `+1e6` future-perturbation causality probe (`verify_no_future_leakage`), and required to pass **three sequential promotion gates**—including a **Held-Out Lockdown Fold that the evolutionary loop never sees**. If a candidate overfits the inner cross-validation folds, the ratchet rejects it automatically and retains the reigning baseline (`promoted=False`).
+`Forecaster.evolve()` works in **two complementary modes**—either on top of `Forecaster.auto()`, or directly on top of any completed manual `Forecaster` run (`f.evolve()`) or pool of prior BigQuery runs (`from_run_ids=[...]`) with zero `autofocus` or exposure tiers required:
+
+1. **Mode 1 — Raw-Panel Evolution on Top of `Forecaster.auto()`:** Splits your panel into an **Inner Evolution Panel** and an **Unseen Held-Out Lockdown Fold**. It runs `Forecaster.auto()` once on the inner panel to establish the baseline score and Out-of-Fold (`backtest_oof`) prediction bank, then **borrows finished `(ts_id, model_type)` cells** across candidates via `make_model_spec_hash`.
+2. **Mode 2 — Post-Run & Multi-Run Super-Ensembling (`f.evolve()`, `from_runs`, `from_run_ids` — Zero Base-Model Refitting):** Accepts an already-completed manual `Forecaster` instance (`f.evolve(target="ensemble")`) or a list of BigQuery `run_id`s (`Forecaster.evolve(from_run_ids=["run_a", "run_b"], target="ensemble")`). It pools all base models across those runs (disambiguating distinct Hyperparameter Optimization (HPO) or feature fits as `<model_type>@<run_short_id>`), sets the baseline to the reigning `#1` single model or built-in `ensemble_*` strategy, withholds the final Out-of-Fold (OOF) window as the **Gate 3 Held-Out Lockdown Fold**, and evolves **per-series adaptive weights**—materializing `result.predictions_df` with conformal intervals in seconds.
+3. **Evolves Bounded `# EVOLVE-BLOCK` Python Code Across 5 Targets:** Choose whether to evolve causal domain covariates (`target="features"`), global or per-series adaptive OOF ensemble weights (`target="ensemble"`), a custom `BaseModel` plugin (`target="model"`), custom `AutoPolicyWeights` thresholds (`target="policy"`), or a custom Positive Semi-Definite (PSD) multi-lens similarity kernel (`target="similarity_kernel"`).
+4. **Enforces an Abstract Syntax Tree (AST) Security Sandbox, Temporal Lookahead Probe & 3-Gate Anti-Overfitting Ratchet:** Every mutated candidate is statically verified via Python's `ast` module, tested against a `+1e6` future-perturbation causality probe (`verify_no_future_leakage`), and required to clear **three sequential promotion gates**—including a **Held-Out Lockdown Fold the evolutionary loop never sees**. If a candidate overfits the inner Cross-Validation (CV) folds, the ratchet rejects it and retains the reigning baseline (`promoted=False`).
 
 ---
 
@@ -19,25 +20,25 @@ When your organization operates a proprietary dataset with domain-specific non-l
 > [!IMPORTANT]
 > **Gemini Enterprise Licensing Requirement for Default `backend="alphaevolve"` — and Built-In Alternatives**
 >
-> `scale-forecasting` separates **pre-compiled policy execution** from **live runtime code evolution** so every user has a clear path regardless of Google Cloud licensing tier:
+> `scale-forecasting` separates **pre-compiled policy execution** from **live runtime code evolution** so every team has a clear path regardless of Google Cloud licensing tier:
 >
-> 1. **Zero-License Default (`Forecaster.build_config()` & `Forecaster.auto()`):** Runs the pre-evolved pure-Python decision rules in [`auto_policy.py`](api/auto.md). Requires **zero LLM APIs, zero Gemini Enterprise license, and zero extra cloud permissions**.
+> 1. **Zero-License Default (`Forecaster.build_config()` & `Forecaster.auto()`):** Runs the pre-evolved pure-Python decision rules in [`auto_policy.py`](api/auto.md). Requires **zero Large Language Model (LLM) APIs, zero Gemini Enterprise license, and zero extra cloud permissions**.
 > 2. **Primary Runtime Evolution Backend (`Forecaster.evolve(..., backend="alphaevolve")` — Default in `evolve`):** Connects to the managed **Gemini Enterprise Discovery Engine AlphaEvolve API** (`https://discoveryengine.googleapis.com/v1alpha/projects/{project_id}/locations/{location}/alphaEvolveExperiments`). **This backend requires a Google Cloud organization with Gemini Enterprise licensing and AlphaEvolve entitlement**, plus `enable_alphaevolve = true` in Terraform (`discoveryengine.googleapis.com` enabled and `roles/discoveryengine.admin` bound to `scale-forecasting-runner`). Before running any backtests, `probe_alphaevolve_access()` performs a fast pre-flight check and raises an actionable `ConfigError` if the API or entitlement is not active.
-> 3. **Backup Runtime Evolution Backend (`Forecaster.evolve(..., backend="vertex_gemini")` — Standard Vertex AI):** For Google Cloud projects **without** Gemini Enterprise licensing, pass `backend="vertex_gemini"`. It uses standard **Vertex AI Gemini** (`aiplatform.googleapis.com`, default model `"gemini-3.8-flash"`, customizable via `model_name="..."`) together with an in-process MAP-Elites / island population buffer to mutate `# EVOLVE-BLOCK` candidates from walk-forward diagnostic feedback (`fva_pct`, `dm_pvalue`, `worst_decile_fva_pct`, `horizon_decay`).
+> 3. **Backup Runtime Evolution Backend (`Forecaster.evolve(..., backend="vertex_gemini")` — Standard Vertex AI):** For Google Cloud projects **without** Gemini Enterprise licensing, pass `backend="vertex_gemini"`. It uses standard **Vertex AI Gemini** (`aiplatform.googleapis.com`, default model `"gemini-3.8-flash"`, customizable via `model_name="..."`) together with an in-process MAP-Elites island buffer to mutate `# EVOLVE-BLOCK` candidates from walk-forward diagnostic feedback (Forecast Value Added (`fva_pct`), Diebold–Mariano `dm_pvalue`, `worst_decile_fva_pct`, and `horizon_decay`).
 >
-> **Identical Safety & Anti-Overfitting Guarantees Across Both Backends:** Whether candidate programs are proposed by managed Discovery Engine AlphaEvolve (`backend="alphaevolve"`) or the standard Vertex AI Gemini backup mutator (`backend="vertex_gemini"`), **100% of candidates pass through the exact same AST security sandbox, `+1e6` temporal lookahead probe, and 3-Gate Anti-Overfitting Ratchet.**
+> **Identical Safety & Anti-Overfitting Guarantees Across Both Backends:** Whether candidate programs are proposed by managed Discovery Engine AlphaEvolve (`backend="alphaevolve"`) or standard Vertex AI Gemini (`backend="vertex_gemini"`), every candidate passes through the same Abstract Syntax Tree (AST) security sandbox, `+1e6` temporal lookahead probe, and 3-Gate Anti-Overfitting Ratchet.
 
 ### Table 1 — Built-In Auto-Forecaster vs. Opt-In Runtime Evolution Backends
 
-*How to read this table:* Compare the built-in zero-LLM `Forecaster.auto()` controller against the three `Forecaster.evolve()` backends (`"alphaevolve"`, `"vertex_gemini"`, and `"mock"`).
+The table below compares the zero-LLM built-in `Forecaster.auto()` controller against all three `Forecaster.evolve()` backends (`"alphaevolve"`, `"vertex_gemini"`, and `"mock"`):
 
 | Dimension | Built-In Auto-Forecaster (`Forecaster.auto()`) | Primary Evolution Backend (`backend="alphaevolve"`, Default) | Backup Evolution Backend (`backend="vertex_gemini"`, Non-Default) | Offline Test Backend (`backend="mock"`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **When to Use It** | Everyday production forecasting and multi-branch `autofocus` tournaments (`95%+` of workloads). | Discovering custom domain features, ensemble rules, models, policy weights, or similarity kernels with managed multi-island evolution. | Running runtime `# EVOLVE-BLOCK` evolution on standard GCP projects without Gemini Enterprise AlphaEvolve entitlement. | Unit tests, CI pipelines, and `--dry-run` verification in `<2s` with zero network calls. |
 | **Licensing & Entitlement Required** | **None** *(100% pure Python shipped in `auto_policy.py`)* | **Gemini Enterprise license + AlphaEvolve entitlement** on the GCP organization/project | **Standard Google Cloud project** with Vertex AI API enabled *(no Gemini Enterprise license required)* | **None** *(100% offline deterministic mutations)* |
 | **Google Cloud API Endpoint** | None *(or chosen compute runtime for jobs)* | `discoveryengine.googleapis.com/v1alpha` (`alphaEvolveExperiments` `:acquirePrograms` & `:submitProgramsEvaluations`, default `model_name="gemini-3.8-flash"`) | `aiplatform.googleapis.com` (`google.genai.Client(vertexai=True)`, default `model_name="gemini-3.8-flash"`) | None |
-| **Terraform Variable** | Default (`enable_alphaevolve = false`) | Set **`enable_alphaevolve = true`** *(enables `discoveryengine.googleapis.com` + `roles/discoveryengine.admin` on runner SA)* | Default (`enable_alphaevolve = false`; uses standard `aiplatform.googleapis.com` already enabled by default) | None |
-| **Evolutionary Search Architecture** | Pre-calibrated 4-tier compiler + 3-branch `autofocus` DAG (`2A`, `2B`, `2C` $\rightarrow$ `3`) | **Managed Multi-Island Service:** Server-side MAP-Elites islands, crossover, and lineage managed by Discovery Engine | **Local In-Process Island Buffer:** Single-process island population mutating parent code from structured CV diagnostic prompts | Deterministic candidate generator per target |
+| **Terraform Variable** | Default (`enable_alphaevolve = false`) | Set **`enable_alphaevolve = true`** *(enables `discoveryengine.googleapis.com` + `roles/discoveryengine.admin` on the runner service account)* | Default (`enable_alphaevolve = false`; uses standard `aiplatform.googleapis.com` already enabled by default) | None |
+| **Evolutionary Search Architecture** | Pre-calibrated 4-tier compiler + 3-branch `autofocus` Directed Acyclic Graph (DAG) (`2A`, `2B`, `2C` $\rightarrow$ `3`) | **Managed Multi-Island Service:** Server-side MAP-Elites islands, crossover, and lineage managed by Discovery Engine | **Local In-Process Island Buffer:** Single-process island population mutating parent code from structured CV diagnostic prompts | Deterministic candidate generator per target |
 | **AST Security Sandbox & Lookahead Probe** | Native codebase invariants | **Enforced** (`validate_candidate_ast` + `verify_no_future_leakage` `+1e6` future shock) | **Enforced** *(identical AST sandbox + `+1e6` future-shock causality test)* | **Enforced** *(identical AST sandbox + causality test)* |
 | **3-Gate Anti-Overfitting Ratchet** | Champion Ratchet + 4-Anchor Baseline Ladder | **Enforced** (Gate 1 Inner CV Lift $\rightarrow$ Gate 2 Diebold–Mariano $p_{\text{DM}}$ & Tail Floor $\rightarrow$ Gate 3 Unseen Lockdown Fold) | **Enforced** *(identical 3-Gate Ratchet + Lockdown Fold)* | **Enforced** *(identical 3-Gate Ratchet + Lockdown Fold)* |
 
@@ -45,39 +46,49 @@ When your organization operates a proprietary dataset with domain-specific non-l
 
 ## 2. End-to-End Architecture: Building on `Forecaster.auto()`, Manual `Forecaster` Runs & Multi-Run Pools
 
+The diagram below traces how both raw-panel runs (Mode A) and completed-run pools (Mode B) isolate a Held-Out Lockdown Fold, mutate bounded `# EVOLVE-BLOCK` code inside the sandbox, and promote a candidate only when all three anti-overfitting gates pass:
+
 ```mermaid
-flowchart TB
-    subgraph Split["1. Strict Temporal Split & Baseline Champion"]
-        Raw["Mode A: Raw Panel (DataFrame or BigQuery Table)<br/>OR Mode B: Completed Run(s) (f.evolve / from_runs / from_run_ids)"]
-        Inner["Inner Evolution Panel / Inner OOF Window<br/>t = 1 ... T - H_lockdown (Visible to Evolution Loop)"]
-        Lock["Held-Out Lockdown Fold / Final OOF Window<br/>Last H_lockdown Steps (NEVER Visible During Evolution)"]
-        Auto["Mode A: Forecaster.auto(inner_panel) + make_model_spec_hash Borrowing<br/>Mode B: verify_oof_pool_compatibility (Pools OOF & Predictions Across Runs,<br/>Disambiguates {model}@{run_short_id}, Sets Reigning #1 Model or ensemble_* Baseline)"]
+flowchart TD
+    subgraph Split["1. Strict Temporal Split & Baseline"]
+        Raw["Mode A: Raw Panel (DataFrame / BQ)<br/>OR Mode B: Completed Runs<br/>(f.evolve / from_run_ids)"]
+        Inner["Inner Evolution Panel / OOF<br/>t = 1 ... T - H_lockdown<br/>(Visible to Evolution Loop)"]
+        Lock["Held-Out Lockdown Fold<br/>Last H_lockdown Steps<br/>(NEVER Visible During Evolution)"]
+        Auto["Baseline & Cell Borrowing<br/>Mode A: Forecaster.auto()<br/>Mode B: verify_oof_pool_compatibility"]
         Raw --> Inner & Lock
         Inner --> Auto
     end
 
-    subgraph Loop["2. Dual-Backend Evolutionary Loop & Pre-Gate Sandbox"]
-        Target["5 Evolvable Targets (EVOLVE_TARGETS)<br/>'features' · 'ensemble' · 'model' · 'policy' · 'similarity_kernel'"]
-        Primary["Primary Default: backend='alphaevolve'<br/>Gemini Enterprise Discovery Engine (v1alpha)"]
-        Backup["Non-Default Backup: backend='vertex_gemini'<br/>Standard Vertex AI Gemini + In-Process MAP-Elites Islands"]
-        AST["Pre-Gate 0A & 0B: AST Security Sandbox + +1e6 Lookahead Probe<br/>validate_candidate_ast · verify_no_future_leakage"]
-        Target --> Primary & Backup --> AST
+    subgraph Loop["2. Dual-Backend Loop & Pre-Gates"]
+        Target["5 Evolvable Targets<br/>features · ensemble · model<br/>policy · similarity_kernel"]
+        Backends["Dual Mutator Backends<br/>Default: backend='alphaevolve' (Discovery Engine)<br/>Backup: backend='vertex_gemini' (Vertex AI)"]
+        AST["Pre-Gates 0A & 0B<br/>AST Sandbox + +1e6 Lookahead Probe<br/>validate_candidate_ast"]
+        Target --> Backends --> AST
     end
 
-    subgraph Ratchet["3. The 3-Gate Anti-Overfitting Trust Ratchet"]
-        G1["Gate 1: Inner Walk-Forward CV Lift<br/>inner_cv_score < baseline_score (Beats Reigning #1 Model / ensemble_*)"]
-        G2["Gate 2: Statistical Significance & Tail-Risk Guard<br/>Diebold-Mariano p_DM <= alpha (0.10) AND worst_decile_fva_pct >= -2.0%"]
-        G3["Gate 3: Unseen Held-Out Lockdown Fold Verification<br/>Evaluates top inner survivor ONCE on Lockdown Fold"]
-        Promote["Promoted Champion (promoted = True)<br/>Materializes result.predictions_df + Exports Python Module / Airflow DAG"]
-        Fallback["Ratchet Fallback (promoted = False)<br/>Retains Reigning Champion + logs rejection_reason"]
+    subgraph Ratchet["3. 3-Gate Anti-Overfitting Ratchet"]
+        G1["Gate 1: Inner CV Lift<br/>inner_cv_score < baseline_score"]
+        G2["Gate 2: Significance & Tail Guard<br/>Diebold-Mariano p_DM <= 0.10<br/>worst_decile_fva_pct >= -2.0%"]
+        G3["Gate 3: Unseen Lockdown Fold<br/>Evaluate #1 survivor ONCE"]
+        Promote["Promoted Champion (promoted=True)<br/>Materialize predictions_df<br/>+ Export Module / Airflow DAG"]
+        Fallback["Ratchet Fallback (promoted=False)<br/>Retain Reigning Champion<br/>+ Log rejection_reason"]
         G1 & G2 --> G3
-        G3 -->|"Passes all 3 gates"| Promote
-        G1 & G2 & G3 -->|"Fails any gate"| Fallback
+        G3 -->|"Passes all 3"| Promote
+        G3 -->|"Fails Gate 3"| Fallback
     end
 
     Auto --> G1
     AST --> G1 & G2
     Lock --> G3
+
+    classDef config fill:#FEF7E0,stroke:#F9AB00,stroke-width:2px,color:#7A5A00
+    classDef route fill:#FCE8E6,stroke:#EA4335,stroke-width:2px,color:#A50E0E
+    classDef compute fill:#E6F4EA,stroke:#34A853,stroke-width:2px,color:#0D652D
+    classDef data fill:#E8F0FE,stroke:#4285F4,stroke-width:2px,color:#174EA6
+    class Raw,Inner,Lock,Target config
+    class Backends,AST route
+    class Auto,G1,G2,G3 compute
+    class Promote,Fallback data
 ```
 
 ### 2.1. Mode A — Evolving From Raw Data on Top of `Forecaster.auto()`
@@ -85,18 +96,18 @@ flowchart TB
 Rather than evolving a forecasting pipeline from a blank slate, `Forecaster.evolve(data, ...)` treats [`Forecaster.auto()`](./auto_forecaster.md) as **Stage 0 of the evolutionary tournament**:
 
 1. **Temporal Lockdown Partitioning (`Inner Evolution Panel` vs. `Held-Out Lockdown Fold`):**
-   Before profiling or fitting any model, `run_evolution()` reserves the final `horizon` timestamps (`t > T - H_lockdown`) of every series as a **Held-Out Lockdown Fold**. The evolutionary loop (`acquire_programs` $\rightarrow$ evaluate $\rightarrow$ `submit_evaluations`) only ever sees the **Inner Evolution Panel** (`t <= T - H_lockdown`).
+   Before profiling or fitting any model, `run_evolution()` reserves the final `horizon` timestamps (`t > T - H_lockdown`) of every series as a **Held-Out Lockdown Fold**. The evolutionary loop only ever sees the **Inner Evolution Panel** (`t <= T - H_lockdown`).
 2. **Baseline Establishment & `model_spec_hash` Cell Borrowing (`reuse_prior_runs=True`):**
-   `Forecaster.evolve()` executes `Forecaster.auto()` on the Inner Evolution Panel once to compute:
-   - The **`PanelAutoProfile`** (scale regime, SBC demand regime, seasonality, structural breaks, covariate structure, similarity clusters, hierarchy tree).
-   - The **Baseline Champion Score (`baseline_score`)**—set to the best model or built-in `ensemble_*` strategy on the inner walk-forward cross-validation folds.
-   - The **Cached Out-of-Fold (`backtest_oof`) Prediction Bank**, allowing `"ensemble"` and `"policy"` mutations to evaluate in milliseconds and `"features"` / `"model"` mutations to borrow unchanged `(ts_id, model_type)` cells without re-training the entire model portfolio.
+   `Forecaster.evolve()` runs `Forecaster.auto()` once on the Inner Evolution Panel to compute:
+   - The **`PanelAutoProfile`** (scale regime, Syntetos–Boylan Classification (SBC) demand regime, seasonality, structural breaks, covariates, similarity clusters, and hierarchy tree).
+   - The **Baseline Champion Score (`baseline_score`)**—set to the best model or built-in `ensemble_*` strategy on the inner walk-forward Cross-Validation (CV) folds.
+   - The **Cached Out-of-Fold (`backtest_oof`) Prediction Bank**, letting `"ensemble"` and `"policy"` mutations evaluate in milliseconds while `"features"` and `"model"` mutations borrow unchanged `(ts_id, model_type)` cells without re-training the whole portfolio.
 3. **Structured Diagnostic Feedback to the Mutator:**
    After each candidate evaluation on the inner panel, the harness returns rich econometric telemetry—not just a single scalar loss—including **Forecast Value Added (`fva_pct`)**, **Harvey–Leybourne–Newbold modified Diebold–Mariano $p$-value (`dm_pvalue`)**, **worst-decile series FVA (`worst_decile_fva_pct`)**, and **lead-time horizon decay ratios**, guiding the next generation of `# EVOLVE-BLOCK` mutations.
 
 ### 2.2. How `make_model_spec_hash` Governs Cell Borrowing Across `backtest`, `hpo` & `ensemble`
 
-When `autofocus=True` or `Forecaster.evolve()` evaluates multiple passes or runs with `reuse_prior_runs=True`, [`make_model_spec_hash(model_name, cfg)`](api/config.md) computes a 16-hex content digest of each model variant's **statistical specification**. Understanding what is **excluded** vs. **included** in `make_model_spec_hash` explains exactly when cells are borrowed at zero compute cost vs. re-fitted:
+When `autofocus=True` or `Forecaster.evolve()` runs with `reuse_prior_runs=True`, [`make_model_spec_hash(model_name, cfg)`](api/config.md) computes a 16-hex content digest of each model variant's **statistical specification**. The table below explains which `RunConfig` blocks allow zero-cost cell borrowing and which trigger a fresh fit:
 
 | `RunConfig` Block / Field | In `make_model_spec_hash`? | How Cell Borrowing Interacts With It |
 | :--- | :---: | :--- |
@@ -104,30 +115,34 @@ When `autofocus=True` or `Forecaster.evolve()` evaluates multiple passes or runs
 | **`compute` (`runtime`, `machine_type`, `workers`, `use_gpu`) & `run_name`** | **Excluded** | **100% Borrowed (`0` refits):** A `lightgbm` or `chronos2@global` cell fitted on Dataproc Serverless Spark or Vertex GPU shares the exact same `model_spec_hash` regardless of cluster sizing or `run_name`. |
 | **Sibling `models` & Variant Tag Spelling (`@univariate`)** | **Excluded** | **100% Borrowed (`0` refits):** Adding new models in Pass 2/3 never invalidates Pass 1 models. Moreover, `lightgbm` in a univariate run and `lightgbm@univariate` in a covariate run hash to the **exact same 16-hex digest**. |
 | **Irrelevant `features` Flags per Model (`holidays`, `fourier`, `level_shift`, `trading_days`)** | **Masked by model capability** | **Borrowed for unaffected models:** Turning on `fourier=True`, `level_shift=True`, or `exog_lags` re-keys covariate-consuming models (`lightgbm`, `sarimax`), while pure univariate baselines (`naive_seasonal`, `theta`) keep their original hash and are borrowed unchanged. |
-| **`hpo` (`enabled`, `n_trials`, `granularity`, `search_space`)** | **Included** | **Re-fitted in `autofocus` · Pooled in `from_run_ids`:** Changing `hpo` changes a model's tuned hyperparameters, so `make_model_spec_hash` intentionally produces a new digest during `autofocus`. However, **Post-Run Pool Evolution (`from_run_ids` / `from_runs`)** lets you pool an untuned Run A and an HPO-tuned Run B together—disambiguating them as `<model>@<run_short_id>` so `target="ensemble"` blends both without re-fitting either! |
-| **`backtest` (`scheme`, `n_folds`, `horizon`, `step`, `min_train`, `embargo`) & `output`** | **Included** | **Re-fitted when fold geometry changes · Intersected in `from_run_ids`:** Changing `n_folds` or `horizon` alters the out-of-fold evaluation grid. When pooling completed runs via `from_run_ids`, `verify_oof_pool_compatibility()` automatically intersects onto the common `(ts_id, ds)` OOF timestamps and `(ts_id, forecast_date)` horizon dates. |
+| **`hpo` (`enabled`, `n_trials`, `granularity`, `search_space`)** | **Included** | **Re-fitted in `autofocus` · Pooled in `from_run_ids`:** Changing Hyperparameter Optimization (HPO) alters a model's tuned hyperparameters, so `make_model_spec_hash` intentionally produces a new digest during `autofocus`. However, **Post-Run Pool Evolution (`from_run_ids` / `from_runs`)** lets you pool an untuned Run A and an HPO-tuned Run B together—disambiguating them as `<model>@<run_short_id>` so `target="ensemble"` blends both without re-fitting either. |
+| **`backtest` (`scheme`, `n_folds`, `horizon`, `step`, `min_train`, `embargo`) & `output`** | **Included** | **Re-fitted when fold geometry changes · Intersected in `from_run_ids`:** Changing `n_folds` or `horizon` alters the Out-of-Fold (OOF) evaluation grid. When pooling completed runs via `from_run_ids`, `verify_oof_pool_compatibility()` automatically intersects onto the common `(ts_id, ds)` OOF timestamps and `(ts_id, forecast_date)` horizon dates. |
 
 ### 2.3. Mode B — Post-Run & Multi-Run Super-Ensembling (`f.evolve()`, `from_runs`, `from_run_ids` — Without `autofocus` or Tiers)
 
-You do **not** need to use `Forecaster.auto()`, `autofocus`, or the 4 astronomy exposure tiers to use `scale_forecasting.evolve`. Suppose you have already executed one or more standard, hand-crafted `RunConfig` jobs—for example:
-- **Single Completed Run (`f.evolve(target="ensemble")`):** You ran a manual configuration (`f = Forecaster.from_run_id("w1a-spark-srv-n10-e839bf6f74ef")` or `f = Forecaster.from_file("configs/ensemble_demo.json").run()`) and want to see if an evolved per-series adaptive ensemble can beat both the best single model (`holtwinters`, `lightgbm`) and the built-in `ensemble_*` strategies (`ensemble_inverse_error`, `ensemble_nnls`, `ensemble_champion`).
-- **Multi-Run Cross-Engine Pool (`Forecaster.evolve(from_run_ids=[...], target="ensemble")`):** You ran statistical and tree models on **Dataproc Serverless Spark** (`run_id_1`), deep-learning models on **GKE Indexed Jobs** or **Vertex AI `L4` GPUs** (`run_id_2`), and SQL foundation models on **BigQuery ML** (`run_id_3`)—potentially with different HPO budgets or feature sets—and want to evolve a **super-ensemble across all runs** with zero additional model training.
+You do **not** need `Forecaster.auto()`, `autofocus`, or exposure tiers to use `scale_forecasting.evolve`. If you already ran one or more manual `RunConfig` jobs, you can evolve a stronger ensemble straight from their persisted outputs:
+
+- **Single Completed Run (`f.evolve(target="ensemble")`):** Hydrate a completed run (`f = Forecaster.from_run_id(...)` or `f = Forecaster.from_file("configs/ensemble_demo.json").run()`) and test whether evolved per-series weights beat both the top single model and the built-in `ensemble_*` strategies.
+- **Multi-Run Cross-Engine Pool (`Forecaster.evolve(from_run_ids=[...], target="ensemble")`):** Combine statistical and tree runs from **Dataproc Serverless Spark** (`run_id_1`), neural runs from **Google Kubernetes Engine (GKE)** or **Vertex AI `L4` GPUs** (`run_id_2`), and SQL foundation runs from **BigQuery ML** (`run_id_3`) into a single super-ensemble with zero model refitting.
 
 When you call `f.evolve(target="ensemble")` or `Forecaster.evolve(from_run_ids=[...], target="ensemble")`:
+
 1. **Cross-Run Compatibility & Model Disambiguation (`verify_oof_pool_compatibility`):**
-   Hydrates each run's `oof_df` (`backtest_oof`) and `predictions_df` (`forecast_predictions`), verifies overlapping `(ts_id, ds)` out-of-fold timestamps and `(ts_id, forecast_date)` horizon grids (raising `ConfigError` if the panels are disjoint), and aligns them to the shared intersection. If two runs both fitted `lightgbm` or `theta` with different HPO or feature settings, their distinct OOF trajectories are preserved side by side as `<model_type>@<run_short_id>` (while bit-for-bit identical duplicates are deduplicated).
+   Hydrates each run's `oof_df` (`backtest_oof`) and `predictions_df` (`forecast_predictions`), verifies overlapping `(ts_id, ds)` OOF timestamps and `(ts_id, forecast_date)` horizon grids (raising `ConfigError` if panels are disjoint), and aligns them onto the shared intersection. Distinct fits of the same model across runs stay separate as `<model_type>@<run_short_id>`, while identical duplicates are deduplicated.
 2. **Reigning Champion Baseline (`reigning_champion_model`):**
-   Evaluates every pooled base model **and** every existing `ensemble_*` strategy (`ensemble_inverse_error`, `ensemble_nnls`, `ensemble_ridge`, `ensemble_champion`, `ensemble_horizon_specialist`, `ensemble_mean`) already present in the runs. The #1 lowest-error model or built-in ensemble becomes `baseline_score` (recorded in `result.diagnostics["reigning_champion_model"]`), so a candidate is only promoted if it beats the best existing single model **and** built-in ensemble!
+   Evaluates every pooled base model **and** every existing `ensemble_*` strategy already present in the runs. The lowest-error model or built-in ensemble becomes `baseline_score` (`result.diagnostics["reigning_champion_model"]`), so a candidate is only promoted if it beats both the best single model and the best built-in ensemble.
 3. **Temporal OOF Lockdown Split (Zero Base-Model Refitting):**
-   Splits the aligned `oof_df` temporally per series: earlier out-of-fold timestamps form the **Inner Evolution OOF Panel** (passed to `compute_evolved_weights` and scored in Gates 1 & 2), while the final out-of-fold window (`last H_lockdown steps` per series) is strictly withheld as the **Gate 3 Held-Out Lockdown Fold**.
+   Splits the aligned `oof_df` temporally per series: earlier OOF timestamps form the **Inner Evolution OOF Panel** (scored in Gates 1 and 2), while the final OOF window (`last H_lockdown steps`) is strictly withheld as the **Gate 3 Held-Out Lockdown Fold**.
 4. **Per-Series Adaptive Weights & Materialized `result.predictions_df`:**
-   `compute_evolved_weights(oof_df, profile)` can return either global weights (`dict[str, float]`) or **per-series adaptive weights** (`dict[str, dict[str, float]]` or a `DataFrame` with `["ts_id", "model_type", "weight"]` combining temperature-scaled per-series inverse-error with empirical-Bayes shrinkage toward the global pool winner). When promoted, the harness applies the winning weights to the pooled forward forecasts and calibrates empirical conformal prediction intervals (`yhat`, `yhat_lower`, `yhat_upper`) in **`result.predictions_df`**.
+   `compute_evolved_weights(oof_df, profile)` returns either global weights (`dict[str, float]`) or **per-series adaptive weights** (`dict[str, dict[str, float]]` or a `DataFrame` with `["ts_id", "model_type", "weight"]`). When promoted, the harness applies the winning weights to the pooled forward forecasts and calibrates empirical conformal prediction intervals (`yhat`, `yhat_lower`, `yhat_upper`) in **`result.predictions_df`**.
 
 ---
 
 ## 3. The 5 Evolvable `# EVOLVE-BLOCK` Targets (`EVOLVE_TARGETS`)
 
-Every evolutionary run targets one of five modular Python contracts defined in [`scale_forecasting.evolve.targets`](api/evolve.md). Only the code between `# EVOLVE-BLOCK-START` and `# EVOLVE-BLOCK-END` is mutated; the outer function signature, type contract, and backtest harness remain immutable:
+Every evolutionary run targets one of five modular Python contracts defined in [`scale_forecasting.evolve.targets`](api/evolve.md). Only code inside `# EVOLVE-BLOCK-START` ... `# EVOLVE-BLOCK-END` is mutated; the outer function signature, type contract, and backtest harness remain immutable.
+
+The table below summarizes all five targets and when to reach for each one:
 
 | Target (`target=...`) | Function / Class Evolved | How It Plugs Into `Forecaster.auto()` | Best Used When |
 | :--- | :--- | :--- | :--- |
@@ -164,19 +179,19 @@ def synthesize_evolved_features(
 
 ## 4. AST Security Sandbox, Temporal Causality Probe & 3-Gate Anti-Overfitting Ratchet
 
-LLM-generated feature and model code faces two classic failure modes in time-series forecasting: **silent future lookahead leakage** (accidentally using `df["y"].mean()`, `shift(-1)`, or centered rolling windows that peek into the test horizon) and **validation fold overfitting** (memorizing noise in the inner cross-validation split when searching across many candidate mutations).
+Generated feature and model code faces two classic failure modes in time-series forecasting: **silent future lookahead leakage** (such as `df["y"].mean()`, `shift(-1)`, or centered rolling windows peeking into the test horizon) and **validation fold overfitting** (memorizing noise across many candidate mutations).
 
-`scale_forecasting.evolve` eliminates both failure modes mechanically before any candidate can be promoted (`promoted = True`):
+`scale_forecasting.evolve` blocks both mechanically before any candidate can reach `promoted = True`.
 
 ### Table 2 — The 5 Sequential Verification & Anti-Overfitting Gates
 
-*How to read this table:* Every candidate program must clear **Pre-Gates 0A & 0B** and **Gates 1, 2 & 3** in order. Failing any gate immediately rejects the candidate and records the exact failure stage in `EvolveResult.rejection_reason`.
+Every candidate program must clear **Pre-Gates 0A & 0B** (Abstract Syntax Tree (AST) security and causality) followed by **Gates 1, 2 & 3** in order; failing any gate immediately rejects the candidate and records the reason in `EvolveResult.rejection_reason`:
 
 | Gate | Module & Function | Exact Mathematical / Static Check Enforced | What Failure Mode It Prevents |
 | :--- | :--- | :--- | :--- |
-| **Pre-Gate 0A: AST Security Sandbox** | [`sandbox.validate_candidate_ast`](api/evolve.md) | Parses candidate source into an Python AST and rejects prohibited imports (`os`, `sys`, `subprocess`, `socket`, `urllib`, `http`, `pathlib`, `shutil`, `ctypes`, `pickle`, `builtins`, `importlib`), dunder attribute access, and dangerous calls (`eval`, `exec`, `open`, `compile`, `__import__`, `getattr`, `setattr`, `globals`, `locals`). Enforces a strict execution wall-clock timeout. | Arbitrary file I/O, network exfiltration, environment mutation, or infinite loops in LLM-generated code. |
-| **Pre-Gate 0B: Temporal Lookahead Probe** | [`sandbox.verify_no_future_leakage`](api/evolve.md) | Clones the panel, adds a massive sentinel shock to the final `horizon` rows of each series (`y[T-H:] += 1e6`), re-executes the candidate, and asserts that all engineered features/predictions on historical timestamps `t <= T - H` match the unperturbed run bit-for-bit (`np.allclose(..., atol=1e-12)`). | Future target leakage (`shift(-1)`, ` center=True` rolling windows, full-series `mean`/`std` normalization, or ungrouped cross-time aggregations). |
-| **Gate 1: Inner Walk-Forward CV Lift** | [`evaluator.evaluate_candidate`](api/evolve.md) | Evaluates the candidate on the **Inner Evolution Panel** (`t <= T - H_lockdown`) using expanding walk-forward cross-validation folds and requires strict improvement over the `Forecaster.auto()` baseline (`inner_cv_score < baseline_score`, i.e., `fva_pct > 0.0`). | Promoting degenerate or no-op mutations that fail to improve out-of-fold accuracy on the inner panel. |
+| **Pre-Gate 0A: AST Security Sandbox** | [`sandbox.validate_candidate_ast`](api/evolve.md) | Parses candidate source into a Python AST and rejects prohibited imports (`os`, `sys`, `subprocess`, `socket`, `urllib`, `http`, `pathlib`, `shutil`, `ctypes`, `pickle`, `builtins`, `importlib`), dunder attribute access, and dangerous calls (`eval`, `exec`, `open`, `compile`, `__import__`, `getattr`, `setattr`, `globals`, `locals`). Enforces a strict execution wall-clock timeout. | Arbitrary file I/O, network exfiltration, environment mutation, or infinite loops in generated code. |
+| **Pre-Gate 0B: Temporal Lookahead Probe** | [`sandbox.verify_no_future_leakage`](api/evolve.md) | Clones the panel, adds a massive sentinel shock to the final `horizon` rows of each series (`y[T-H:] += 1e6`), re-executes the candidate, and asserts that all engineered features/predictions on historical timestamps `t <= T - H` match the unperturbed run bit-for-bit (`np.allclose(..., atol=1e-12)`). | Future target leakage (`shift(-1)`, `center=True` rolling windows, full-series `mean`/`std` normalization, or ungrouped cross-time aggregations). |
+| **Gate 1: Inner Walk-Forward CV Lift** | [`evaluator.evaluate_candidate`](api/evolve.md) | Evaluates the candidate on the **Inner Evolution Panel** (`t <= T - H_lockdown`) using expanding walk-forward Cross-Validation (CV) folds and requires strict improvement over the `Forecaster.auto()` baseline (`inner_cv_score < baseline_score`, i.e., `fva_pct > 0.0`). | Promoting degenerate or no-op mutations that fail to improve Out-of-Fold (OOF) accuracy on the inner panel. |
 | **Gate 2: Diebold–Mariano & Tail-Risk Guard** | [`evaluator.evaluate_candidate`](api/evolve.md) & [`diagnostics.diebold_mariano_test`](api/review.md) | Computes paired series-level loss differentials between the candidate and baseline: requires **Harvey–Leybourne–Newbold (1997) modified Diebold–Mariano $p_{\text{DM}} \le \alpha$** (default `significance_alpha = 0.10` when panel size permits) **AND** **`worst_decile_fva_pct >= -2.0%`** (the bottom 10% of series cannot degrade by more than `2%`). | Lucky single-series outliers masking broad degradation across the rest of the panel. |
 | **Gate 3: Unseen Held-Out Lockdown Fold** | [`runner.run_evolution`](api/evolve.md) | Takes **only the #1 survivor of Gates 1 & 2** and evaluates it **once** on the **Held-Out Lockdown Fold** (`last H_lockdown steps`, never queried during the evolution loop). Requires **`lockdown_candidate_score < lockdown_baseline_score`**. | Multi-trial selection bias ("overfitting the validation set" across $K$ evolutionary generations). If Gate 3 fails, `promoted` is set to `False` and the harness ratchets back to the `Forecaster.auto()` champion. |
 
@@ -188,7 +203,7 @@ LLM-generated feature and model code faces two classic failure modes in time-ser
 
 By default, [`terraform/main/variables.tf`](https://github.com/statmike/scale-forecasting/blob/main/terraform/main/variables.tf) sets `enable_alphaevolve = false` so standard deployments never require Gemini Enterprise licensing.
 
-- **If your organization has Gemini Enterprise + AlphaEvolve entitlement** and you want to use the default `backend="alphaevolve"`, enable the Discovery Engine API and least-privilege runner IAM role via Terraform:
+- **If your organization has Gemini Enterprise + AlphaEvolve entitlement** and you want to use the default `backend="alphaevolve"`, enable the Discovery Engine API and least-privilege runner Identity and Access Management (IAM) role via Terraform:
 
 ```bash
 cd terraform/main
@@ -294,7 +309,7 @@ python -m scale_forecasting.evolve \
 
 ### 5.4. Surface 3 — Scheduled Cloud Composer 3 / Airflow Retraining DAG (`emit_airflow_dag`)
 
-Why would you schedule `Forecaster.evolve()` in Cloud Composer 3 if its output is Python code? Because enterprise demand regimes shift over quarters (new product hierarchies, changing promotional elasticities, macroeconomic regime drift). Scheduling a **monthly or quarterly evolutionary tournament DAG** (`schedule="@monthly"`) automatically tests candidate `# EVOLVE-BLOCK` adaptations against a fresh Held-Out Lockdown Fold and promotes a new champion module only when all 3 anti-overfitting gates pass:
+Demand regimes shift over quarters as product hierarchies change and promotional elasticities drift. Scheduling a **monthly or quarterly evolutionary Directed Acyclic Graph (DAG)** (`schedule="@monthly"`) tests candidate `# EVOLVE-BLOCK` updates against a fresh Held-Out Lockdown Fold and promotes a new champion only when all 3 anti-overfitting gates pass:
 
 ```python
 dag_py = result.emit_airflow_dag(
@@ -305,15 +320,17 @@ dag_py = result.emit_airflow_dag(
 
 ### 5.5. Surface 4 — Built-in MCP Server (`run_auto_forecast` with `evolve_target`, `evolve_model_name` & `evolve_from_run_ids`)
 
-AI coding agents connected to `python -m scale_forecasting.mcp` can trigger `Forecaster.evolve()` directly through the existing `run_auto_forecast` MCP tool by passing `evolve_target` (`"features"`, `"ensemble"`, `"model"`, `"policy"`, or `"similarity_kernel"`), `evolve_backend` (`"alphaevolve"`, `"vertex_gemini"`, or `"mock"`), `evolve_model_name` (defaults to `"gemini-3.8-flash"`; pass any supported Gemini model name to override), `evolve_max_evaluations`, and optional `evolve_from_run_ids` (`list[str]`) to evolve a post-hoc super-ensemble across completed BigQuery runs.
+AI coding agents connected to `python -m scale_forecasting.mcp` (the Model Context Protocol (MCP) server) can trigger `Forecaster.evolve()` through `run_auto_forecast`. Pass `evolve_target` (`"features"`, `"ensemble"`, `"model"`, `"policy"`, or `"similarity_kernel"`), `evolve_backend` (`"alphaevolve"`, `"vertex_gemini"`, or `"mock"`), `evolve_model_name` (defaults to `"gemini-3.8-flash"`), `evolve_max_evaluations`, and optional `evolve_from_run_ids` (`list[str]`) to evolve a super-ensemble across completed BigQuery runs.
 
 ---
 
 ## 6. Live Google Cloud Verification (`backend="alphaevolve"` & `backend="vertex_gemini"`)
 
-Both runtime evolution backends were verified live on Google Cloud (`us-central1` / `global`) across `# EVOLVE-BLOCK` targets (`target="features"` and `target="ensemble"`), exercising the full Discovery Engine AlphaEvolve REST protocol (`:acquirePrograms` / `:submitProgramsEvaluations`), the standard Vertex AI Gemini (`gemini-3.8-flash`) island mutator, the AST security sandbox, the `+1e6` lookahead causality detector, and the 3-Gate Anti-Overfitting Ratchet:
+Both runtime evolution backends were verified live on Google Cloud (`us-central1` / `global`) across `target="features"` and `target="ensemble"`, exercising the Discovery Engine AlphaEvolve protocol, the Vertex AI Gemini (`gemini-3.8-flash`) island mutator, the Abstract Syntax Tree (AST) security sandbox, the `+1e6` lookahead detector, and the 3-Gate Anti-Overfitting Ratchet.
 
 ### Table 3 — Live Cloud & Offline Verification Ledger (`scale_forecasting.evolve`)
+
+The table below reports live Weighted Absolute Percentage Error (WAPE) and Forecast Value Added (FVA) results across both inner Cross-Validation (CV) and the unseen Held-Out Lockdown Fold:
 
 *How to read the scores in this table:* **`Baseline Inner CV` & `Candidate Inner CV`** = out-of-fold `WAPE` on the Inner Evolution Panel (**$\downarrow$ lower is better**) · **`Inner FVA %`** = `%` inner CV error reduction vs. `Forecaster.auto()` baseline (**$\uparrow$ higher is better**) · **`Worst-Decile FVA %`** = `%` error reduction on the hardest 10% of series (Gate 2 floor $\ge -2.0\%$) · **`Lockdown Baseline` & `Lockdown Candidate`** = `WAPE` on the unseen Held-Out Lockdown Fold (**$\downarrow$ lower is better**) · **`Gate 3 Verdict`** = whether the candidate beat the baseline on the unseen Lockdown Fold (`promoted=True`) or safely ratcheted back to the `Forecaster.auto()` baseline (`promoted=False`).
 

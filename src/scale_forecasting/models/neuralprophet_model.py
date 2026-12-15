@@ -34,7 +34,7 @@ import numpy as np
 import pandas as pd
 
 from ..errors import ConfigError, ModelError
-from ..features import invert_transform
+from ..transforms import invert_transform
 from ._neuralforecast_base import ensure_mpl_dir, quiet_lightning
 from .base_model import DEFAULT_QUANTILES, BaseModel, register
 
@@ -42,6 +42,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
 
     import optuna
+
+_log = logging.getLogger(__name__)
 
 # Fixed band fit into the network; sigma is backed out of it for arbitrary quantiles.
 _BAND = (0.1, 0.9)
@@ -156,7 +158,8 @@ class NeuralProphetModel(BaseModel):
         mean, lo, hi = (a[-horizon:] for a in self._read_steps(forecast, steps))
         # Back out sigma from the symmetric band, then place any requested quantile.
         z = norm.ppf(_BAND[1])
-        sigma = (hi - lo) / (2.0 * z)
+        sigma_raw = (hi - lo) / (2.0 * z)
+        sigma = np.where(np.isfinite(sigma_raw) & (sigma_raw >= 0.0), sigma_raw, 0.0)
 
         t, lam = self.ctx.transform, self.ctx.transform_lambda
         qmap = {q: invert_transform(mean + norm.ppf(q) * sigma, t, lam) for q in quantiles}
@@ -241,7 +244,8 @@ class NeuralProphetModel(BaseModel):
             mean, lo, hi = (
                 a[-horizon:] for a in self._read_steps(ufc, horizon, last_date=last_date)
             )
-            sigma = (hi - lo) / (2.0 * z)
+            sigma_raw = (hi - lo) / (2.0 * z)
+            sigma = np.where(np.isfinite(sigma_raw) & (sigma_raw >= 0.0), sigma_raw, 0.0)
             lam = (
                 transform_lambdas.get(uid, self.ctx.transform_lambda)
                 if transform_lambdas is not None
@@ -282,7 +286,8 @@ class NeuralProphetModel(BaseModel):
             )
         try:
             return str(next(self._model.model.parameters()).device.type)
-        except Exception:  # noqa: BLE001 - same
+        except Exception as _exc:  # noqa: BLE001 - same
+            _log.debug("Handled fallback exception in %s: %s", __name__, _exc)
             return None
 
     def _trainer_config(self) -> dict[str, Any]:
@@ -396,16 +401,20 @@ class NeuralProphetModel(BaseModel):
         extra heads without lags are extra output units on the same tiny network.
         """
         mode = str(params.get("training_mode", "local"))
-        return int(params.get("n_lags", 0) or 0) > 0 or mode in ("global", "hybrid")
+        return int(params.get("n_lags", 0) or 0) > 0 or mode in (
+            "global",
+            "hybrid",
+            "similarity_global",
+        )
 
     @classmethod
     def validate_params(cls, params: dict[str, Any], *, max_horizon: int) -> None:
         """Validate ``training_mode`` and autoregression direct-head reach."""
         mode = params.get("training_mode", "local")
-        if mode not in ("local", "global", "hybrid"):
+        if mode not in ("local", "global", "hybrid", "similarity_global"):
             raise ConfigError(
                 f"model_params.neuralprophet.training_mode={mode!r} is invalid; "
-                "supported modes: ['local', 'global', 'hybrid']."
+                "supported modes: ['local', 'global', 'hybrid', 'similarity_global']."
             )
         n_lags = int(params.get("n_lags", 0) or 0)
         if n_lags <= 0:

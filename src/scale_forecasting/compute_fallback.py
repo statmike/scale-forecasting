@@ -31,7 +31,9 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from .errors import get_logger
@@ -49,17 +51,19 @@ _DEFAULT_FALLBACK_FILE = "configs/compute_fallback.json"
 
 # Built-in US region → zones map, so same-region zone failover works with no file at all. This is
 # the fallback for the deployment region's zones; cross-region entries still need a subnet (file).
-US_ZONES: dict[str, list[str]] = {
-    "us-central1": ["us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"],
-    "us-east1": ["us-east1-b", "us-east1-c", "us-east1-d"],
-    "us-east4": ["us-east4-a", "us-east4-b", "us-east4-c"],
-    "us-east5": ["us-east5-a", "us-east5-b", "us-east5-c"],
-    "us-south1": ["us-south1-a", "us-south1-b", "us-south1-c"],
-    "us-west1": ["us-west1-a", "us-west1-b", "us-west1-c"],
-    "us-west2": ["us-west2-a", "us-west2-b", "us-west2-c"],
-    "us-west3": ["us-west3-a", "us-west3-b", "us-west3-c"],
-    "us-west4": ["us-west4-a", "us-west4-b", "us-west4-c"],
-}
+US_ZONES: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "us-central1": ("us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"),
+        "us-east1": ("us-east1-b", "us-east1-c", "us-east1-d"),
+        "us-east4": ("us-east4-a", "us-east4-b", "us-east4-c"),
+        "us-east5": ("us-east5-a", "us-east5-b", "us-east5-c"),
+        "us-south1": ("us-south1-a", "us-south1-b", "us-south1-c"),
+        "us-west1": ("us-west1-a", "us-west1-b", "us-west1-c"),
+        "us-west2": ("us-west2-a", "us-west2-b", "us-west2-c"),
+        "us-west3": ("us-west3-a", "us-west3-b", "us-west3-c"),
+        "us-west4": ("us-west4-a", "us-west4-b", "us-west4-c"),
+    }
+)
 
 # Dataproc retires individual sub-minor image versions on its own schedule, and refuses creates from
 # them. The moving `2.2-debian12` alias resolves forward, so this only bites a create pinned to one
@@ -105,11 +109,20 @@ class Candidate:
 
 
 def _catalog_path() -> str | None:
-    """The fallback-file path: the env override, else the default file if it exists (pure)."""
+    """The fallback-file path: env override, else repo/package root default, else CWD default."""
+    from pathlib import Path
+
     override = os.environ.get(_ENV_FALLBACK_FILE)
     if override:
         return override
-    return _DEFAULT_FALLBACK_FILE if os.path.exists(_DEFAULT_FALLBACK_FILE) else None
+    if os.path.exists(_DEFAULT_FALLBACK_FILE):
+        return _DEFAULT_FALLBACK_FILE
+    # Resolve relative to package/repo root so non-repo CWD invocations still find shipped config.
+    for parent in Path(__file__).resolve().parents[:4]:
+        candidate = parent / _DEFAULT_FALLBACK_FILE
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
 
 def load_zone_catalog(path: str | None = None) -> dict[str, dict]:
@@ -128,15 +141,22 @@ def load_zone_catalog(path: str | None = None) -> dict[str, dict]:
         try:
             with open(resolved, encoding="utf-8") as fh:
                 doc = json.load(fh)
-            regions = doc.get("regions", {})
+            regions = doc.get("regions", {}) if isinstance(doc, dict) else {}
             if isinstance(regions, dict) and regions:
-                return {
-                    r: {
-                        "zones": list(entry.get("zones") or US_ZONES.get(r, [])),
+                parsed: dict[str, dict[str, object]] = {}
+                for r, raw_entry in regions.items():
+                    entry = raw_entry if isinstance(raw_entry, dict) else {}
+                    raw_zones = entry.get("zones")
+                    zones_list = (
+                        list(raw_zones)
+                        if isinstance(raw_zones, (list, tuple)) and raw_zones
+                        else list(US_ZONES.get(r, ()))
+                    )
+                    parsed[str(r)] = {
+                        "zones": zones_list,
                         "subnetwork_uri": entry.get("subnetwork_uri") or None,
                     }
-                    for r, entry in regions.items()
-                }
+                return parsed
             _log.warning("compute fallback %s has no 'regions'; using built-in zones", resolved)
         except (OSError, ValueError) as exc:
             _log.warning(
@@ -162,7 +182,7 @@ def resolve_candidates(
     home_subnet = infra.subnetwork_uri
 
     out: list[Candidate] = [Candidate(region=home, zone=None, subnetwork_uri=home_subnet)]
-    home_zones = catalog.get(home, {}).get("zones") or US_ZONES.get(home, [])
+    home_zones = catalog.get(home, {}).get("zones") or US_ZONES.get(home, ())
     for zone in home_zones:
         out.append(Candidate(region=home, zone=zone, subnetwork_uri=home_subnet))
 
@@ -177,7 +197,7 @@ def resolve_candidates(
                 region,
             )
             continue
-        for zone in entry.get("zones") or US_ZONES.get(region, []):
+        for zone in entry.get("zones") or US_ZONES.get(region, ()):
             out.append(Candidate(region=region, zone=zone, subnetwork_uri=subnet))
 
     seen: set[tuple[str, str | None, str]] = set()

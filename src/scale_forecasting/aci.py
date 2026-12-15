@@ -31,7 +31,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
-from .calibration import (
+from .calibration_primitives import (
     MIN_RESIDUALS_TOTAL,
     Calibration,
     StepCalibration,
@@ -42,7 +42,7 @@ from .calibration import (
 from .models.base_model import DEFAULT_QUANTILES
 
 if TYPE_CHECKING:
-    from .config import CalibrationMethod
+    from .config_literals import CalibrationMethod
 
 _ALPHA_MIN = 0.005
 _ALPHA_MAX = 0.995
@@ -95,6 +95,7 @@ def _run_single_series_aci(
     horizon_delay: bool,
     ts_id_col: str,
     date_col: str,
+    quantiles: Sequence[float] = DEFAULT_QUANTILES,
 ) -> tuple[pd.DataFrame, AciCalibrationState]:
     """Run leak-free online ACI on a single `(ts_id, model_type)` slice ordered chronologically."""
     df = sub_df.copy()
@@ -152,130 +153,165 @@ def _run_single_series_aci(
     abs_errors = np.abs(y_true - yhat)
     signed_resids = y_true - yhat
 
-    # Baseline calibration window: initial warmup prefix (first max(5, min(12, n // 3)) points)
-    warmup = max(3, min(10, n // 3)) if n >= 6 else max(1, n // 2)
-    init_errors = abs_errors[:warmup]
-    init_errors = init_errors[np.isfinite(init_errors)]
-    if init_errors.size > 0:
-        base_half_width = float(np.quantile(init_errors, target_cov))
-        base_sigma = max(float(np.mean(init_errors)), float(np.median(init_errors)), _EPS)
-    else:
-        base_half_width = 1.0
-        base_sigma = 1.0
-    base_half_width = max(base_half_width, base_sigma * 0.5, 1e-3)
+    # Resolve strictly causal timestamp realization boundaries (target_ds <= origin_ds) when
+    # dates are available, falling back to row-index delay (tau <= t - h_t) otherwise (P0-82).
+    target_ts_ns: np.ndarray | None = None
+    origin_ts_ns: np.ndarray | None = None
+    if date_col in df.columns:
+        parsed_ds = pd.to_datetime(df[date_col], errors="coerce")
+        if parsed_ds.notna().all():
+            target_ts_ns = parsed_ds.astype("int64").to_numpy()
+            if "cutoff_date" in df.columns:
+                parsed_cut = pd.to_datetime(df["cutoff_date"], errors="coerce")
+                if parsed_cut.notna().all():
+                    origin_ts_ns = parsed_cut.astype("int64").to_numpy()
+            if origin_ts_ns is None and n >= 2:
+                diffs = np.diff(target_ts_ns)
+                pos_diffs = diffs[diffs > 0]
+                step_ns = int(np.median(pos_diffs)) if pos_diffs.size > 0 else 0
+                if step_ns > 0:
+                    eff_h = h_steps if horizon_delay else np.ones(n, dtype=int)
+                    origin_ts_ns = target_ts_ns - eff_h * step_ns
 
-    # Static split-conformal half-width (fixed from initial calibration split so static vs ACI is a
-    # fair, leak-free comparison on the same stream).
+    # Strictly causal cold-start prior (zero peeking at future y_true[:warmup] — P0-82).
+    warmup_target = max(3, min(10, n // 3)) if n >= 6 else max(1, n // 2)
+    first_yhat_scale = abs(float(yhat[0])) if math.isfinite(yhat[0]) else 1.0
+    prior_hw = max(0.01 * first_yhat_scale, 1e-3)
+    prior_sigma = max(prior_hw / max(float(norm.ppf(1.0 - 0.5 * alpha_target)), 0.5), _EPS)
+    base_half_width = prior_hw
+    base_sigma = prior_sigma
+    static_frozen = False
+
     static_lower = np.zeros(n, dtype=float)
     static_upper = np.zeros(n, dtype=float)
     aci_lower = np.zeros(n, dtype=float)
     aci_upper = np.zeros(n, dtype=float)
     alpha_traj = np.zeros(n, dtype=float)
-    err_traj = np.zeros(n, dtype=int)
+    err_traj = np.full(n, np.nan, dtype=float)
     vol_scale_arr = np.ones(n, dtype=float)
-    static_cov_Point = np.zeros(n, dtype=int)
-    aci_cov_point = np.zeros(n, dtype=int)
+    static_cov_point = np.full(n, np.nan, dtype=float)
+    aci_cov_point = np.full(n, np.nan, dtype=float)
     drift_flags = np.zeros(n, dtype=bool)
 
-    # Online state variables updated strictly as delayed realizations arrive
+    # Online state updated strictly as past realizations arrive (target_ds <= origin_ds).
     alpha_curr = alpha_target
-    ewma_sigma = base_sigma
-    applied_idx = -1  # highest index tau whose realization has been incorporated
+    half_normal_scale = math.sqrt(math.pi / 2.0)
+    ewma_abs = prior_sigma / half_normal_scale
+    ewma_sigma = prior_sigma
+    realized_mask = np.zeros(n, dtype=bool)
+    realized_abs_errs: list[float] = []
+    realized_norm_scores: list[float] = []
+    sigma_at_tau = np.full(n, prior_sigma, dtype=float)
 
     for t in range(n):
         h_t = int(h_steps[t]) if horizon_delay else 1
         max_avail_tau = t - h_t
 
-        # Incorporate newly realized observations tau in (applied_idx + 1 .. max_avail_tau)
-        while applied_idx + 1 <= max_avail_tau:
-            tau = applied_idx + 1
-            applied_idx = tau
-            if math.isfinite(abs_errors[tau]):
-                err_tau = int(err_traj[tau])
+        # Incorporate newly realized past observations tau < t whose target_ds <= origin_ds[t].
+        for tau in range(t):
+            if realized_mask[tau]:
+                continue
+            if target_ts_ns is not None and origin_ts_ns is not None:
+                is_realized = bool(target_ts_ns[tau] <= origin_ts_ns[t])
+            else:
+                is_realized = tau <= max_avail_tau
+            if not is_realized:
+                continue
+            realized_mask[tau] = True
+            if math.isfinite(abs_errors[tau]) and math.isfinite(err_traj[tau]):
+                err_tau = float(err_traj[tau])
                 # Gibbs & Candes (2021) online update:
                 # err_tau == 1 (miscovered) -> alpha_curr decreases -> wider interval
                 alpha_curr = float(
                     np.clip(
-                        alpha_curr + gamma_val * (alpha_target - float(err_tau)),
+                        alpha_curr + gamma_val * (alpha_target - err_tau),
                         _ALPHA_MIN,
                         _ALPHA_MAX,
                     )
                 )
-                ewma_sigma = _EWMA_BETA * float(abs_errors[tau]) + (1.0 - _EWMA_BETA) * ewma_sigma
+                realized_abs_errs.append(float(abs_errors[tau]))
+                realized_norm_scores.append(
+                    float(abs_errors[tau]) / max(float(sigma_at_tau[tau]), _EPS)
+                )
+                ewma_abs = _EWMA_BETA * float(abs_errors[tau]) + (1.0 - _EWMA_BETA) * ewma_abs
+                ewma_sigma = max(half_normal_scale * ewma_abs, _EPS)
+                if not static_frozen:
+                    arr_init = np.asarray(realized_abs_errs, dtype=float)
+                    base_half_width = max(
+                        float(np.quantile(arr_init, target_cov)),
+                        1e-3,
+                    )
+                    base_sigma = max(half_normal_scale * float(np.mean(arr_init)), _EPS)
+                    if len(realized_abs_errs) >= warmup_target:
+                        static_frozen = True
 
         alpha_traj[t] = alpha_curr
+        sigma_at_tau[t] = ewma_sigma
         vol_mult = (ewma_sigma / max(base_sigma, _EPS)) if normalized else 1.0
         vol_mult = float(np.clip(vol_mult, 0.25, 25.0))
         vol_scale_arr[t] = vol_mult
 
-        # Available realized residuals up to max_avail_tau
-        if max_avail_tau >= 0:
-            avail_errs = abs_errors[: max_avail_tau + 1]
-            avail_errs = avail_errs[np.isfinite(avail_errs)]
-        else:
-            avail_errs = np.empty(0, dtype=float)
-
-        # Static split-conformal uses warmup split without online adaptation
+        # Static split-conformal uses frozen causal warmup split without online adaptation.
         s_hw = base_half_width
         static_lower[t] = yhat[t] - s_hw
         static_upper[t] = yhat[t] + s_hw
 
-        # Online ACI half-width at step t using only realized data <= t - h_t
+        # Single-application Gibbs & Candes (2021) quantile level (1 - alpha_curr), no double
+        # alpha scaling or raw unscaled EWMA(|e|) sigma (P0-82).
         q_level_eff = float(np.clip(1.0 - alpha_curr, 0.01, 0.995))
-        z_ratio = _normal_quantile_ratio(alpha_curr, alpha_target)
-
-        if avail_errs.size >= 3:
+        if len(realized_abs_errs) >= 3:
             if normalized:
-                # Scale-normalized recent nonconformity scores + EWMA local volatility scale
-                recent_window = avail_errs[-min(avail_errs.size, 20) :]
-                emp_q = float(np.quantile(recent_window, min(q_level_eff, 0.98)))
-                aci_hw = max(
-                    emp_q * z_ratio,
-                    base_half_width * vol_mult * z_ratio,
-                    ewma_sigma * float(norm.ppf(1.0 - 0.5 * alpha_curr)),
+                recent_scores = np.asarray(
+                    realized_norm_scores[-min(len(realized_norm_scores), 20) :],
+                    dtype=float,
                 )
+                q_norm = float(np.quantile(recent_scores, q_level_eff))
+                aci_hw = max(q_norm * ewma_sigma, 1e-3)
             else:
-                # Unnormalized online ACI: recent sliding window empirical quantile + tail expansion
-                recent_window = avail_errs[-min(avail_errs.size, 15) :]
-                emp_q = float(np.quantile(recent_window, min(q_level_eff, 0.98)))
-                recent_med = float(np.mean(recent_window[-min(recent_window.size, 5) :]))
-                aci_hw = max(
-                    emp_q * z_ratio,
-                    recent_med * float(norm.ppf(1.0 - 0.5 * alpha_curr)),
+                recent_window = np.asarray(
+                    realized_abs_errs[-min(len(realized_abs_errs), 20) :],
+                    dtype=float,
                 )
+                aci_hw = max(float(np.quantile(recent_window, q_level_eff)), 1e-3)
+        elif realized_abs_errs:
+            z_ratio = _normal_quantile_ratio(alpha_curr, alpha_target)
+            aci_hw = max(
+                float(np.quantile(np.asarray(realized_abs_errs, dtype=float), q_level_eff)),
+                base_half_width * vol_mult * z_ratio,
+                1e-3,
+            )
         else:
-            aci_hw = base_half_width * vol_mult * z_ratio
+            z_ratio = _normal_quantile_ratio(alpha_curr, alpha_target)
+            aci_hw = max(base_half_width * vol_mult * z_ratio, 1e-3)
 
         aci_lower[t] = yhat[t] - aci_hw
         aci_upper[t] = yhat[t] + aci_hw
 
-        # Evaluate coverage at step t (used only when tau = t is realized at future step >= t + h)
-        if math.isfinite(y_true[t]):
-            s_cov = int(static_lower[t] <= y_true[t] <= static_upper[t])
-            a_cov = int(aci_lower[t] <= y_true[t] <= aci_upper[t])
-        else:
-            s_cov = 1
-            a_cov = 1
-        static_cov_Point[t] = s_cov
-        aci_cov_point[t] = a_cov
-        err_traj[t] = 1 - a_cov
+        # Evaluate coverage strictly on finite (y_true, yhat); leave NaN actuals as NaN (P0-82).
+        if math.isfinite(y_true[t]) and math.isfinite(yhat[t]):
+            s_cov = float(int(static_lower[t] <= y_true[t] <= static_upper[t]))
+            a_cov = float(int(aci_lower[t] <= y_true[t] <= aci_upper[t]))
+            static_cov_point[t] = s_cov
+            aci_cov_point[t] = a_cov
+            err_traj[t] = 1.0 - a_cov
 
         # Drift flag when local volatility jumps > 1.75x or alpha_t drops < 0.65 * alpha_target
         drift_flags[t] = bool(
             vol_mult > 1.75
             or alpha_curr < 0.65 * alpha_target
             or (
-                max_avail_tau >= 4
-                and float(np.mean(abs_errors[max(0, max_avail_tau - 3) : max_avail_tau + 1]))
-                > 1.8 * base_sigma
+                len(realized_abs_errs) >= 4
+                and float(np.mean(realized_abs_errs[-4:])) > 1.8 * (base_sigma / half_normal_scale)
             )
         )
 
-    # Final update incorporating terminal observations for forward horizon calibration
+    # Final update incorporating remaining finite realizations for forward horizon calibration.
     terminal_alpha = alpha_curr
-    terminal_ewma = ewma_sigma
-    for tau in range(applied_idx + 1, n):
-        if math.isfinite(abs_errors[tau]):
+    terminal_ewma_abs = ewma_abs
+    for tau in range(n):
+        if realized_mask[tau]:
+            continue
+        if math.isfinite(abs_errors[tau]) and math.isfinite(err_traj[tau]):
             terminal_alpha = float(
                 np.clip(
                     terminal_alpha + gamma_val * (alpha_target - float(err_traj[tau])),
@@ -283,14 +319,17 @@ def _run_single_series_aci(
                     _ALPHA_MAX,
                 )
             )
-            terminal_ewma = _EWMA_BETA * float(abs_errors[tau]) + (1.0 - _EWMA_BETA) * terminal_ewma
+            terminal_ewma_abs = (
+                _EWMA_BETA * float(abs_errors[tau]) + (1.0 - _EWMA_BETA) * terminal_ewma_abs
+            )
+    terminal_ewma = max(half_normal_scale * terminal_ewma_abs, _EPS)
     terminal_vol_scale = (
         float(np.clip(terminal_ewma / max(base_sigma, _EPS), 0.25, 25.0)) if normalized else 1.0
     )
 
-    # Cumulative / rolling coverage
+    # Cumulative / rolling coverage (ignoring NaN rows where y_true is missing).
     rolling_static = (
-        pd.Series(static_cov_Point, dtype=float)
+        pd.Series(static_cov_point, dtype=float)
         .expanding(min_periods=1)
         .mean()
         .to_numpy(dtype=float)
@@ -304,6 +343,15 @@ def _run_single_series_aci(
 
     ds_vals = df[date_col].to_numpy() if date_col in df.columns else np.arange(n, dtype=int)
     fold_ids = df["fold_id"].to_numpy() if "fold_id" in df.columns else np.zeros(n, dtype=int)
+
+    static_cov_series = pd.array(
+        [pd.NA if np.isnan(v) else bool(v >= 0.5) for v in static_cov_point],
+        dtype="boolean",
+    )
+    aci_cov_series = pd.array(
+        [pd.NA if np.isnan(v) else bool(v >= 0.5) for v in aci_cov_point],
+        dtype="boolean",
+    )
 
     out_df = pd.DataFrame(
         {
@@ -328,10 +376,10 @@ def _run_single_series_aci(
             "upper_split": static_upper,
             "lower_aci": aci_lower,
             "upper_aci": aci_upper,
-            "static_covered": static_cov_Point.astype(bool),
-            "aci_covered": aci_cov_point.astype(bool),
-            "covered_split": static_cov_Point.astype(bool),
-            "covered_aci": aci_cov_point.astype(bool),
+            "static_covered": static_cov_series,
+            "aci_covered": aci_cov_series,
+            "covered_split": static_cov_series,
+            "covered_aci": aci_cov_series,
             "static_coverage": rolling_static,
             "aci_coverage": rolling_aci,
             "rolling_coverage_split": rolling_static,
@@ -346,10 +394,68 @@ def _run_single_series_aci(
 
     valid_res = signed_resids[np.isfinite(signed_resids)]
     terminal_scale_mult = _normal_quantile_ratio(terminal_alpha, alpha_target) * terminal_vol_scale
+    scale_mult_clamped = float(np.clip(terminal_scale_mult, 0.35, 15.0))
     q80_flat = (
         float(np.quantile(np.abs(valid_res), target_cov)) * terminal_scale_mult
         if valid_res.size > 0
         else float(np.mean(aci_width) * 0.5)
+    )
+    q_seq = tuple(sorted({round(float(q), 6) for q in quantiles} | {0.1, 0.5, 0.9}))
+    if valid_res.size > 0:
+        ordered_all = np.sort(valid_res)
+        base_pooled = StepCalibration(
+            quantiles={float(q): empirical_quantile(ordered_all, float(q)) for q in q_seq},
+            mean=float(np.mean(valid_res)),
+            n=int(ordered_all.size),
+        )
+        scaled_pooled = _scale_step_calibration(base_pooled, scale_mult_clamped, q_seq)
+        q_offsets_flat = {float(q): round(float(v), 6) for q, v in scaled_pooled.quantiles.items()}
+    else:
+        z_ref = max(float(norm.ppf(1.0 - 0.5 * alpha_target)), 0.05)
+        raw_fallback = {
+            float(q): round(
+                float(q80_flat * float(norm.ppf(np.clip(q, 1e-4, 1.0 - 1e-4))) / z_ref), 6
+            )
+            for q in q_seq
+        }
+        q_offsets_flat = rearrange_monotone_quantiles(raw_fallback)
+
+    q80_per_step: dict[int, float] = {}
+    q_offsets_per_step: dict[int, dict[float, float]] = {}
+    finite_mask = np.isfinite(signed_resids) & np.isfinite(h_steps)
+    if bool(np.any(finite_mask)):
+        valid_r_steps = signed_resids[finite_mask]
+        valid_h_steps = h_steps[finite_mask].astype(int)
+        unique_steps = [int(s) for s in np.unique(valid_h_steps)]
+        grouped_steps = {s: valid_r_steps[valid_h_steps == s] for s in unique_steps}
+        for step in unique_steps:
+            sample = window_residuals(grouped_steps, step, unique_steps)
+            if sample.size > 0:
+                ord_s = np.sort(sample)
+                base_s = StepCalibration(
+                    quantiles={float(q): empirical_quantile(ord_s, float(q)) for q in q_seq},
+                    mean=float(np.mean(sample)),
+                    n=int(ord_s.size),
+                )
+                scaled_s = _scale_step_calibration(base_s, scale_mult_clamped, q_seq)
+                q_offsets_per_step[step] = {
+                    float(q): round(float(v), 6) for q, v in scaled_s.quantiles.items()
+                }
+                q80_per_step[step] = round(
+                    float(np.quantile(np.abs(sample), target_cov)) * terminal_scale_mult, 6
+                )
+    if not q80_per_step:
+        q80_per_step = {1: round(q80_flat, 6)}
+    if not q_offsets_per_step:
+        q_offsets_per_step = {1: dict(q_offsets_flat)}
+
+    finite_static_cov = static_cov_point[np.isfinite(static_cov_point)]
+    finite_aci_cov = aci_cov_point[np.isfinite(aci_cov_point)]
+    emp_cov_split = (
+        round(float(np.mean(finite_static_cov)), 6) if finite_static_cov.size > 0 else float("nan")
+    )
+    emp_cov_aci = (
+        round(float(np.mean(finite_aci_cov)), 6) if finite_aci_cov.size > 0 else float("nan")
     )
 
     state = AciCalibrationState(
@@ -357,18 +463,18 @@ def _run_single_series_aci(
         target_alpha=alpha_target,
         gamma=gamma_val,
         terminal_alpha=round(float(terminal_alpha), 6),
-        empirical_coverage_split=round(float(np.mean(static_cov_Point)), 6),
-        empirical_coverage_aci=round(float(np.mean(aci_cov_point)), 6),
+        empirical_coverage_split=emp_cov_split,
+        empirical_coverage_aci=emp_cov_aci,
         mean_width_split=round(float(np.mean(static_width)), 6),
         mean_width_aci=round(float(np.mean(aci_width)), 6),
         volatility_scale=round(float(terminal_vol_scale), 6),
         drift_detected=bool(np.any(drift_flags)),
         alpha_trajectory=tuple(round(float(x), 6) for x in alpha_traj),
-        err_trajectory=tuple(int(x) for x in err_traj),
-        q80_per_step={1: round(q80_flat, 6)},
+        err_trajectory=tuple(int(x) for x in err_traj if math.isfinite(x)),
+        q80_per_step=q80_per_step,
         q80_flat=round(q80_flat, 6),
-        quantile_offsets_per_step={},
-        quantile_offsets_flat={},
+        quantile_offsets_per_step=q_offsets_per_step,
+        quantile_offsets_flat=q_offsets_flat,
     )
     return out_df, state
 
@@ -571,6 +677,7 @@ def calibrate_aci_from_oof(
         horizon_delay=True,
         ts_id_col="ts_id" if "ts_id" in oof_for_aci.columns else "fold_id",
         date_col="ds" if "ds" in oof_for_aci.columns else "cutoff_date",
+        quantiles=quantiles,
     )
 
     # Compute effective scale multiplier from terminal_alpha and volatility_scale

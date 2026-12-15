@@ -12,10 +12,13 @@ The module import is light (no ``google`` import at load); the ADC/network calls
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .settings import Settings
+
+_log = logging.getLogger(__name__)
 
 # A user credential doesn't carry its email, so we read it once from the OpenID userinfo endpoint —
 # short-timeout and best-effort — to attribute a laptop-launched run. A runner SA never reaches this
@@ -58,7 +61,8 @@ def resolve_principal(settings: Settings | None = None) -> str | None:  # pragma
         if sa is not None:
             return sa
         return _userinfo_email(creds)
-    except Exception:  # noqa: BLE001 - identity is best-effort; callers proceed without it
+    except Exception as _exc:  # noqa: BLE001 - identity is best-effort; callers proceed without it
+        _log.debug("Handled fallback exception in %s: %s", __name__, _exc)
         return None
 
 
@@ -77,7 +81,8 @@ def _without_quota_project(creds: Any) -> Any:
         return creds
     try:
         return with_quota(None)
-    except Exception:  # noqa: BLE001 - best-effort; the original credential is still usable
+    except Exception as _exc:  # noqa: BLE001 - best-effort; the original credential is still usable
+        _log.debug("Handled fallback exception in %s: %s", __name__, _exc)
         return creds
 
 

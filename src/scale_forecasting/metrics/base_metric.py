@@ -28,12 +28,15 @@ Public surface: ``BaseMetric``, ``MetricContext``, ``MetricDirection``, ``regist
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Literal
 
 import numpy as np
 
 from ..errors import ConfigError
+from ._intervals import INTERVAL_ALPHA, LOWER_Q, UPPER_Q, resolve_interval_quantiles
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -45,12 +48,13 @@ if TYPE_CHECKING:
 #   "zero"   — a signed quantity where either sign is a fault. Only `bias`.
 #
 # This distinction exists because three separate places used to answer the question by assuming
-# "lower", and were therefore wrong for two of the fifteen metrics — `inverse_error` gave a model
-# with 50% interval coverage nearly twice the weight of one with 95%, `prune_threshold` dropped the
-# accurate model and kept the broken one, and a model whose bias happened to be negative got weight
-# zero for being *good*. A config can name any registered metric as its `decision_metric`, so a
-# lower-is-better assumption is not a safe default; it is a silent inversion. Declaring the
-# direction on the metric class is what keeps the answer next to the number it describes.
+# "lower", and were therefore wrong for higher-is-better and signed metrics — `inverse_error` gave
+# a model with 50% interval coverage nearly twice the weight of one with 95%, `prune_threshold`
+# dropped the accurate model and kept the broken one, and a model whose bias happened to be
+# negative got weight zero for being *good*. A config can name any registered metric as its
+# `decision_metric`, so a lower-is-better assumption is not a safe default; it is a silent
+# inversion. Declaring the direction on the metric class is what keeps the answer next to the
+# number it describes.
 MetricDirection = Literal["lower", "higher", "zero"]
 
 
@@ -83,6 +87,9 @@ class MetricContext:
     lower: np.ndarray | None = None
     upper: np.ndarray | None = None
     seasonal_period: int | None = None
+    interval_alpha: float = INTERVAL_ALPHA
+    lower_q: float = LOWER_Q
+    upper_q: float = UPPER_Q
     # Memo for `value`. Mutated through the frozen dataclass, which is legal because the field
     # itself is never rebound — only the dict it points at. Excluded from equality and repr so a
     # context that has answered questions still compares equal to one that has not.
@@ -97,6 +104,9 @@ class MetricContext:
         lower: Sequence[float] | np.ndarray | None = None,
         upper: Sequence[float] | np.ndarray | None = None,
         seasonal_period: int | None = None,
+        *,
+        alpha: float | None = None,
+        quantiles: Sequence[float] | None = None,
     ) -> MetricContext:
         """Normalise a caller's arrays into a context, or raise on a window that cannot be scored.
 
@@ -112,15 +122,25 @@ class MetricContext:
         if yt.size == 0:
             raise ValueError("y_true is empty")
         err = yh - yt
+        lo_arr = None if lower is None else np.asarray(lower, dtype=float)
+        hi_arr = None if upper is None else np.asarray(upper, dtype=float)
+        if lo_arr is not None and lo_arr.shape != yt.shape:
+            raise ValueError(f"y_true and lower shape mismatch: {yt.shape} vs {lo_arr.shape}")
+        if hi_arr is not None and hi_arr.shape != yt.shape:
+            raise ValueError(f"y_true and upper shape mismatch: {yt.shape} vs {hi_arr.shape}")
+        lo_q, hi_q, eff_alpha = resolve_interval_quantiles(alpha=alpha, quantiles=quantiles)
         return cls(
             y_true=yt,
             yhat=yh,
             err=err,
             abs_err=np.abs(err),
             y_train=None if y_train is None else np.asarray(y_train, dtype=float),
-            lower=None if lower is None else np.asarray(lower, dtype=float),
-            upper=None if upper is None else np.asarray(upper, dtype=float),
+            lower=lo_arr,
+            upper=hi_arr,
             seasonal_period=seasonal_period,
+            interval_alpha=eff_alpha,
+            lower_q=lo_q,
+            upper_q=hi_q,
         )
 
     @property
@@ -217,4 +237,4 @@ def register(metric_cls: type[BaseMetric]) -> type[BaseMetric]:
     return metric_cls
 
 
-REGISTRY = _REGISTRY
+REGISTRY: Mapping[str, type[BaseMetric]] = MappingProxyType(_REGISTRY)

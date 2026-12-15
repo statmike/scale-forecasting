@@ -2,25 +2,54 @@
 
 > **Part of the Glass-Box Auto-Forecaster Guide:** [**Main Guide & Architecture (`auto_forecaster.md`)**](./auto_forecaster.md) · [**29 Benchmarks & AlphaEvolve (`auto_forecaster_benchmarks.md`)**](./auto_forecaster_benchmarks.md) · **7-Runtime Cloud Scale & AutoML (`auto_forecaster_cloud_scale.md`)** · [**AlphaEvolve Runtime Harness (`alphaevolve_runner.md`)**](./alphaevolve_runner.md)
 
-The Glass-Box Auto-Forecaster is designed to execute on Google Cloud at enterprise scale. During our verification campaign, we executed **over 70 live cloud benchmark runs** in BigQuery (`v_run_summary`, `v_model_leaderboard`, `v_run_jobs`) spanning all **7 compute runtimes** (`spark`, `vertex` `L4` GPU & sharded CPU, `gce`, `gke`, `ray`, `vertex_automl`, and `bigquery`), panels from **`10` to `100,000` time series**, BigLake Managed Iceberg tables, and multi-pass cloud `autofocus` with cross-run BigQuery cell borrowing (`reuse_prior_runs=True`).
+Scaling an automated forecasting workflow from 10 series to 100,000 series requires matching each model family to the right cloud compute shape—so fast CPU jobs shut down immediately while GPUs or managed pipelines run in parallel.
+
+To verify cloud behavior across every scale regime, we ran **over 70 live Google Cloud benchmarks** recorded in BigQuery (`v_run_summary`, `v_model_leaderboard`, `v_run_jobs`). These runs span all **7 compute runtimes** (`spark`, `vertex` `L4` GPU & sharded CPU, Compute Engine (`gce`), Google Kubernetes Engine (`gke`), `ray`, `vertex_automl`, and `bigquery`), panels from **`10` to `100,000` series**, BigLake Managed Iceberg tables, and multi-pass cloud `autofocus` with cross-run BigQuery cell borrowing (`reuse_prior_runs=True`).
 
 ```mermaid
-flowchart LR
-    Auto["Forecaster.auto(...)<br/>where = cloud_cpu | cloud_gpu | cloud_all | bigquery"] --> Router["Per-Family DAG Router<br/>(dag.py)"]
-    Router -->|"statistical & ml (CPU)"| CPU["Dataproc Serverless Spark (spark)<br/>Vertex CustomJob CPU (vertex)<br/>GCE Single-VM (gce) · GKE Job (gke) · Ray (ray)"]
-    Router -->|"deep_learning & foundation (L4 GPU)"| GPU["Vertex AI CustomJob GPU (vertex:gpu)<br/>GKE GPU (gke) · Vertex Ray GPU (ray)<br/>chronos2@global · timesfm_torch@global · tft@global"]
-    Router -->|"native (Serverless SQL)"| BQ["BigQuery ML (bigquery)<br/>ARIMA_PLUS_XREG · TimesFM AI.FORECAST"]
-    Router -->|"automl (include_automl=True)"| AML["Vertex AI AutoML (vertex_automl)<br/>vertex_tide · vertex_l2l · automl"]
-    CPU & GPU & BQ & AML -->|"Storage Write API"| Reg["BigQuery Registry & Ensemble<br/>+ Cross-Run Cell Borrowing (reuse_prior_runs=True)"]
+flowchart TD
+    Auto["1. Forecaster.auto(...)<br/>where = cloud_cpu | cloud_gpu<br/>cloud_all | bigquery"]
+    Router["2. Per-Family DAG Router<br/>(dag.py — parallel family dispatch)"]
+
+    subgraph PythonEngines["Python CPU & GPU Runtimes"]
+        direction TB
+        CPU["statistical & ml (CPU)<br/>Dataproc Serverless Spark (spark)<br/>Vertex CPU · GCE · GKE · Ray"]
+        GPU["deep_learning & foundation (L4 GPU)<br/>Vertex CustomJob GPU · GKE GPU · Ray GPU<br/>chronos2@global · timesfm_torch · tft"]
+        CPU --> GPU
+    end
+
+    subgraph ManagedEngines["Managed SQL & AutoML Runtimes"]
+        direction TB
+        BQ["native (Serverless SQL)<br/>BigQuery ML (bigquery)<br/>ARIMA_PLUS_XREG · TimesFM AI.FORECAST"]
+        AML["automl (include_automl=True)<br/>Vertex AI AutoML (vertex_automl)<br/>vertex_tide · vertex_l2l · automl"]
+        BQ --> AML
+    end
+
+    Reg["3. BigQuery Registry & Ensemble<br/>Storage Write API + Cross-Run<br/>Cell Borrowing (reuse_prior_runs=True)"]
+
+    Auto --> Router
+    Router --> CPU & BQ
+    GPU & AML --> Reg
+
+    classDef config fill:#FEF7E0,stroke:#F9AB00,stroke-width:2px,color:#7A5A00
+    classDef route fill:#FCE8E6,stroke:#EA4335,stroke-width:2px,color:#A50E0E
+    classDef compute fill:#E6F4EA,stroke:#34A853,stroke-width:2px,color:#0D652D
+    classDef data fill:#E8F0FE,stroke:#4285F4,stroke-width:2px,color:#174EA6
+    class Auto config
+    class Router route
+    class CPU,GPU,BQ,AML compute
+    class Reg data
 ```
 
 ---
 
 ## 1. Multi-Engine Cloud Bakeoffs, `L4` GPU Foundation Models & Vertex AI AutoML (`vertex_tide`, `vertex_l2l`)
 
-When `where="cloud_all"` or `where="cloud_gpu"` is selected (or when `include_automl=True` is enabled on `deep_field`), the DAG router dispatches each active model family in parallel to its specialized Google Cloud engine.
+When you select `where="cloud_all"` or `where="cloud_gpu"` (or enable `include_automl=True` on `deep_field`), the Directed Acyclic Graph (DAG) router launches each active model family on its own Google Cloud engine in parallel. That keeps every family right-sized without leaving GPUs idle while statistical models finish.
 
 ### Table 1A — Verified Multi-Engine Cloud Bakeoffs, `L4` GPU Foundation Runs & Vertex AI AutoML Runs
+
+The table below reports verified BigQuery runs comparing Out-of-Fold (OOF) Weighted Absolute Percentage Error (WAPE), Forecast Value Added (FVA), and end-to-end cloud wall-clock time:
 
 *How to read the scores in this table:* **`Champion WAPE` & Contender `WAPE`** = out-of-fold Weighted Absolute Percentage Error recorded in BigQuery `v_model_leaderboard` (**$\downarrow$ lower is better**) · **`FVA vs. Baseline`** = `%` `WAPE` reduction vs. `naive_seasonal` (**$\uparrow$ higher is better**) · **`Cloud Wall-Clock`** = end-to-end cloud run duration in `v_run_summary` including VM/cluster provisioning and container startup (**$\downarrow$ lower is faster**).
 
@@ -44,7 +73,11 @@ When `where="cloud_all"` or `where="cloud_gpu"` is selected (or when `include_au
 
 ## 2. 7-Runtime Cloud Scale Matrix (`10` $\rightarrow$ `100,000` Time Series)
 
+The right compute engine changes as your panel grows: small panels finish fastest on serverless BigQuery SQL or single-VM Compute Engine (`gce`), while 10,000–100,000 series benefit from Dataproc Serverless Spark (`spark`), sharded Vertex AI GPU workers, or BigQuery `AI.FORECAST`.
+
 ### Table 2A — At-a-Glance Cloud Runtime Scale Matrix (Wall-Clock Time by Series Count `N`)
+
+The matrix below summarizes end-to-end wall-clock runtime across all 7 runtimes from `10` to `100,000` series:
 
 *How to read the numbers in this table:* Every cell reports **total end-to-end cloud wall-clock time (`s` or `m`)** from `v_run_summary` / `v_run_jobs`—including cluster/VM provisioning, container startup, parallel model training across `N` time series, and BigQuery result landing (**$\downarrow$ lower is faster**; `w=N` denotes worker count).
 
@@ -54,7 +87,7 @@ When `where="cloud_all"` or `where="cloud_gpu"` is selected (or when `include_au
 | **`spark`** *(Dataproc Serverless Spark)* | `993.5s` *(`1,114s` total)* | `1,246.3s` | **`521.2s`** | **`1,012.3s`** *(`16.9m`)* | **`1,158.6s`** *(P1)* | **`3,126.7s`** *(`52.1m`)* |
 | **`vertex:cpu`** *(CustomJob Sharded CPU)* | **`111.0s`** (`w=1`) | `518.1s`–`1,657.7s` (`w=1`) | `2,925.7s` (`w=2`) | `2,657.0s`–`11,280s` (`w=4`) | `1,813.9s` (`w=4`) | *(use `spark` or `bigquery`)* |
 | **`vertex:gpu`** *(CustomJob `L4` / `T4` GPU)* | `472.9s` (`w=1`) | **`247.9s`** (`w=1`) | **`576.2s`** (`w=2`) | **`2,969.0s`** (`w=2` / `3,833s` total) | *(GPU batch sharded)* | *(GPU batch sharded)* |
-| **`gce`** *(Self-Deleting Single-VM COS)* | `408.9s` (`1` VM) | `543.0s` (`1` VM) | `1,579.4s` (`1` VM) | `7,329.7s` (`1` VM) | *(Single-VM `workers=1` cap)* | *(Single-VM `workers=1` cap)* |
+| **`gce`** *(Self-Deleting Single-VM Container-Optimized OS (COS))* | `408.9s` (`1` VM) | `543.0s` (`1` VM) | `1,579.4s` (`1` VM) | `7,329.7s` (`1` VM) | *(Single-VM `workers=1` cap)* | *(Single-VM `workers=1` cap)* |
 | **`gke`** *(GKE Indexed Job)* | `1,100.2s` (`2` pods) | `1,259.9s` (`2` pods) | `1,854.6s` (`2` pods) | `1,512.6s` `ml` / `2,543.6s` `stat` (`3,025s` total) | *(GKE Autopilot/Std pods)* | *(GKE Autopilot/Std pods)* |
 | **`ray`** *(Vertex AI Ray Cluster)* | `496.9s` *(`1,342s` total)* | **`547.1s`** | **`831.5s`** | **`999.3s`** *(`2,685s` total)* | *(Ray actor pool)* | *(Ray actor pool)* |
 | **`vertex_automl`** *(Managed Tabular Workflow)* | `7,725.2s` *(`2.1h`, `N=20`)* | `24,464s` (`N=30`) / `38,118s` (`N=50`) | *(Managed neural search)* | *(Managed neural search)* | *(Managed neural search)* | *(Managed neural search)* |
@@ -104,9 +137,11 @@ When `where="cloud_all"` or `where="cloud_gpu"` is selected (or when `include_au
 
 ## 3. Multi-Pass Cloud `autofocus=True` & Cross-Run Cell Borrowing (`reuse_prior_runs=True`)
 
-When `Forecaster.auto(..., where="cloud_cpu" | "cloud_all" | "bigquery", autofocus=True)` runs against a BigQuery dataset, Pass 2 and Pass 3 automatically query `forecast_metrics` and `forecast_predictions` from prior passes (and any prior runs matching `make_model_spec_hash`), **borrowing already-computed `(ts_id, model_type)` cells directly from BigQuery** so cloud compute is only billed for newly proposed models.
+Running multi-pass cloud experiments should not mean paying twice to refit unchanged models. When `Forecaster.auto(..., where="cloud_cpu" | "cloud_all" | "bigquery", autofocus=True)` runs against BigQuery, Pass 2 and Pass 3 query prior passes (and earlier runs matching `make_model_spec_hash`) to **borrow already-computed `(ts_id, model_type)` cells directly from BigQuery**, billing cloud compute only for newly proposed models.
 
 ### Table 3A — Verified Multi-Pass Cloud `autofocus` Tournaments (Synthetic Holdouts + All 9 Public Open-Data Benchmarks)
+
+The ledger below records multi-pass cloud `autofocus` accuracy across Weighted Absolute Percentage Error (WAPE), Mean Absolute Scaled Error (MASE), and Forecast Value Added (FVA) on synthetic holdouts and all 9 public open-data benchmarks:
 
 *How to read the scores in this table:* **`Pass 1 Error` & `Final Error`** = out-of-fold `WAPE` (or `MASE` on `monash_car_parts`) before and after multi-pass `autofocus` (**$\downarrow$ lower is better**) · **`FVA vs. Baseline`** = final `%` error reduction vs. `naive_seasonal` (**$\uparrow$ higher is better**) · **`Total Cloud Duration`** = elapsed cloud wall-clock seconds (**$\downarrow$ lower is faster**).
 

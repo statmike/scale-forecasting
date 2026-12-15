@@ -26,3 +26,5 @@ flowchart TD
 ```
 
 ::: scale_forecasting.clearance_optimizer
+
+::: scale_forecasting.commercial

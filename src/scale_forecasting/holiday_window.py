@@ -198,8 +198,15 @@ def extract_holiday_day_ordinals(
                 else 2030
             )
             years = range(y_min, y_max + 1)
+            from .errors import ConfigError
+
             for code in country_codes:
-                cal = holidays_pkg.country_holidays(code, years=years)
+                try:
+                    cal = holidays_pkg.country_holidays(code, years=years)
+                except NotImplementedError as exc:
+                    raise ConfigError(
+                        f"Unknown holiday country code {code!r} in features.holidays."
+                    ) from exc
                 for day in cal:
                     h_dates.append(pd.Timestamp(day))
         if explicit_items:
@@ -214,7 +221,9 @@ def extract_holiday_day_ordinals(
     if len(raw_dates) == 0:
         return np.zeros(0, dtype=np.int64)
 
-    dt_idx = pd.DatetimeIndex(raw_dates)
+    dt_idx = pd.DatetimeIndex(raw_dates).dropna()
+    if len(dt_idx) == 0:
+        return np.zeros(0, dtype=np.int64)
     if dt_idx.tz is not None:
         dt_idx = dt_idx.tz_localize(None)
     norm = dt_idx.normalize()
@@ -291,23 +300,29 @@ def build_holiday_window_features(
 
     if dt_idx.tz is not None:
         dt_idx = dt_idx.tz_localize(None)
+    valid_mask = np.logical_not(np.asarray(dt_idx.isna(), dtype=np.bool_))
+    if not bool(np.any(valid_mask)):
+        return {col: np.zeros(n_obs, dtype=float) for col in HOLIDAY_WINDOW_COLUMNS}
     norm_dates = dt_idx.normalize()
     epoch = pd.Timestamp("1970-01-01")
-    d_ord = ((norm_dates - epoch) // pd.Timedelta(days=1)).to_numpy(dtype=np.int64)
+    d_ord = np.zeros(n_obs, dtype=np.int64)
+    d_ord[valid_mask] = ((norm_dates[valid_mask] - epoch) // pd.Timedelta(days=1)).to_numpy(
+        dtype=np.int64
+    )
 
-    h_ord = extract_holiday_day_ordinals(holiday_df, ref_dates=norm_dates)
+    h_ord = extract_holiday_day_ordinals(holiday_df, ref_dates=norm_dates[valid_mask])
     if len(h_ord) == 0:
         return {col: np.zeros(n_obs, dtype=float) for col in HOLIDAY_WINDOW_COLUMNS}
 
     # Strictly upcoming holiday: h_ord > d_ord (side="right")
     idx_next = np.searchsorted(h_ord, d_ord, side="right")
-    has_next = idx_next < len(h_ord)
+    has_next = valid_mask & (idx_next < len(h_ord))
     safe_next = np.minimum(idx_next, len(h_ord) - 1)
     dist_to_next = np.where(has_next, h_ord[safe_next] - d_ord, np.iinfo(np.int64).max)
 
     # Strictly preceding holiday: h_ord < d_ord (side="left" - 1)
     idx_prev = np.searchsorted(h_ord, d_ord, side="left") - 1
-    has_prev = idx_prev >= 0
+    has_prev = valid_mask & (idx_prev >= 0)
     safe_prev = np.maximum(idx_prev, 0)
     dist_since_prev = np.where(has_prev, d_ord - h_ord[safe_prev], np.iinfo(np.int64).max)
 

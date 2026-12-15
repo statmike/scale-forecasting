@@ -26,18 +26,19 @@ attributions (``forecast_predictions.explanations``), and GCS tuning/model artif
 from __future__ import annotations
 
 import argparse
-import contextlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from . import staging
 from .batch_infra import BatchInfra
 from .config import RunConfig
+from .config_compute import FamilyCompute
 from .engines import automl_engine
 from .errors import ConfigError, configure_cli_logging, get_logger, require_extra
 from .models import get_model
 from .probes.vocabulary import ProbeHandle
 from .profiling.source import profile_for_run
+from .quota.demands import preflight_automl
 from .registry.header import merge_header_telemetry
 from .registry.ids import make_run_id, vertex_automl_job_id
 from .registry.jobs import update_job
@@ -156,10 +157,19 @@ def submit_automl(
     accelerator_count: int | None = None,
 ) -> tuple[str, str, ProbeHandle]:
     """Execute ``automl`` models on Vertex AI and return ``(run_id, native_id, probe_handle)``."""
+    if not wait:
+        raise ConfigError(
+            "submit_automl does not support wait=False because Vertex AI AutoML training, "
+            "BatchPredictionJob inference, and BigQuery registry writes execute sequentially "
+            "within the launcher; pass wait=True (or run asynchronously via Cloud Composer)."
+        )
+
     settings = settings or Settings.resolve()
     if infra is None:
-        with contextlib.suppress(Exception):
+        try:
             infra = BatchInfra.resolve()
+        except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+            _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
 
     run_id = make_run_id(cfg)
     automl_models = [
@@ -180,8 +190,10 @@ def submit_automl(
 
     config_uri = ""
     if code_bucket:
-        with contextlib.suppress(Exception):
+        try:
             config_uri = staging.stage_config(cfg, run_id, code_bucket)
+        except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+            _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
 
     plan = plan_automl_job(
         cfg,
@@ -199,8 +211,10 @@ def submit_automl(
     )
 
     profile = None
-    with contextlib.suppress(Exception):
+    try:
         profile = profile_for_run(cfg, settings=settings)
+    except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+        _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
 
     sizing_entry = {
         "family": "automl",
@@ -213,7 +227,7 @@ def submit_automl(
         "models": list(plan.models),
         "profile_source": getattr(profile, "source", "static") if profile is not None else "static",
     }
-    with contextlib.suppress(Exception):
+    try:
         merge_header_telemetry(
             run_id,
             {
@@ -222,6 +236,8 @@ def submit_automl(
             },
             settings=settings,
         )
+    except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+        _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
 
     handle = ProbeHandle(
         runtime="vertex_automl",
@@ -229,7 +245,7 @@ def submit_automl(
         region=settings.region,
     )
     if job_id is not None:
-        with contextlib.suppress(Exception):
+        try:
             update_job(
                 job_id,
                 settings=settings,
@@ -238,13 +254,67 @@ def submit_automl(
                     "vertex_automl": plan.to_dict(),
                 },
             )
+        except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+            _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
 
     import time
 
-    _ = wait
+    if cfg.compute.capacity.preflight:
+        try:
+            preflights = preflight_automl(
+                [settings.region],
+                settings.project_id,
+                trainer_machine_type=plan.machine_type,
+                hardware=plan.hardware,
+                gpu_type=plan.gpu_type,
+                accelerator_count=plan.accelerator_count,
+                dataflow_max_workers=plan.max_workers,
+            )
+            pf = preflights.get(settings.region)
+            if pf is not None:
+                for line in pf.render():
+                    _log.info("%s", line)
+                if pf.blocked:
+                    _log.warning(
+                        "AutoML quota preflight detected blocking quota meter(s) in %s: %s",
+                        settings.region,
+                        "; ".join(pf.render()),
+                    )
+        except Exception as _pf_exc:  # noqa: BLE001 - preflight is advisory
+            _log.debug("AutoML quota preflight skipped: %s", _pf_exc)
+
+    # Apply all 6 resolved compute overrides onto an effective frozen config copy so
+    # automl_engine.run() executes with the exact planned hardware/mode/worker/GPU specification.
+    existing_fam = cfg.compute.families.get("automl")
+    fam_payload: dict[str, Any] = existing_fam.model_dump() if existing_fam is not None else {}
+    fam_payload.update(
+        {
+            "runtime": "vertex_automl",
+            "automl_mode": plan.automl_mode,
+            "hardware": plan.hardware,
+            "gpu_type": plan.gpu_type if plan.hardware == "gpu" else None,
+            "machine_type": plan.machine_type,
+            "max_workers": plan.max_workers,
+            "accelerator_count": (
+                plan.accelerator_count
+                if (plan.hardware == "gpu" and plan.accelerator_count > 0)
+                else None
+            ),
+        }
+    )
+    eff_families = dict(cfg.compute.families)
+    eff_families["automl"] = FamilyCompute.model_validate(fam_payload)
+    eff_compute = cfg.compute.model_copy(
+        update={
+            "automl_mode": plan.automl_mode,
+            "families": eff_families,
+        }
+    )
+    eff_cfg = cfg.model_copy(update={"compute": eff_compute})
+
     t_start = time.monotonic()
     outcome = automl_engine.run(
-        cfg,
+        eff_cfg,
         models=automl_models,
         manage_header=manage_header,
         settings=settings,
@@ -274,7 +344,7 @@ def submit_automl(
     if prov_s is None:
         prov_s = round(max(0.0, wall_s - float(exec_s)), 1)
     if job_id is not None:
-        with contextlib.suppress(Exception):
+        try:
             update_job(
                 job_id,
                 settings=settings,
@@ -291,6 +361,8 @@ def submit_automl(
                     },
                 },
             )
+        except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+            _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
 
     return run_id, final_handle.native_id, final_handle
 

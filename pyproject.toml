@@ -1,6 +1,6 @@
 [project]
 name = "scale-forecasting"
-version = "1.10.1"
+version = "1.10.2"
 description = "Time-series forecasting on Google Cloud at any scale: one JSON configuration runs every model family on Dataproc Serverless, Ray, Vertex AI, GKE, Compute Engine, or BigQuery ML and writes forecasts and leaderboards back to BigQuery."
 dynamic = ["readme"]
 # Two different pins, on purpose. `requires-python` is what *the package* installs on: the pure
@@ -310,9 +310,13 @@ substitutions = [
 packages = ["src/scale_forecasting"]
 exclude = ["src/scale_forecasting/**/README.md"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"docker/requirements.txt" = "scale_forecasting/_data/cluster_requirements.txt"
+
 [tool.hatch.build.targets.sdist]
 only-include = [
     "src/scale_forecasting",
+    "docker/requirements.txt",
     "README.md",
     "CHANGELOG.md",
 ]

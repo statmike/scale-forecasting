@@ -241,9 +241,38 @@ def run_ensemble(config_uri: str) -> None:
     settings = Settings.resolve()
 
     if cfg.compute.ensemble.mode == "microbatch":
+        import time
+
+        from .registry.header import header_status
+
         base_families = plan_dag(cfg).families  # every base family; excludes the ensemble node
+        t_poll_start = time.monotonic()
+        max_wait_s = float(getattr(cfg.compute, "batch_job_wait_seconds", None) or 86400.0)
 
         def upstream_done() -> bool:
+            if time.monotonic() - t_poll_start >= max_wait_s:
+                _log.warning(
+                    "run_ensemble microbatch upstream_done timed out after %.0fs for run %s; "
+                    "stopping drain loop.",
+                    max_wait_s,
+                    run_id,
+                )
+                return True
+            try:
+                hdr_raw = header_status(run_id, settings=settings)
+            except Exception as _hdr_exc:  # noqa: BLE001 - best-effort header status guard
+                _log.debug("run_ensemble header status check skipped: %s", _hdr_exc)
+                hdr_raw = None
+            if hdr_raw is not None:
+                hdr_status = str(hdr_raw).upper()
+                if hdr_status in _TERMINAL_STATUSES:
+                    _log.info(
+                        "run_ensemble microbatch upstream_done observed terminal header status "
+                        "%s for run %s.",
+                        hdr_status,
+                        run_id,
+                    )
+                    return True
             rows = read_run_jobs(run_id, settings=settings)
             statuses = {r["family"]: r.get("status") for r in rows}
             return all(statuses.get(family) in _TERMINAL_STATUSES for family in base_families)
@@ -279,7 +308,13 @@ def finalize_run(config_uri: str) -> None:
     run_dag = plan_dag(cfg)
 
     rows = read_run_jobs(run_id, settings=settings)
-    statuses = {r["family"]: r.get("status") for r in rows}
+    # Seed every planned family with None so failed/unstarted upstream cluster tasks never look
+    # like an empty dict -> COMPLETED (P0-4).
+    statuses: dict[str, str | None] = dict.fromkeys(run_dag.families)
+    if run_dag.ensemble_enabled:
+        statuses["ensemble"] = None
+    for row in rows:
+        statuses[str(row["family"])] = row.get("status")
     status = combined_run_status(statuses, ensemble_enabled=run_dag.ensemble_enabled)
     runtime_seconds = max((r.get("runtime_seconds") or 0.0 for r in rows), default=0.0)
     native = run_dag.native_job
@@ -418,6 +453,7 @@ def delete_spark_cluster(config_uri: str, ti: Any = None) -> None:
         try:
             teardown_shared_cluster(name, region, settings)
         except Exception as exc:  # noqa: BLE001 - keep tearing down; re-raised below
+            _log.warning("shared Spark cluster teardown failed for %s (%s): %s", name, region, exc)
             first_error = first_error or exc
     if first_error is not None:
         raise first_error
@@ -459,6 +495,32 @@ def _apply_autofocus_proposal(
     return RunConfig.model_validate(next_raw)
 
 
+def _json_score(val: Any) -> float | None:
+    """Convert a score to an RFC 8259 JSON-safe float (``None`` for ``NaN``/``±inf``)."""
+    import math
+
+    if val is None:
+        return None
+    try:
+        fval = float(val)
+    except (TypeError, ValueError):
+        return None
+    return fval if math.isfinite(fval) else None
+
+
+def _parse_score(val: Any) -> float:
+    """Parse an XCom score (``None`` or numeric) into a float (``NaN`` if absent/non-finite)."""
+    import math
+
+    if val is None:
+        return float("nan")
+    try:
+        fval = float(val)
+    except (TypeError, ValueError):
+        return float("nan")
+    return fval if math.isfinite(fval) else float("nan")
+
+
 def autofocus_pass_1(
     config_uri: str,
     *,
@@ -469,10 +531,11 @@ def autofocus_pass_1(
     max_passes: int = 3,
 ) -> dict[str, Any]:
     """Run Pass 1 of an `autofocus` tournament in Airflow and return branch proposals for XCom."""
-    from .auto import inspect_panel_for_auto
-    from .auto_policy import propose_autofocus_dag_branches, propose_autofocus_pass
     from .config import load_config_uri
     from .models import list_models
+    from .policy.autofocus_dag import propose_autofocus_dag_branches
+    from .policy.autofocus_rules import propose_autofocus_pass
+    from .policy.panel_profiler import inspect_panel_for_auto
     from .sdk import Forecaster
 
     cfg = load_config_uri(config_uri)
@@ -492,7 +555,7 @@ def autofocus_pass_1(
     if session is None or not session.passes:
         return {
             "pass_1_run_id": f_p1.run_id,
-            "pass_1_score": float("nan"),
+            "pass_1_score": None,
             "pass_1_model": "naive_seasonal",
             "should_continue": False,
             "proposed_branches": {},
@@ -556,7 +619,7 @@ def autofocus_pass_1(
             }
     return {
         "pass_1_run_id": p1.run_id,
-        "pass_1_score": p1.champion_score,
+        "pass_1_score": _json_score(p1.champion_score),
         "pass_1_model": p1.champion_model,
         "decision_metric": session.decision_metric,
         "tier": tier,
@@ -613,11 +676,11 @@ def autofocus_branch(
     b_score = float("nan")
     b_model = rev.best_overall.model_type if rev.best_overall is not None else "naive_seasonal"
     if rev.best_overall is not None and rev.best_overall.score is not None:
-        b_score = float(rev.best_overall.score)
+        b_score = _parse_score(rev.best_overall.score)
     elif rev.models and rev.models[0].score is not None:
-        b_score = float(rev.models[0].score)
+        b_score = _parse_score(rev.models[0].score)
         b_model = rev.models[0].model_type
-    p1_score = float(state.get("pass_1_score", float("nan")))
+    p1_score = _parse_score(state.get("pass_1_score"))
     beat_p1 = bool(
         math.isfinite(b_score) and (not math.isfinite(p1_score) or b_score < p1_score - 1e-6)
     )
@@ -627,7 +690,7 @@ def autofocus_branch(
         "executed": True,
         "run_id": b_run_id,
         "champion_model": b_model,
-        "champion_score": b_score,
+        "champion_score": _json_score(b_score),
         "beat_pass_1": beat_p1,
         "config_dict": b_entry["config_dict"],
         "proposal": b_entry.get("proposal", {}),
@@ -645,9 +708,9 @@ def autofocus_synthesis(
     import math
 
     from . import main as _main_mod
-    from .auto import inspect_panel_for_auto
-    from .auto_policy import propose_autofocus_synthesis_pass
     from .config import RunConfig
+    from .policy.autofocus_dag import propose_autofocus_synthesis_pass
+    from .policy.panel_profiler import inspect_panel_for_auto
     from .registry.ids import make_run_id
     from .review import review_run
     from .settings import Settings
@@ -673,14 +736,14 @@ def autofocus_synthesis(
     champ_run_id = str(state["pass_1_run_id"])
     champ_pass_id = "1"
     champ_model = str(state.get("pass_1_model", "naive_seasonal"))
-    champ_score = float(state.get("pass_1_score", float("nan")))
+    champ_score = _parse_score(state.get("pass_1_score"))
     p1_score = champ_score
 
     branch_outcomes: list[dict[str, Any]] = []
     for b_res in b_list:
         if not b_res.get("executed"):
             continue
-        b_sc = float(b_res.get("champion_score", float("nan")))
+        b_sc = _parse_score(b_res.get("champion_score"))
         if math.isfinite(b_sc) and (not math.isfinite(champ_score) or b_sc < champ_score - 1e-6):
             champ_score = b_sc
             champ_run_id = str(b_res["run_id"])
@@ -723,7 +786,7 @@ def autofocus_synthesis(
             _main_mod.run(s_cfg, settings=settings)
             rev = review_run(s_run_id, settings=settings)
             s_score = (
-                float(rev.best_overall.score)
+                _parse_score(rev.best_overall.score)
                 if (rev.best_overall is not None and rev.best_overall.score is not None)
                 else float("nan")
             )
@@ -745,7 +808,7 @@ def autofocus_synthesis(
         "champion_run_id": champ_run_id,
         "champion_pass_id": champ_pass_id,
         "champion_model": champ_model,
-        "champion_score": champ_score,
+        "champion_score": _json_score(champ_score),
         "delta_vs_pass1_pct": delta_pct,
         "n_winning_branches": len(branch_outcomes),
     }

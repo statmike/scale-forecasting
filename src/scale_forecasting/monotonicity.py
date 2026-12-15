@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import numbers
 from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
+
+from .errors import is_importable
 
 if TYPE_CHECKING:
     import numpy as np
@@ -40,6 +43,20 @@ MONOTONICITY_AUDIT_COLUMNS: tuple[str, ...] = (
 )
 
 
+# Registered models with native monotonic sign-constraint support mapped to their
+# upstream probe module so `list_monotonic_models()` stays a pure Layer-0 leaf
+# without importing `.models`.
+_MONOTONE_MODEL_PACKAGES: Mapping[str, str] = MappingProxyType(
+    {
+        "catboost": "catboost",
+        "lightgbm": "lightgbm",
+        "random_forest": "sklearn",
+        "regression_lags": "scipy",
+        "xgboost": "xgboost",
+    }
+)
+
+
 def list_monotonic_models(*, available_only: bool = False) -> list[str]:
     """Return sorted registered model names supporting training-time monotonic constraints.
 
@@ -51,12 +68,9 @@ def list_monotonic_models(*, available_only: bool = False) -> list[str]:
         Sorted list of canonical model names with
         ``BaseModel.supports_monotonic_constraints == True``.
     """
-    from .models import list_models
-
-    return list_models(
-        available_only=available_only,
-        supports_monotonic_constraints=True,
-    )
+    if not available_only:
+        return sorted(_MONOTONE_MODEL_PACKAGES)
+    return sorted(name for name, pkg in _MONOTONE_MODEL_PACKAGES.items() if is_importable(pkg))
 
 
 _PRICE_EXACT: frozenset[str] = frozenset(
@@ -189,8 +203,22 @@ def infer_monotonic_constraints(columns: Sequence[str]) -> dict[str, int]:
         if (
             lower in _PROMO_EXACT
             or lower in {"hdd", "cdd"}
-            or lower.startswith(("promo_", "promotion_", "discount_", "markdown_", "hdd_", "cdd_"))
+            or lower.startswith(
+                (
+                    "promo_",
+                    "promotion_",
+                    "discount_",
+                    "markdown_",
+                    "hdd_",
+                    "cdd_",
+                    "competitor_",
+                    "rival_",
+                    "cross_price",
+                )
+            )
             or lower.endswith(("_promo", "_promotion", "_discount", "_markdown"))
+            or ("competitor" in lower and "price" in lower)
+            or ("rival" in lower and "price" in lower)
         ):
             inferred[clean] = 1
             continue
@@ -356,15 +384,24 @@ def fit_sign_constrained_ridge(
 
     x_arr = np.asarray(x, dtype=float)
     y_arr = np.asarray(y, dtype=float).ravel()
+    if x_arr.ndim != 2 or x_arr.shape[0] != y_arr.shape[0]:
+        raise ValueError(
+            f"fit_sign_constrained_ridge expects matching X {x_arr.shape} and y {y_arr.shape}."
+        )
+    finite_rows = np.all(np.isfinite(x_arr), axis=1) & np.isfinite(y_arr)
+    if not np.any(finite_rows):
+        return np.zeros(x_arr.shape[1] + 1, dtype=float)
+    x_arr = x_arr[finite_rows]
+    y_arr = y_arr[finite_rows]
     n_samples, n_features = x_arr.shape
     xb = np.hstack([np.ones((n_samples, 1), dtype=float), x_arr])
     reg_alpha = max(float(alpha), 0.0)
 
-    c_list = (
-        [int(c) for c in constraint_vec[:n_features]]
-        if constraint_vec is not None
-        else [0] * n_features
-    )
+    if constraint_vec is not None:
+        raw_vec = [int(c) for c in constraint_vec[:n_features]]
+        c_list = raw_vec + [0] * max(0, n_features - len(raw_vec))
+    else:
+        c_list = [0] * n_features
     has_constraints = any(c != 0 for c in c_list)
 
     if not has_constraints:
@@ -392,7 +429,12 @@ def fit_sign_constrained_ridge(
     from scipy.optimize import lsq_linear
 
     result = lsq_linear(a_aug, y_aug, bounds=(lb, ub), method="trf")
+    if not result.success or not np.all(np.isfinite(result.x)):
+        result = lsq_linear(a_aug, y_aug, bounds=(lb, ub), method="bvls")
     w = np.asarray(result.x, dtype=float).copy()
+    if not np.all(np.isfinite(w)):
+        w = np.zeros(n_features + 1, dtype=float)
+        w[0] = float(np.mean(y_arr))
     for idx, sign in enumerate(c_list):
         if (sign == 1 and w[idx + 1] < 0.0) or (sign == -1 and w[idx + 1] > 0.0):
             w[idx + 1] = 0.0
@@ -413,8 +455,8 @@ def infer_shock_sign_from_spec(spec: Any) -> int:
             f = float(s[1:].strip())
             return 1 if f > 1.0 else (-1 if f < 1.0 else 0)
         if s.startswith("="):
-            v = float(s[1:].strip())
-            return 1 if v > 0.0 else (-1 if v <= 0.0 else 0)
+            # Absolute override ("=8.50") cannot determine increase vs. decrease without baseline.
+            return 0
         if s.startswith(("+", "-")):
             d = float(s)
             return 1 if d > 0.0 else (-1 if d < 0.0 else 0)
@@ -429,7 +471,7 @@ def infer_shock_sign_from_spec(spec: Any) -> int:
             if op in ("add", "delta", "+"):
                 return 1 if val > 0.0 else (-1 if val < 0.0 else 0)
             if op in ("set", "override", "="):
-                return 1 if val > 0.0 else (-1 if val <= 0.0 else 0)
+                return 0
         if "factor" in spec:
             f = float(spec["factor"])
             return 1 if f > 1.0 else (-1 if f < 1.0 else 0)
@@ -515,18 +557,32 @@ def audit_scenario_monotonicity(
             if dirs and all(d == dirs[0] for d in dirs):
                 expected_dir = dirs[0]
 
-        if expected_dir == 0 and {"price", "baseline_price"}.issubset(grp.columns):
-            p_diff = (
-                pd.to_numeric(grp["price"], errors="coerce")
-                - pd.to_numeric(grp["baseline_price"], errors="coerce")
-            ).dropna()
-            if not p_diff.empty:
-                mean_p_diff = float(p_diff.mean())
-                if abs(mean_p_diff) > 1e-12:
-                    p_c = eff_constraints.get("price", eff_constraints.get("price_index", -1))
-                    sh_sign = 1 if mean_p_diff > 0.0 else -1
-                    expected_dir = int(p_c * sh_sign)
-                    shocked_cov = "price"
+        if expected_dir == 0:
+            # Inspect realized scenario vs. baseline covariate deltas dynamically.
+            candidate_covs: list[str] = []
+            if scenarios and scen_str in scenarios:
+                candidate_covs.extend(str(c) for c in scenarios[scen_str])
+            for default_cov in ("price", "price_index", "promo", "promo_flag"):
+                if default_cov not in candidate_covs:
+                    candidate_covs.append(default_cov)
+            for col_name in candidate_covs:
+                base_col = f"baseline_{col_name}"
+                if {col_name, base_col}.issubset(grp.columns):
+                    c_diff = (
+                        pd.to_numeric(grp[col_name], errors="coerce")
+                        - pd.to_numeric(grp[base_col], errors="coerce")
+                    ).dropna()
+                    if not c_diff.empty:
+                        mean_c_diff = float(c_diff.mean())
+                        if abs(mean_c_diff) > 1e-12:
+                            c_sign = eff_constraints.get(col_name)
+                            if c_sign is None:
+                                c_sign = infer_monotonic_constraints([col_name]).get(col_name, 0)
+                            if c_sign != 0:
+                                sh_sign = 1 if mean_c_diff > 0.0 else -1
+                                expected_dir = int(c_sign * sh_sign)
+                                shocked_cov = col_name
+                                break
 
         if expected_dir == 0:
             s_low = scen_str.lower()
@@ -555,6 +611,9 @@ def audit_scenario_monotonicity(
         v_rate = float(n_viol / n_cells)
         max_v = float(viol_mags.max()) if n_cells > 0 else 0.0
         mean_d = float(deltas.mean())
+        audit_status = (
+            "INDETERMINATE" if expected_dir == 0 else ("PASS" if n_viol == 0 else "VIOLATION")
+        )
         rows.append(
             {
                 "model_type": mtype_str,
@@ -566,7 +625,7 @@ def audit_scenario_monotonicity(
                 "violation_rate": v_rate,
                 "max_violation": max_v,
                 "mean_delta_yhat": mean_d,
-                "status": "PASS" if n_viol == 0 else "VIOLATION",
+                "status": audit_status,
             }
         )
 

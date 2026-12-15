@@ -2176,8 +2176,9 @@ def test_t1_f8_practitioner_assessment_question_3_causal_guardrails() -> None:
 
     # Case 5: Recommends f.promo_elasticity_df() in Q3 recommendation and f.assess() report
     assert "promo_elasticity_df" in str(q3_row["recommendation"])
-    full_assess = f.assess()
+    full_assess = f.assess_text()
     assert "promo_elasticity_df" in full_assess
+    assert "promo_elasticity_df" in f.assess().report_text
 
 
 def test_t1_f9_practitioner_assessment_question_5_three_modes_and_simplex() -> None:

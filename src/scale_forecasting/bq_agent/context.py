@@ -1,131 +1,34 @@
-"""Strict BigQuery Registry & Source Scope Discovery + `geminidataanalytics` Context Builder.
+"""Strict BigQuery Registry & Source Scope Discovery and Context Builder.
 
-Builds the complete ``GoogleCloudGeminidataanalyticsV1Context`` payload for a registered BigQuery
-Conversational Analytics Agent (`DataAgent`), enforcing strict object-level scoping:
-
-- **Included:** Only the 5 canonical `REGISTRY_TABLE_NAMES` and 11 canonical `VIEW_NAMES` in the
-  target registry dataset (plus any explicitly federated ``additional_registries``) and the
-  verified ``source_table``s discovered from ``run_registry.raw_config`` (`$.data.source_table`).
-- **Excluded:** Unrelated user tables, staging tables, or ephemeral AutoML tables
-  (``_sf_automl_train_*``, ``_sf_automl_infer_*``) that happen to share the same BigQuery dataset.
+Builds the ``GoogleCloudGeminidataanalyticsV1Context`` payload for a BigQuery
+Conversational Analytics Agent, strictly scoped to canonical registry tables,
+analytical views, and verified source tables from ``run_registry.raw_config``.
 """
 
 from __future__ import annotations
 
 import logging
-import re
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from ..errors import ConfigError
 from ..registry.ddl import REGISTRY_TABLE_NAMES
 from ..registry.tables import bigquery_client
 from ..registry.views import VIEW_NAMES
-from .glossary import build_context_glossary_terms
+from .contracts import BQAgentScope, IncludeSourcesMode, ScopedTableRef
+from .glossary_terms import build_context_glossary_terms
 from .golden_queries import build_golden_queries, format_example_queries_for_context
+from .identifiers import (
+    INVALID_BQ_IDENTIFIER_RE,
+    parse_table_fqn,
+    validate_bq_identifier_part,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
 logger = logging.getLogger(__name__)
 
-IncludeSourcesMode = Literal["auto", "none", "explicit"]
-
-_INVALID_BQ_IDENTIFIER_RE = re.compile(r"[`\s\x00-\x1f\x7f;\"'\\/]")
-
-
-def _validate_bq_identifier_part(value: str, label: str) -> str:
-    """Reject empty strings, backticks, whitespace, control chars, or SQL delimiters."""
-    if (
-        not value
-        or _INVALID_BQ_IDENTIFIER_RE.search(value)
-        or (label != "project_id" and "." in value)
-    ):
-        raise ConfigError(
-            f"Invalid BigQuery {label} {value!r}: must be non-empty and must not contain "
-            "backticks, whitespace, control characters, or SQL delimiters."
-        )
-    return value
-
-
-@dataclass(frozen=True)
-class ScopedTableRef:
-    """One verified BigQuery table or view included in the `DataAgent` scope."""
-
-    project_id: str
-    dataset_id: str
-    table_id: str
-    role: Literal["registry_table", "registry_view", "source_table"]
-
-    def __post_init__(self) -> None:
-        _validate_bq_identifier_part(self.project_id, "project_id")
-        _validate_bq_identifier_part(self.dataset_id, "dataset_id")
-        _validate_bq_identifier_part(self.table_id, "table_id")
-
-    @property
-    def fqn(self) -> str:
-        return f"{self.project_id}.{self.dataset_id}.{self.table_id}"
-
-    def to_api_ref(self) -> dict[str, str]:
-        return {
-            "projectId": self.project_id,
-            "datasetId": self.dataset_id,
-            "tableId": self.table_id,
-        }
-
-
-@dataclass(frozen=True)
-class BQAgentScope:
-    """Resolved strict scope for a BigQuery Registry `DataAgent`."""
-
-    project_id: str
-    dataset_id: str
-    registry_tables: tuple[ScopedTableRef, ...]
-    registry_views: tuple[ScopedTableRef, ...]
-    source_tables: tuple[ScopedTableRef, ...]
-
-    def __post_init__(self) -> None:
-        _validate_bq_identifier_part(self.project_id, "project_id")
-        _validate_bq_identifier_part(self.dataset_id, "dataset_id")
-
-    @property
-    def all_objects(self) -> tuple[ScopedTableRef, ...]:
-        return (*self.registry_tables, *self.registry_views, *self.source_tables)
-
-    @property
-    def physical_tables(self) -> tuple[ScopedTableRef, ...]:
-        """Physical/Iceberg tables eligible for Knowledge Catalog DataProfile scans (no views)."""
-        return (*self.registry_tables, *self.source_tables)
-
-
-def parse_table_fqn(
-    raw_ref: str,
-    *,
-    default_project_id: str,
-    default_dataset_id: str,
-) -> tuple[str, str, str] | None:
-    """Parse ``table``, ``dataset.table``, or ``project.dataset.table`` into a 3-tuple."""
-    cleaned = raw_ref.strip()
-    if not cleaned or cleaned.startswith("<") or _INVALID_BQ_IDENTIFIER_RE.search(cleaned):
-        return None
-    parts = cleaned.split(".")
-    if any(not p for p in parts):
-        return None
-    if len(parts) == 1:
-        res = (default_project_id, default_dataset_id, parts[0])
-    elif len(parts) == 2:
-        res = (default_project_id, parts[0], parts[1])
-    elif len(parts) == 3:
-        res = (parts[0], parts[1], parts[2])
-    else:
-        return None
-    try:
-        _validate_bq_identifier_part(res[0], "project_id")
-        _validate_bq_identifier_part(res[1], "dataset_id")
-        _validate_bq_identifier_part(res[2], "table_id")
-    except ConfigError:
-        return None
-    return res
+_validate_bq_identifier_part = validate_bq_identifier_part
 
 
 def table_exists(client: Any, fqn: str) -> bool:
@@ -155,20 +58,16 @@ def discover_registry_scope(
     additional_registries: Sequence[str] = (),
     client: Any = None,
 ) -> BQAgentScope:
-    """Discover the exact allowlisted registry tables, views, and active source tables.
-
-    Never calls ``list_tables`` across a dataset, guaranteeing that ephemeral staging tables or
-    unrelated tables in the same dataset are strictly excluded.
-    """
+    """Discover allowlisted registry tables, views, and active source tables."""
     if include_sources not in ("auto", "none", "explicit"):
         raise ConfigError(
             f"include_sources must be 'auto', 'none', or 'explicit'; got {include_sources!r}"
         )
 
-    _validate_bq_identifier_part(project_id, "project_id")
-    _validate_bq_identifier_part(dataset_id, "dataset_id")
+    validate_bq_identifier_part(project_id, "project_id")
+    validate_bq_identifier_part(dataset_id, "dataset_id")
     src_default_ds = (
-        _validate_bq_identifier_part(default_source_dataset_id, "default_source_dataset_id")
+        validate_bq_identifier_part(default_source_dataset_id, "default_source_dataset_id")
         if default_source_dataset_id is not None
         else dataset_id
     )
@@ -178,15 +77,15 @@ def discover_registry_scope(
         cleaned = extra.strip()
         if not cleaned:
             continue
-        if _INVALID_BQ_IDENTIFIER_RE.search(cleaned):
+        if INVALID_BQ_IDENTIFIER_RE.search(cleaned):
             raise ConfigError(f"additional_registries entry contains invalid characters: {extra!r}")
         parts = cleaned.split(".")
         if len(parts) == 1:
-            pair = (project_id, _validate_bq_identifier_part(parts[0], "dataset_id"))
+            pair = (project_id, validate_bq_identifier_part(parts[0], "dataset_id"))
         elif len(parts) == 2:
             pair = (
-                _validate_bq_identifier_part(parts[0], "project_id"),
-                _validate_bq_identifier_part(parts[1], "dataset_id"),
+                validate_bq_identifier_part(parts[0], "project_id"),
+                validate_bq_identifier_part(parts[1], "dataset_id"),
             )
         else:
             raise ConfigError(
@@ -214,6 +113,7 @@ def discover_registry_scope(
                 seen_fqns.add(fqn)
 
     candidate_sources: list[tuple[str, str, str]] = []
+    discovered_ts_id_cols: dict[str, str] = {}
     if include_sources == "explicit":
         for raw_src in source_tables or ():
             parsed = parse_table_fqn(
@@ -229,7 +129,9 @@ def discover_registry_scope(
             if rr_fqn not in seen_fqns:
                 continue
             sql = (
-                "SELECT DISTINCT JSON_VALUE(raw_config, '$.data.source_table') AS src "
+                "SELECT DISTINCT "
+                "JSON_VALUE(raw_config, '$.data.source_table') AS src, "
+                "JSON_VALUE(raw_config, '$.data.ts_id_col') AS ts_id_col "
                 f"FROM `{rr_fqn}` "
                 "WHERE raw_config IS NOT NULL"
             )
@@ -240,6 +142,9 @@ def discover_registry_scope(
                 continue
             for row in rows:
                 row_src = row.get("src") if isinstance(row, dict) else row["src"]
+                row_ts_col = (
+                    row.get("ts_id_col") if isinstance(row, dict) else row.get("ts_id_col", None)
+                )
                 if not row_src:
                     continue
                 parsed = parse_table_fqn(
@@ -249,6 +154,14 @@ def discover_registry_scope(
                 )
                 if parsed is not None:
                     candidate_sources.append(parsed)
+                    if row_ts_col and isinstance(row_ts_col, str):
+                        try:
+                            clean_col = validate_bq_identifier_part(row_ts_col.strip(), "ts_id_col")
+                            discovered_ts_id_cols[f"{parsed[0]}.{parsed[1]}.{parsed[2]}"] = (
+                                clean_col
+                            )
+                        except ConfigError:
+                            logger.debug("Ignoring invalid ts_id_col %r in raw_config", row_ts_col)
 
     resolved_sources: list[ScopedTableRef] = []
     for s_proj, s_ds, s_tbl in candidate_sources:
@@ -261,19 +174,30 @@ def discover_registry_scope(
             resolved_sources.append(ScopedTableRef(s_proj, s_ds, s_tbl, "source_table"))
             seen_fqns.add(fqn)
 
+    source_ts_pairs = tuple(
+        (ref.fqn, discovered_ts_id_cols[ref.fqn])
+        for ref in resolved_sources
+        if ref.fqn in discovered_ts_id_cols
+    )
+
     return BQAgentScope(
         project_id=project_id,
         dataset_id=dataset_id,
         registry_tables=tuple(reg_tables),
         registry_views=tuple(reg_views),
         source_tables=tuple(resolved_sources),
+        source_ts_id_cols=source_ts_pairs,
     )
 
 
 def build_schema_relationships(scope: BQAgentScope) -> list[dict[str, Any]]:
-    """Build explicit `SchemaRelationship` join edges across scoped registry & source objects."""
+    """Build explicit ``SchemaRelationship`` join edges across scoped registry objects."""
+    # Filter by both project_id AND dataset_id so cross-project additional registries
+    # with the same dataset name never overwrite primary project table FQNs.
     existing = {
-        ref.table_id: ref.fqn for ref in scope.all_objects if ref.dataset_id == scope.dataset_id
+        ref.table_id: ref.fqn
+        for ref in scope.all_objects
+        if ref.project_id == scope.project_id and ref.dataset_id == scope.dataset_id
     }
     relationships: list[dict[str, Any]] = []
 
@@ -291,25 +215,11 @@ def build_schema_relationships(scope: BQAgentScope) -> list[dict[str, Any]]:
             }
         )
 
-    for child in (
-        "run_jobs",
-        "forecast_metadata",
-        "forecast_predictions",
-        "backtest_oof",
-        "v_run_summary",
-        "v_run_jobs",
-        "v_model_leaderboard",
-        "v_backtest_coverage",
-        "v_model_leaderboard_comparable",
-        "v_fva_waterfall",
-        "v_horizon_decay",
-        "v_bias_and_exceptions",
-        "v_anomalies",
-        "v_feature_attributions",
-        "v_executive_sop_summary",
-    ):
-        if child != "run_registry":
-            _add_edge("run_registry", child, ["run_id"])
+    child_objects = [
+        name for name in (*REGISTRY_TABLE_NAMES, *VIEW_NAMES) if name != "run_registry"
+    ]
+    for child in child_objects:
+        _add_edge("run_registry", child, ["run_id"])
 
     _add_edge("forecast_metadata", "forecast_predictions", ["run_id", "ts_id", "model_type"])
     _add_edge("forecast_metadata", "backtest_oof", ["run_id", "ts_id", "model_type"])
@@ -317,13 +227,14 @@ def build_schema_relationships(scope: BQAgentScope) -> list[dict[str, Any]]:
     _add_edge("v_executive_sop_summary", "forecast_predictions", ["run_id"])
 
     for src_ref in scope.source_tables:
+        src_ts_col = scope.ts_id_col_for(src_ref.fqn)
         for target_tbl in ("forecast_predictions", "backtest_oof", "v_bias_and_exceptions"):
             target_fqn = existing.get(target_tbl)
             if target_fqn:
                 relationships.append(
                     {
                         "leftSchemaPaths": {"tableFqn": target_fqn, "paths": ["ts_id"]},
-                        "rightSchemaPaths": {"tableFqn": src_ref.fqn, "paths": ["ts_id"]},
+                        "rightSchemaPaths": {"tableFqn": src_ref.fqn, "paths": [src_ts_col]},
                         "sources": ["BIGQUERY_TABLE_CONSTRAINTS"],
                         "confidenceScore": 1.0,
                     }
@@ -332,10 +243,11 @@ def build_schema_relationships(scope: BQAgentScope) -> list[dict[str, Any]]:
 
 
 def build_system_instruction(scope: BQAgentScope) -> str:
-    """Build the domain system instruction teaching the BigQuery `DataAgent` how to query."""
+    """Build the domain system instruction teaching the BigQuery ``DataAgent``."""
     ds = f"{scope.project_id}.{scope.dataset_id}"
+    n_views = len(VIEW_NAMES)
     src_list = (
-        ", ".join(f"`{r.fqn}`" for r in scope.source_tables)
+        ", ".join(f"`{ref.fqn}`" for ref in scope.source_tables)
         if scope.source_tables
         else "none attached (`include_sources='none'` or no runs recorded yet)"
     )
@@ -348,15 +260,15 @@ def build_system_instruction(scope: BQAgentScope) -> str:
         f"your SQL to the newest completed run in `{ds}.v_run_summary` (`ORDER BY IF(status = "
         "'COMPLETED', 0, 1), created_at DESC LIMIT 1`), and always name that `run_id` and its "
         "`created_at` timestamp in your explanation.\n"
-        "2. QUERY CURATED `v_*` VIEWS FIRST: Always prefer the 11 pre-deduplicated analytical "
-        "views over raw append-only tables:\n"
+        f"2. QUERY CURATED `v_*` VIEWS FIRST: Always prefer the {n_views} pre-deduplicated "
+        "analytical views over raw append-only tables:\n"
         f"   - `{ds}.v_executive_sop_summary`: one-row executive scorecard per run (winning "
         "champion_model, champion_pooled_wape, fva_relative_lift_pct, total_forecast_units, "
         "exception_rate, n_gpu_waste_jobs).\n"
         f"   - `{ds}.v_model_leaderboard_comparable`: apples-to-apples holdout-fold pooled WAPE "
         "and pooled MAE ranking across base models, ensembles, and reconciled variants.\n"
         f"   - `{ds}.v_fva_waterfall`: Forecast Value Added across 6 pipeline complexity stages.\n"
-        f"   - `{ds}.v_bias_and_exceptions`: planner triage queue with Trigg's `tracking_signal`, "
+        f"   - `{ds}.v_bias_and_exceptions`: planner triage queue with `tracking_signal`, "
         "`sbc_class`, `is_exception`, and `exception_reason`.\n"
         f"   - `{ds}.v_horizon_decay`: accuracy and coverage by lead-time `horizon_step`.\n"
         f"   - `{ds}.v_anomalies`: historical demand spikes/dips (`|residual_zscore| >= 2.5`).\n"
@@ -378,7 +290,7 @@ def build_system_instruction(scope: BQAgentScope) -> str:
 
 
 def build_published_context(scope: BQAgentScope) -> dict[str, Any]:
-    """Assemble the full `GoogleCloudGeminidataanalyticsV1Context` JSON payload for ``scope``."""
+    """Assemble the full ``GoogleCloudGeminidataanalyticsV1Context`` JSON payload."""
     default_src = scope.source_tables[0].fqn if scope.source_tables else None
     golden = build_golden_queries(
         scope.project_id,

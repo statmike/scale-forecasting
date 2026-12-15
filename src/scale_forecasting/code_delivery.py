@@ -53,6 +53,7 @@ _REPO_ROOT = _SRC_DIR.parent
 _REQUIREMENTS_CANDIDATES = (
     _REPO_ROOT / "docker" / "requirements.txt",
     _SRC_DIR / "docker" / "requirements.txt",
+    _PKG_ROOT / "_data" / "cluster_requirements.txt",
 )
 
 # torch's x86_64/linux pin is the CUDA-12.6 local build (``torch==2.13.0+cu126``) for the Vertex T4
@@ -208,6 +209,8 @@ VERTEX_BOOTSTRAP_CODE: str = (
     "argv = sys.argv[1:]\n"
     "idx = argv.index('--package-uri')\n"
     "uri = argv[idx + 1]\n"
+    "if not uri.startswith('gs://') or '/' not in uri[5:]:\n"
+    "    raise ValueError(f'Invalid --package-uri: {uri!r}')\n"
     "rest = argv[:idx] + argv[idx + 2:]\n"
     "b, p = uri[5:].split('/', 1)\n"
     "zp = os.path.join(td, 'scale_forecasting.zip')\n"
@@ -218,7 +221,8 @@ VERTEX_BOOTSTRAP_CODE: str = (
 )
 
 RAY_GKE_BOOTSTRAP_CODE: str = (
-    "import os, secrets, subprocess, sys, tempfile, time, zipfile, google.cloud.storage as gcs\n"
+    "import os, secrets, stat, subprocess, sys, tempfile, time, zipfile\n"
+    "import google.cloud.storage as gcs\n"
     "td = tempfile.mkdtemp(prefix='sf_ray_gke_')\n"
     "os.environ.setdefault('MPLCONFIGDIR', os.path.join(td, 'mpl'))\n"
     "if not os.access(os.getcwd(), os.W_OK):\n"
@@ -226,12 +230,21 @@ RAY_GKE_BOOTSTRAP_CODE: str = (
     "argv = sys.argv[1:]\n"
     "idx = argv.index('--package-uri')\n"
     "uri = argv[idx + 1]\n"
+    "if not uri.startswith('gs://') or '/' not in uri[5:]:\n"
+    "    raise ValueError(f'Invalid --package-uri: {uri!r}')\n"
     "rest = argv[:idx] + argv[idx + 2:]\n"
     "b, p = uri[5:].split('/', 1)\n"
     "zp = os.path.join(td, 'scale_forecasting.zip')\n"
     "gcs.Client().bucket(b).blob(p).download_to_filename(zp)\n"
-    "code_dir = os.path.join(td, 'code')\n"
+    "code_dir = os.path.realpath(os.path.join(td, 'code'))\n"
+    "os.makedirs(code_dir, exist_ok=True)\n"
     "with zipfile.ZipFile(zp, 'r') as zf:\n"
+    "    for info in zf.infolist():\n"
+    "        if stat.S_ISLNK(info.external_attr >> 16):\n"
+    "            raise ValueError(f'Refusing symlink in package zip: {info.filename!r}')\n"
+    "        target = os.path.realpath(os.path.join(code_dir, info.filename))\n"
+    "        if target != code_dir and not target.startswith(code_dir + os.sep):\n"
+    "            raise ValueError(f'Refusing zip-slip entry: {info.filename!r}')\n"
     "    zf.extractall(code_dir)\n"
     "py_path = os.environ.get('PYTHONPATH', '')\n"
     "os.environ['PYTHONPATH'] = f'{code_dir}:{py_path}' if py_path else code_dir\n"
@@ -251,12 +264,15 @@ RAY_GKE_BOOTSTRAP_CODE: str = (
     "    import ray\n"
     "    ray.init(address=os.environ['RAY_ADDRESS'])\n"
     "    deadline = time.time() + 600\n"
+    "    alive = []\n"
     "    while time.time() < deadline:\n"
     "        alive = [n for n in ray.nodes() if n.get('Alive')]\n"
     "        if len(alive) >= expected:\n"
     "            break\n"
     "        time.sleep(2)\n"
     "    ray.shutdown()\n"
+    "    if len(alive) < expected:\n"
+    "        raise TimeoutError(f'Only {len(alive)}/{expected} Ray nodes joined within 600s')\n"
     "from scale_forecasting.ray_entry import main\n"
     "try:\n"
     "    main(rest)\n"
@@ -266,32 +282,45 @@ RAY_GKE_BOOTSTRAP_CODE: str = (
 )
 
 RAY_GKE_WORKER_BOOTSTRAP_CODE: str = (
-    "import os, socket, subprocess, sys, tempfile, time, zipfile, google.cloud.storage as gcs\n"
+    "import os, socket, stat, subprocess, sys, tempfile, time, zipfile\n"
+    "import google.cloud.storage as gcs\n"
     "td = tempfile.mkdtemp(prefix='sf_ray_worker_')\n"
     "os.environ.setdefault('MPLCONFIGDIR', os.path.join(td, 'mpl'))\n"
     "if not os.access(os.getcwd(), os.W_OK):\n"
     "    os.chdir(td)\n"
     "uri = os.environ['SF_PACKAGE_URI']\n"
+    "if not uri.startswith('gs://') or '/' not in uri[5:]:\n"
+    "    raise ValueError(f'Invalid SF_PACKAGE_URI: {uri!r}')\n"
     "b, p = uri[5:].split('/', 1)\n"
     "zp = os.path.join(td, 'scale_forecasting.zip')\n"
     "gcs.Client().bucket(b).blob(p).download_to_filename(zp)\n"
-    "code_dir = os.path.join(td, 'code')\n"
+    "code_dir = os.path.realpath(os.path.join(td, 'code'))\n"
+    "os.makedirs(code_dir, exist_ok=True)\n"
     "with zipfile.ZipFile(zp, 'r') as zf:\n"
+    "    for info in zf.infolist():\n"
+    "        if stat.S_ISLNK(info.external_attr >> 16):\n"
+    "            raise ValueError(f'Refusing symlink in package zip: {info.filename!r}')\n"
+    "        target = os.path.realpath(os.path.join(code_dir, info.filename))\n"
+    "        if target != code_dir and not target.startswith(code_dir + os.sep):\n"
+    "            raise ValueError(f'Refusing zip-slip entry: {info.filename!r}')\n"
     "    zf.extractall(code_dir)\n"
     "py_path = os.environ.get('PYTHONPATH', '')\n"
     "os.environ['PYTHONPATH'] = f'{code_dir}:{py_path}' if py_path else code_dir\n"
     "head_addr = os.environ['SF_RAY_HEAD_ADDRESS']\n"
     "host, port_s = head_addr.rsplit(':', 1)\n"
     "port = int(port_s)\n"
-    "resolved_addr = head_addr\n"
+    "resolved_addr = None\n"
     "deadline = time.time() + 600\n"
     "while time.time() < deadline:\n"
     "    try:\n"
-    "        with socket.create_connection((host, port), timeout=5):\n"
-    "            resolved_addr = f'{socket.gethostbyname(host)}:{port}'\n"
+    "        with socket.create_connection((host, port), timeout=5) as sock:\n"
+    "            peer_ip = sock.getpeername()[0]\n"
+    "            resolved_addr = f'[{peer_ip}]:{port}' if ':' in peer_ip else f'{peer_ip}:{port}'\n"
     "            break\n"
     "    except OSError:\n"
     "        time.sleep(2)\n"
+    "if resolved_addr is None:\n"
+    "    raise TimeoutError(f'Ray head {head_addr!r} unreachable after 600s')\n"
     "subprocess.run(\n"
     "    [\n"
     "        '/opt/venv/bin/ray', 'start', f'--address={resolved_addr}',\n"
@@ -318,11 +347,9 @@ def verify_version_parity(
     """
     import os
 
-    import scale_forecasting
+    from .errors import ConfigError, get_logger, package_version
 
-    from .errors import ConfigError, get_logger
-
-    current_ver = scale_forecasting.__version__
+    current_ver = package_version()
     resolved_worker = (worker_version or current_ver).strip()
     resolved_launcher = (
         launcher_version or os.environ.get("SF_LAUNCHER_VERSION") or current_ver

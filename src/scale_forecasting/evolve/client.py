@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
@@ -32,7 +33,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..errors import ConfigError, get_logger, require_modules
-from .sandbox import validate_candidate_ast
 from .targets import (
     build_mutation_prompt,
     deterministic_mock_candidates,
@@ -160,7 +160,7 @@ def probe_alphaevolve_access(
             body_text = ""
             try:
                 body_text = exc.read().decode("utf-8", errors="replace")
-            except Exception:  # noqa: BLE001 - best-effort error body decode
+            except (OSError, UnicodeDecodeError):
                 body_text = str(exc)
             raise ConfigurationError(
                 _format_alphaevolve_entitlement_error(
@@ -232,7 +232,7 @@ def probe_alphaevolve_access(
         body_text = ""
         try:
             body_text = exc.read().decode("utf-8", errors="replace")
-        except Exception:  # noqa: BLE001 - best-effort error body read
+        except (OSError, UnicodeDecodeError):
             body_text = str(exc)
         raise ConfigurationError(
             _format_alphaevolve_entitlement_error(resolved_project, location, exc.code, body_text)
@@ -306,12 +306,16 @@ class AlphaEvolveClient:
             body_text = ""
             try:
                 body_text = exc.read().decode("utf-8", errors="replace")
-            except Exception:  # noqa: BLE001 - best-effort body decode
+            except (OSError, UnicodeDecodeError):
                 body_text = str(exc)
-            raise ConfigurationError(
-                _format_alphaevolve_entitlement_error(
-                    self.project_id, self.location, exc.code, body_text
-                )
+            if exc.code in (401, 403, 404):
+                raise ConfigurationError(
+                    _format_alphaevolve_entitlement_error(
+                        self.project_id, self.location, exc.code, body_text
+                    )
+                ) from exc
+            raise RuntimeError(
+                f"AlphaEvolve REST call to {url} failed with HTTP {exc.code}: {body_text[:400]}"
             ) from exc
 
     def create_experiment(
@@ -342,6 +346,32 @@ class AlphaEvolveClient:
         self._experiment_name = exp_name
         return {"name": exp_name, **resp}
 
+    @staticmethod
+    def _validate_experiment_url(exp: str, action: str) -> str:
+        """Validate ``exp`` and build a strict Discovery Engine HTTPS URL (prevents SSRF/token "
+        "leak)."""
+        clean = exp.strip()
+        if ".." in clean or "?" in clean or "#" in clean or any(c.isspace() for c in clean):
+            raise ConfigurationError(f"Invalid AlphaEvolve experiment identifier: {exp!r}")
+        if clean.startswith("http://"):
+            raise ConfigurationError(
+                f"Refusing plaintext HTTP AlphaEvolve endpoint {exp!r}; "
+                "HTTPS Discovery Engine required."
+            )
+        if clean.startswith("https://"):
+            prefix = "https://discoveryengine.googleapis.com/v1alpha/"
+            if not clean.startswith(prefix):
+                raise ConfigurationError(
+                    f"AlphaEvolve endpoint must start with {prefix!r}, got {exp!r}."
+                )
+            return f"{clean}:{action}"
+        if not re.fullmatch(
+            r"projects/[A-Za-z0-9_-]+/locations/[A-Za-z0-9_-]+/alphaEvolveExperiments/[A-Za-z0-9_-]+",
+            clean.lstrip("/"),
+        ):
+            raise ConfigurationError(f"Invalid AlphaEvolve experiment resource name: {exp!r}")
+        return f"https://discoveryengine.googleapis.com/v1alpha/{clean.lstrip('/')}:{action}"
+
     def acquire_programs(
         self,
         experiment_name: str | None = None,
@@ -353,12 +383,7 @@ class AlphaEvolveClient:
             raise ConfigurationError(
                 "create_experiment() must be called before acquire_programs()."
             )
-        if exp.startswith(("http://", "https://")):
-            url = f"{exp}:acquirePrograms"
-        else:
-            url = (
-                f"https://discoveryengine.googleapis.com/v1alpha/{exp.lstrip('/')}:acquirePrograms"
-            )
+        url = self._validate_experiment_url(exp, "acquirePrograms")
         resp = self._post_json(url, {"programCount": max(1, int(count))})
         programs = resp.get("programs", [])
         if isinstance(programs, list) and programs:
@@ -376,13 +401,7 @@ class AlphaEvolveClient:
             raise ConfigurationError(
                 "create_experiment() must be called before submit_evaluations()."
             )
-        if exp.startswith(("http://", "https://")):
-            url = f"{exp}:submitProgramsEvaluations"
-        else:
-            url = (
-                "https://discoveryengine.googleapis.com/v1alpha/"
-                f"{exp.lstrip('/')}:submitProgramsEvaluations"
-            )
+        url = self._validate_experiment_url(exp, "submitProgramsEvaluations")
         return self._post_json(
             url,
             {"programEvaluations": [dict(e) for e in evaluations]},
@@ -407,13 +426,10 @@ class AlphaEvolveClient:
         if programs and "code" in programs[0]:
             raw_code = str(programs[0]["code"])
             try:
-                injected = inject_evolve_block(spec.seed_code, raw_code)
-                if validate_candidate_ast(injected).valid:
-                    return injected
-            except Exception as exc:  # noqa: BLE001 - fallback when raw program is malformed
-                _log.debug("Acquired AlphaEvolve program failed AST validation: %s", exc)
-            cands = deterministic_mock_candidates(spec.target, count=max(1, generation))
-            return cands[(generation - 1) % len(cands)]
+                return inject_evolve_block(spec.seed_code, raw_code)
+            except Exception as exc:  # noqa: BLE001 - return raw code so evaluator records rejected_ast
+                _log.warning("Acquired AlphaEvolve program could not be injected cleanly: %r", exc)
+                return raw_code
         _ = (diagnostics, generation)
         return parent_code
 
@@ -423,8 +439,11 @@ class AlphaEvolveClient:
         code: str,
         score: float,
         diagnostics: Mapping[str, Any] | None = None,
+        *,
+        generation: int = 1,
     ) -> None:
         """Report candidate evaluation fitness back to Discovery Engine AlphaEvolve."""
+        _ = generation
         if self._experiment_name is None:
             return
         self.submit_evaluations(
@@ -504,6 +523,10 @@ class IslandPopulationBuffer:
         return min(all_cands, key=lambda c: c.score) if all_cands else None
 
 
+class _RecitationBlockedError(RuntimeError):
+    """Raised when Vertex AI blocks candidate generation due to recitation detection."""
+
+
 class VertexGeminiEvolutionClient:
     """Backup non-default evolution transport using standard Vertex AI Gemini.
 
@@ -549,62 +572,148 @@ class VertexGeminiEvolutionClient:
         )
         return self._genai_client
 
+    @staticmethod
+    def _is_recitation_finish_reason(reason: Any) -> bool:
+        """Return True when a Gemini candidate finish reason indicates recitation blocking."""
+        if reason is None:
+            return False
+        raw = getattr(reason, "name", None)
+        label = str(raw if isinstance(raw, str) else reason).strip().upper()
+        return label in {"RECITATION", "FINISH_REASON_RECITATION"} or label.endswith(
+            (".RECITATION", ".FINISH_REASON_RECITATION")
+        )
+
+    @classmethod
+    def _raise_if_recitation_blocked(
+        cls,
+        candidates: Any,
+        candidate_model: str,
+    ) -> None:
+        """Raise an explicit error if any candidate was blocked for recitation."""
+        if not isinstance(candidates, Sequence) or isinstance(candidates, (str, bytes, bytearray)):
+            return
+        for cand in candidates:
+            reason = (
+                cand.get("finishReason")
+                if isinstance(cand, Mapping)
+                else getattr(cand, "finish_reason", None)
+            )
+            if cls._is_recitation_finish_reason(reason):
+                _log.warning(
+                    "Vertex AI blocked response for %s due to recitation check (%s).",
+                    candidate_model,
+                    reason,
+                )
+                raise _RecitationBlockedError(
+                    f"Vertex AI Gemini blocked generation for {candidate_model} "
+                    "due to recitation check (FINISH_REASON_RECITATION)."
+                )
+
     def _generate_text(self, system_instruction: str, prompt: str) -> str:
-        """Call Vertex AI Gemini via ``google.genai`` (with regional fallback if preview 404)."""
-        combined_prompt = f"{system_instruction}\n\n{prompt}"
+        """Call Vertex AI Gemini via ``google.genai`` with system instruction separation."""
+        models_to_try = [self.model_name]
+        if not self._custom_genai_client and "gemini-2.5-flash" not in models_to_try:
+            models_to_try.append("gemini-2.5-flash")
+        last_exc: Exception | None = None
         try:
             client = self._get_or_create_genai_client()
-            models_to_try = [self.model_name]
-            if not self._custom_genai_client and "gemini-2.5-flash" not in models_to_try:
-                models_to_try.append("gemini-2.5-flash")
+            gen_cfg: Any = {
+                "temperature": self.temperature,
+                "system_instruction": system_instruction,
+            }
+            if not self._custom_genai_client:
+                try:
+                    from google.genai import types as genai_types
+
+                    gen_cfg = genai_types.GenerateContentConfig(
+                        temperature=self.temperature,
+                        system_instruction=system_instruction,
+                    )
+                except (ImportError, AttributeError):
+                    gen_cfg = {
+                        "temperature": self.temperature,
+                        "system_instruction": system_instruction,
+                    }
             for idx, candidate_model in enumerate(models_to_try):
                 try:
                     resp = client.models.generate_content(
                         model=candidate_model,
-                        contents=combined_prompt,
+                        contents=prompt,
+                        config=gen_cfg,
+                    )
+                    self._raise_if_recitation_blocked(
+                        getattr(resp, "candidates", None),
+                        candidate_model,
                     )
                     text = getattr(resp, "text", None)
                     if isinstance(text, str) and text.strip():
                         return text
-                    if isinstance(resp, Mapping) and "text" in resp:
-                        return str(resp["text"])
-                except Exception as exc:  # noqa: BLE001 - fallback when regional endpoint returns 404 for preview model
+                    if isinstance(resp, Mapping):
+                        self._raise_if_recitation_blocked(
+                            resp.get("candidates"),
+                            candidate_model,
+                        )
+                        if "text" in resp:
+                            return str(resp["text"])
+                except _RecitationBlockedError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - retry fallback model on preview 404
+                    last_exc = exc
+                    _log.warning(
+                        "Vertex AI generate_content failed for %s: %r", candidate_model, exc
+                    )
                     if idx + 1 < len(models_to_try):
                         continue
-                    _log.debug("Vertex AI generate_content fallback triggered: %s", exc)
+            if last_exc is not None:
+                raise RuntimeError(
+                    f"Vertex AI Gemini generation failed across {models_to_try}: {last_exc}"
+                ) from last_exc
+            return ""
         except ImportError:
             token = _get_adc_bearer_token(self.project_id)
-            url = (
-                f"https://{self.region}-aiplatform.googleapis.com/v1/"
-                f"projects/{self.project_id}/locations/{self.region}/"
-                f"publishers/google/models/{self.model_name}:generateContent"
-            )
-            payload = {
-                "contents": [
-                    {
-                        "role": "user",
-                        "parts": [{"text": combined_prompt}],
-                    }
-                ],
-                "generationConfig": {"temperature": self.temperature},
-            }
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/json",
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=30.0) as http_resp:
-                body = json.loads(http_resp.read().decode("utf-8", errors="replace"))
-                cands = body.get("candidates", [])
-                if cands:
-                    parts = cands[0].get("content", {}).get("parts", [])
-                    if parts and "text" in parts[0]:
-                        return str(parts[0]["text"])
-        return ""
+            for idx, candidate_model in enumerate(models_to_try):
+                url = (
+                    f"https://{self.region}-aiplatform.googleapis.com/v1/"
+                    f"projects/{self.project_id}/locations/{self.region}/"
+                    f"publishers/google/models/{candidate_model}:generateContent"
+                )
+                payload = {
+                    "systemInstruction": {"parts": [{"text": system_instruction}]},
+                    "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                    "generationConfig": {"temperature": self.temperature},
+                }
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "x-goog-user-project": self.project_id,
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=30.0) as http_resp:
+                        body = json.loads(http_resp.read().decode("utf-8", errors="replace"))
+                        cands = body.get("candidates", [])
+                        self._raise_if_recitation_blocked(cands, candidate_model)
+                        if cands:
+                            parts = cands[0].get("content", {}).get("parts", [])
+                            if parts and "text" in parts[0]:
+                                return str(parts[0]["text"])
+                except _RecitationBlockedError:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+                    _log.warning(
+                        "Vertex REST generateContent failed for %s: %r", candidate_model, exc
+                    )
+                    if idx + 1 < len(models_to_try):
+                        continue
+                    raise RuntimeError(
+                        f"Vertex AI Gemini REST generation failed across {models_to_try}: {exc}"
+                    ) from exc
+            return ""
 
     def propose_candidate(
         self,
@@ -630,17 +739,14 @@ class VertexGeminiEvolutionClient:
         )
         raw_response = self._generate_text(spec.system_instruction, prompt)
         if not raw_response.strip():
-            # Fallback to deterministic candidate if model response is empty
-            cands = deterministic_mock_candidates(spec.target, count=max(1, generation))
-            return cands[(generation - 1) % len(cands)]
+            raise RuntimeError(
+                f"Vertex AI Gemini returned an empty mutation response for target={spec.target!r}"
+            )
         try:
-            injected = inject_evolve_block(spec.seed_code, raw_response)
-            if validate_candidate_ast(injected).valid:
-                return injected
-        except Exception as exc:  # noqa: BLE001 - malformed LLM block falls back cleanly
-            _log.debug("Vertex Gemini candidate block failed AST validation: %s", exc)
-        cands = deterministic_mock_candidates(spec.target, count=max(1, generation))
-        return cands[(generation - 1) % len(cands)]
+            return inject_evolve_block(spec.seed_code, raw_response)
+        except Exception as exc:  # noqa: BLE001 - surface malformed code to evaluator rejected_ast
+            _log.warning("Vertex Gemini candidate block could not be injected cleanly: %r", exc)
+            return raw_response
 
     def record_evaluation(
         self,

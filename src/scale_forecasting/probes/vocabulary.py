@@ -21,10 +21,10 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
 from ..capacity import AWAITING_CAPACITY
+from ..registry.time_parse import parse_ts
 
 if TYPE_CHECKING:
     from ..settings import Settings
@@ -155,8 +155,10 @@ class ProbeHandle:
         raw = row.get("probe_handle")
         if not raw:
             return None
-        blob = json.loads(raw) if isinstance(raw, str) else raw
         try:
+            blob = json.loads(raw) if isinstance(raw, str) else raw
+            if not isinstance(blob, dict):
+                return None
             return cls(
                 runtime=blob["runtime"],
                 native_id=blob["native_id"],
@@ -167,7 +169,7 @@ class ProbeHandle:
                 # Hydrated from the row (not the blob) to bound the BigQuery job-history scan.
                 created_at=row.get("started_at") or row.get("created_at"),
             )
-        except (KeyError, TypeError):
+        except (KeyError, TypeError, ValueError):
             return None
 
 
@@ -208,6 +210,40 @@ class CancelResult:
     stopped: bool
     already_gone: bool
     detail: str = ""
+    already_completed: bool = False
+    already_failed: bool = False
+
+
+@dataclass(frozen=True)
+class FamilyVerdict:
+    """Reconciled truth for one family: registry state versus live runtime state.
+
+    Lives in ``probes.vocabulary`` so ``review.progress`` and ``probes.reconcile``
+    share the verdict contract without forming an import cycle.
+    """
+
+    family: str
+    runtime: str | None
+    registry_status: str | None
+    native_state: str | None
+    exists: bool | None
+    verdict: str
+    disagreement: bool
+    n_done: int
+    n_expected: int | None
+    detail: str
+    telemetry: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ProbeReport:
+    """Reconciled snapshot for a run: header status plus one verdict per family."""
+
+    run_id: str
+    status: str | None
+    escalated: bool
+    families: tuple[FamilyVerdict, ...]
+    disagreement: bool
 
 
 class RuntimeProbe(Protocol):
@@ -227,23 +263,7 @@ class RuntimeProbe(Protocol):
     def cancel(self, handle: ProbeHandle, *, settings: Settings) -> CancelResult: ...
 
 
-def _parse_ts(value: Any) -> datetime | None:
-    """Coerce a registry timestamp (a ``datetime`` from the BigQuery client, or an ISO string) to a
-    timezone-aware ``datetime`` in UTC, or ``None`` when it isn't parseable — so staleness math
-    never trips on a malformed value (it just declines to escalate)."""
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        dt = value
-    elif isinstance(value, str):
-        try:
-            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-    else:
-        return None
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
-
+_parse_ts = parse_ts
 
 AWAITING_CAPACITY = _AWAITING_CAPACITY
 
@@ -254,8 +274,3 @@ EMITTED = _EMITTED
 REGISTRY_RUNNING = _REGISTRY_RUNNING
 
 TERMINAL = _TERMINAL
-
-
-def parse_ts(*args: Any, **kwargs: Any) -> Any:
-    """Shared internal helper delegating to `_parse_ts`."""
-    return _parse_ts(*args, **kwargs)

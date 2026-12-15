@@ -15,6 +15,7 @@ archive (`_resolve_cluster_deps`), and the upload of the script (`_stage_cluster
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from .batch_infra import ENV_VENV_ARCHIVE as _ENV_VENV_ARCHIVE
@@ -35,10 +36,12 @@ if TYPE_CHECKING:
 # env as the container path — the model libraries (statsmodels, xgboost, …) live inside it.
 _VENV_DIR = "/opt/sf-venv"
 _VENV_PYTHON = f"{_VENV_DIR}/bin/python"
-_VENV_JOB_PROPERTIES = {
-    "spark.pyspark.python": _VENV_PYTHON,
-    "spark.pyspark.driver.python": _VENV_PYTHON,
-}
+_VENV_JOB_PROPERTIES = MappingProxyType(
+    {
+        "spark.pyspark.python": _VENV_PYTHON,
+        "spark.pyspark.driver.python": _VENV_PYTHON,
+    }
+)
 
 # Cluster metadata keys the init action reads to know what to fetch + where to unpack it. Metadata
 # rides on the cluster (not the job), so it's available to the init action at create time on every
@@ -60,10 +63,11 @@ if [[ -z "${{ARCHIVE_URI}}" || -z "${{VENV_DIR}}" ]]; then
   echo "sf venv init: missing venv cluster metadata" >&2
   exit 1
 fi
-mkdir -p "${{VENV_DIR}}"
-gsutil -q cp "${{ARCHIVE_URI}}" /tmp/sf-venv.tar.gz
-tar xzf /tmp/sf-venv.tar.gz -C "${{VENV_DIR}}"
-rm -f /tmp/sf-venv.tar.gz
+TMP_ARCHIVE="$(mktemp -t sf-venv.XXXXXX.tar.gz)"
+trap 'rm -f -- "${{TMP_ARCHIVE}}"' EXIT
+mkdir -p -- "${{VENV_DIR}}"
+gsutil -q cp -- "${{ARCHIVE_URI}}" "${{TMP_ARCHIVE}}"
+tar xzf "${{TMP_ARCHIVE}}" --no-same-owner -C "${{VENV_DIR}}"
 """
 
 

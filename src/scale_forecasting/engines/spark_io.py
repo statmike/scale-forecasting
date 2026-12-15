@@ -593,12 +593,22 @@ def _needed_columns(cfg: RunConfig) -> list[str]:
         if cfg.hierarchy.enabled
         else []
     )
+    extra_cols = [
+        c
+        for c in (
+            cfg.features.censored_col,
+            cfg.output.floor_col,
+            cfg.output.cap_col,
+        )
+        if c
+    ]
     wanted = [
         cfg.data.ts_id_col,
         cfg.data.date_col,
         cfg.data.target_col,
         *cfg.features.all_covariates,
         *hierarchy_cols,
+        *extra_cols,
     ]
     seen: set[str] = set()
     out: list[str] = []

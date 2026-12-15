@@ -21,6 +21,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from .catalog import (
@@ -57,11 +58,11 @@ _SERVERLESS_CPU_CORES = (4, 8, 16)
 # ``task.resource.gpu.amount = 1/cores`` against ``executor.resource.gpu.amount`` devices,
 # so tasks-per-device is ``cores / gpus``. Choosing cores IS choosing the fraction.
 _SERVERLESS_L4_CORES = (4, 8, 12, 16, 24, 48, 96)
-_SERVERLESS_L4_GPUS_PER_EXECUTOR = {4: 1, 8: 1, 12: 1, 16: 1, 24: 2, 48: 4, 96: 8}
+_SERVERLESS_L4_GPUS_PER_EXECUTOR = MappingProxyType({4: 1, 8: 1, 12: 1, 16: 1, 24: 2, 48: 4, 96: 8})
 
 # ``(spark.executor.memory + spark.executor.memoryOverhead) / cores`` must land in this band.
 _SERVERLESS_MIN_MB_PER_CORE = 1024
-_SERVERLESS_MAX_MB_PER_CORE = {"standard": 7424, "premium": 24576}
+_SERVERLESS_MAX_MB_PER_CORE = MappingProxyType({"standard": 7424, "premium": 24576})
 
 # The GPU table replaces that ceiling with a *per-config maximum* on ``spark.executor.memory``
 # alone, and Google publishes one worked figure rather than a table: 13384 MB at L4/4-core.

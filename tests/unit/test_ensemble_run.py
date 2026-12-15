@@ -498,7 +498,7 @@ def test_every_ensemble_source_read_filters_to_the_base_models(table: str, colum
     # `ensemble_mean` back as if it were a base model and blends consensuses of consensuses. The
     # filter is in the shared builder precisely so it cannot be forgotten on one call site.
     sql = base_read_sql("p.ds", table, columns, "'theta', 'xgboost'", "")
-    assert "WHERE run_id = @run_id AND model_type IN ('theta', 'xgboost')" in sql
+    assert "WHERE run_id = @run_id AND model_type IN UNNEST(@models)" in sql
     assert f"FROM `p.ds.{table}`" in sql
 
 
@@ -513,7 +513,7 @@ def test_the_base_read_scopes_to_a_microbatch_and_keeps_the_extra_clause() -> No
     )
     # Both clauses land, and the model filter still precedes them — one WHERE, no stray AND.
     assert sql.endswith(
-        "WHERE run_id = @run_id AND model_type IN ('theta') "
+        "WHERE run_id = @run_id AND model_type IN UNNEST(@models) "
         "AND fold_id IS NULL AND ts_id IN UNNEST(@ts_ids)"
     )
     assert sql.count("WHERE") == 1

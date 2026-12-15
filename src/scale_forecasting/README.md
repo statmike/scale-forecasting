@@ -1,111 +1,179 @@
 # `scale_forecasting` Package (`src/scale_forecasting/`)
 
-`scale_forecasting` is structured around **one capability per file** and a strict separation between **pure planning/math** and **cloud I/O**. Every execution surface — local Python, Dataproc Spark (Serverless and GCE Clusters), Ray on Vertex AI, Vertex AI `CustomJob`, Compute Engine (`gce`), Google Kubernetes Engine (`gke`), and Cloud Composer (Airflow) — imports this exact package and runs the same per-series unit of work ([`worker.run_cell`](./worker.py)).
+This package implements the entire `scale-forecasting` platform around **one capability per file** and a strict boundary between **pure offline planning/math** and **cloud I/O**. Every execution surface — local Python, Dataproc Spark, Ray, Vertex AI `CustomJob`, Compute Engine (GCE), Google Kubernetes Engine (GKE), Vertex AI AutoML, BigQuery ML, and Cloud Composer — imports this same package and runs the shared per-series unit of work ([`worker.run_cell`](./worker/__init__.py)).
 
-The package root ([`__init__.py`](./__init__.py)) uses a PEP 562 lazy `__getattr__` loader so importing `scale_forecasting` never pulls in heavy optional dependencies (`pyspark`, `ray`, `torch`, `neuralprophet`) until the specific module or model is requested.
+The package root ([`__init__.py`](./__init__.py)) uses a PEP 562 lazy `__getattr__` loader so importing `scale_forecasting` never pulls in heavy optional dependencies (`pyspark`, `ray`, `torch`, `neuralprophet`) until a caller explicitly requests them.
 
 ```mermaid
-flowchart TB
-    subgraph entry["Entry Surfaces"]
-        sdk["Python SDK<br/>sdk.py (Forecaster · Registry) · workbench.py (WorkbenchMixin)<br/>review.py · playground.py · report.py"]
-        cli["CLI & Orchestrator<br/>main.py · dag.py · router.py<br/>airflow_emit.py · airflow_tasks.py"]
-        direct["Direct Worker & Runners<br/>worker.py (run_cell)<br/>engines/spark_io.py · engines/ray_io.py · engines/vertex_engine.py"]
+flowchart TD
+    subgraph entry["1. Entry Surfaces"]
+        sdk["Python SDK & Workbench<br/>sdk/ · workbench/ · review/<br/>playground/ · report/"]
+        cli["CLI, Auto & AI Agents<br/>main.py · cli.py · autoforecast/<br/>mcp_server/ · surfaces/ · airflow"]
+        direct["Direct Worker & Engines<br/>worker/ · engines/spark_io.py<br/>engines/ray_io.py · vertex_engine.py"]
     end
 
-    subgraph plan["Planning, Profiling & Sizing"]
-        cfg["Configuration & Settings<br/>config.py · settings.py · identity.py"]
-        prof["Workload Profiling<br/>profiling/ · validation.py"]
-        res["Fleet Sizing & Quotas<br/>resources/ · quota.py · capacity.py<br/>compute_fallback.py · hardware.py"]
+    subgraph plan["2. Planning, Profiling & Sizing"]
+        cfg["Config & Settings<br/>config*.py · settings.py<br/>identity.py · workload.py"]
+        prof["Profiling & Validation<br/>profiling/ · validation.py<br/>planning/ · policy/"]
+        res["Sizing, Quotas & Hardware<br/>resources/ · quota/ · capacity.py<br/>compute_fallback.py · hardware.py"]
     end
 
-    subgraph submit["Runtime Submission & Lifecycle"]
-        sub["Job Launchers<br/>job_launch.py · submitters.py · staging.py<br/>code_delivery.py · shared_clusters.py"]
-        spark_sub["Spark Submitters<br/>submit.py · cluster_submit.py<br/>dataproc_cluster.py · cluster_deps.py"]
-        ray_sub["Ray, Vertex, GCE, GKE & AutoML Submitters<br/>ray_submit.py · ray_cluster.py · ray_jobs.py<br/>vertex_submit.py · gce_submit.py · gke_submit.py · automl_submit.py"]
-        probes["Runtime Probes & Repair<br/>probes/ · retry_run.py · retry_policy.py"]
+    subgraph submit["3. Cloud Submission & Probes"]
+        sub["Launch & Code Delivery<br/>orchestrator.py · dag.py · router.py<br/>job_launch.py · staging.py · code_delivery.py"]
+        runtimes["Runtime Submitters<br/>submit.py · cluster_submit.py · ray_submit.py<br/>vertex_submit.py · gce/ · gke/ · automl_submit.py"]
+        probes["Probes, Clusters & Repair<br/>probes/ · clusters/ · shared_clusters.py<br/>retry_run.py · retry_policy.py"]
     end
 
-    subgraph core["Per-Series & Panel Forecasting Core"]
-        eng["Execution Engines<br/>engines/ (Spark · Ray · Vertex/GCE/GKE · Vertex AutoML · BigQuery)"]
-        wf["Feature, Causal Guardrail, Similarity, Backtest, Reconciliation, Risk & Prescriptive Core<br/>features.py · simplex.py · monotonicity.py · holiday_window.py · cold_start.py · similarity.py · elasticity.py<br/>backtest.py · calibration.py · aci.py · copula.py · reconciliation.py · temporal_reconciliation.py<br/>goal_seek.py · inventory_optimizer.py · scenario_optimizer.py · hpo.py · ensembler.py · ensemble_run.py · diagnostics.py · scenarios.py"]
-        mod["Models & Metrics<br/>models/ (37 models) · metrics/ (21 metrics)"]
+    subgraph core["4. Forecasting & Prescriptive Core"]
+        eng["Execution Engines<br/>engines/ (7 runtimes)<br/>ensemble_runner/ · evolve/"]
+        science["Features, Backtest & Risk<br/>features/ · backtest/ · similarity/<br/>reconciliation/ · copula/ · diagnostics/"]
+        mod["Models, Metrics & Solvers<br/>models/ (37 models) · metrics/ (21 metrics)<br/>inventory/ · commercial/ · goal_seek/"]
     end
 
-    reg[("BigQuery Run Registry<br/>registry/ (DDL · Metadata · 11 Views · Ops)<br/>bq_agent/ (Knowledge Catalog · DataAgent)")]
+    reg[("5. BigQuery Run Registry<br/>registry/ (5 tables · 11 views · DDL)<br/>bq_agent/ (Knowledge Catalog · DataAgent)")]
 
-    sdk & cli --> plan
-    plan --> submit
-    submit --> eng
-    direct --> wf
-    eng --> wf --> mod
-    eng & submit --> reg
+    sdk & cli --> cfg & prof & res
+    cfg & prof & res --> sub & runtimes & probes
+    sub & runtimes & probes --> eng
+    direct --> science
+    eng --> science --> mod
+    eng & sub --> reg
 ```
 
 ---
 
-## Subpackages
+## Subpackages (42 Modular Capabilities)
 
-Each subpackage has its own `README.md` with architecture diagrams and module guides:
+Each subpackage below owns a focused domain and ships its own `README.md` with an internal dependency diagram and module table.
+
+### Core Modeling, Metrics, Data & Engines
+
+These six subpackages provide the **37 models**, **21 metrics**, distributed execution engines, worker contract, synthetic benchmark generators, and feature/transform pipelines:
 
 | Subpackage | Purpose |
 | :--- | :--- |
-| **[`models/`](./models/README.md)** | The 37 forecasting models (`statistical`, `ml`, `deep_learning`, `automl`, `native`), the `BaseModel` contract (local, global, and hybrid scopes + two-tier explainability), recursive lag design matrix (`_lag_forecaster.py`), Nixtla `neuralforecast` adapter (`_neuralforecast_base.py`), open-weight foundation adapter (`_foundation_base.py`), Vertex AI AutoML adapter (`_vertex_automl_base.py`), and model registry. |
-| **[`metrics/`](./metrics/README.md)** | The 21 evaluation metrics (16 point metrics + 5 prediction-interval metrics), `BaseMetric` contract, and `METRIC_NAMES` schema driver. |
-| **[`engines/`](./engines/README.md)** | Distributed, single-VM, and managed AutoML engines for Dataproc Spark (`spark_explode.py`, `spark_io.py`), Ray on Vertex AI & GKE (`ray_engine.py`, `ray_io.py`), Vertex AI `CustomJob`, Compute Engine & GKE Indexed Jobs (`vertex_engine.py`), Vertex AI AutoML Tabular Workflows (`automl_engine.py`), and BigQuery SQL (`bigquery_engine.py`, `bigquery_sql.py`). |
-| **[`registry/`](./registry/README.md)** | BigQuery table DDL (`ddl.py`), canonical column & object `OPTIONS(description='...')` metadata (`metadata.py`), deterministic `run_id` hashing (`ids.py`), Storage Write API streaming (`write_api.py`), 11 analytical SQL views (`views.py`), and operator maintenance verbs (`ops.py`). |
-| **[`bq_agent/`](./bq_agent/README.md)** | **Knowledge Catalog** Business Glossary (`44` terms, `<= 8` links/table) & `DataProfile` scans (`scans.py`), strict allowlisted scope discovery (`context.py`), `32` Golden SQL queries (`golden_queries.py`), stateful BigQuery Conversational Analytics `DataAgent` client (`client.py`), and zero-GCP offline router (`offline.py`). |
-| **[`probes/`](./probes/README.md)** | Live runtime-to-registry reconciliation (`reconcile.py`), platform status readers (`runtimes.py`), safe job cancellation (`cancel.py`), and abandoned-row settling (`settle.py`). |
-| **[`resources/`](./resources/README.md)** | Translates measured per-cell resource profiles and regional quotas into concrete executor/worker sizing for Dataproc Serverless, Dataproc Clusters, Ray pools, Vertex `CustomJob`, GCE, GKE, and Vertex AI AutoML. |
-| **[`profiling/`](./profiling/README.md)** | Empirical per-cell CPU, memory, and wall-time measurement (`measure.py`), representative series sampling (`sampling.py`), baseline fallbacks (`baseline.py`), and cost-weighted bucketing (`cost.py`). |
-| **[`data_gen/`](./data_gen/README.md)** | Synthetic multi-archetype time-series panel generator (`generator.py`) and distributed Spark seeding job (`seed_spark.py`). |
-| **[`evolve/`](./evolve/README.md)** | Opt-in AlphaEvolve runtime harness (`Forecaster.evolve` / `python -m scale_forecasting.evolve`) with dual cloud backends (`backend="alphaevolve"` on Gemini Enterprise Discovery Engine `v1alpha` and `backend="vertex_gemini"` backup on standard Vertex AI Gemini + `"mock"` offline), 5 `# EVOLVE-BLOCK` targets (`"features"`, `"ensemble"`, `"model"`, `"policy"`, `"similarity_kernel"`), AST security sandbox (`sandbox.py`), `+1e6` temporal lookahead probe, and 3-Gate Anti-Overfitting Ratchet (`evaluator.py`, `runner.py`). |
+| **[`models/`](./models/README.md)** | All **37 models** across five families (`statistical`, `ml`, `deep_learning`, `automl`, `native`), the `BaseModel` contract (local, global, hybrid, and two-tier explainability), and shared adapters. |
+| **[`metrics/`](./metrics/README.md)** | All **21 metrics** (16 point + 5 prediction-interval metrics), `BaseMetric` contract, shared interval helpers, and the `METRIC_NAMES` schema driver. |
+| **[`engines/`](./engines/README.md)** | Execution engines across all **7 runtimes**: Dataproc Spark, Ray on Vertex AI and GKE, Vertex AI `CustomJob`, GCE Single-VM, GKE Indexed Jobs, Vertex AI AutoML, and BigQuery SQL (`bq_sql/`). |
+| **[`worker/`](./worker/README.md)** | Shared per-series `run_cell()` and cross-series `run_panel_model()` execution units plus covariate/error sanitization used identically locally and in cloud workers. |
+| **[`features/`](./features/README.md)** | Exogenous design-matrix construction, 3-tier covariates, Fourier terms, level shifts, Syntetos–Boylan Classification (SBC) regimes, and composable `@<tag>` variant resolution. |
+| **[`data_gen/`](./data_gen/README.md)** | Synthetic multi-archetype time-series panel generator (`generator.py`), quick offline sample loaders (`samples.py`), and distributed Spark seeding (`seed_spark.py`). |
+
+### Backtesting, Ensembling, Reconciliation & Uncertainty
+
+These eight subpackages implement rolling-origin cross-validation, mathematical and BigQuery-backed ensembling, spatial/temporal/simplex coherence, cold-start transfer, similarity, and joint tail risk:
+
+| Subpackage | Purpose |
+| :--- | :--- |
+| **[`backtest/`](./backtest/README.md)** | Pure offline rolling-origin walk-forward backtest geometry (`expanding`, `sliding`, `expanding_frozen`, `expanding_stale`) and short-series policy runner. |
+| **[`ensembler/`](./ensembler/README.md)** | Pure mathematical forecast blending across calculated (`mean`, `median`, `inverse_error`) and learned (`nnls`, `ridge`, `xgb`) stackers. |
+| **[`ensemble_runner/`](./ensemble_runner/README.md)** | BigQuery-backed ensemble execution, incremental microbatch draining, post-run re-ensembling, and cross-run ensembling. |
+| **[`reconciliation/`](./reconciliation/README.md)** | Spatial hierarchical/grouped reconciliation (`bottom_up`, `top_down`, `middle_out`, `ols`, `wls_struct`, `wls_var`, `mint_shrink`, `mint_nonneg`), Temporal Hierarchies (THieF), and `cross_temporal_mint`. |
+| **[`simplex/`](./simplex/README.md)** | Aitchison compositional market-share transforms (`@transform_clr`, `@transform_ilr`), multiplicative zero replacement, and panel coherence validation. |
+| **[`cold_start/`](./cold_start/README.md)** | New Product Introduction (NPI) Bass, Weibull, and Arps diffusion curves, Stock Keeping Unit (SKU) supersession stitching, and donor-pool shrinkage transfer. |
+| **[`similarity/`](./similarity/README.md)** | Seven-lens multi-modal time-series similarity (`hybrid`, `physics_attractor`, `spectral_phase`, `elastic_dtw`, `minirocket`, `structural_signature`, `foundation_latent`), analog clustering, substitute matching, and emerging-trend detection. |
+| **[`copula/`](./copula/README.md)** | Joint cross-series and cross-horizon Gaussian, Student-$t$, and Iman–Conover copula trajectories, proper scoring rules, and Value at Risk (VaR) / Conditional Value at Risk (CVaR) tail risk. |
+
+### Diagnostics, Prescriptive Optimization & Auto-Forecaster
+
+These 12 subpackages power the Forecaster Workbench: econometric evaluation, causal elasticity, scenario simulation, Mixed-Integer Linear Program (MILP) and Quadratic Program (QP) optimization, autonomous model selection, and code evolution:
+
+| Subpackage | Purpose |
+| :--- | :--- |
+| **[`diagnostics/`](./diagnostics/README.md)** | Forecast Value Added (FVA) significance tests, horizon decay, Trigg bias tracking, anomaly/change-point detection, realized drift, revision stability, and $(s, S)$ inventory policies. |
+| **[`elasticity/`](./elasticity/README.md)** | Double Machine Learning (DML) price/promotion elasticity decomposition (baseline, incremental lift, pull-forward dip, cannibalization, and complementary halo). |
+| **[`scenarios/`](./scenarios/README.md)** | Five-stage counterfactual what-if simulation chaining demand shocks, gross-margin curves, hierarchical reconciliation, and inventory impact. |
+| **[`goal_seek/`](./goal_seek/README.md)** | Constrained Minimum-Trace QP top-down target allocation (`allocate_target`) with locked nodes, capacity bounds, and smoothness penalties. |
+| **[`inventory/`](./inventory/README.md)** | Portfolio-constrained multi-SKU replenishment, simplex size-curve integer pre-pack allocation, and lateral store-to-store rebalancing MILPs. |
+| **[`commercial/`](./commercial/README.md)** | Retail commercial sparse MILPs for lifecycle markdown/perishable clearance, vendor contract volume/rebate tiers, and assortment delisting transference. |
+| **[`scenario_optimization/`](./scenario_optimization/README.md)** | Prescriptive two-stage price and promotional calendar MILP optimizer maximizing margin under cadence and budget constraints. |
+| **[`autoforecast/`](./autoforecast/README.md)** | Glass-Box Auto-Forecaster config compiler (`build_config`), bounded closed-loop `autofocus` controller, and 7-question practitioner trust assessment. |
+| **[`policy/`](./policy/README.md)** | Panel-to-blueprint decision rules, 4-anchor baseline ladder, exposure-tier model/feature routing, and multi-branch `autofocus` Directed Acyclic Graph (DAG) proposals. |
+| **[`benchmark_bank/`](./benchmark_bank/README.md)** | Deterministic 20-panel Synthetic Data-Generating Process (DGP) benchmark generators and 9 real-world public dataset fetchers with atomic caching. |
+| **[`evolve/`](./evolve/README.md)** | Opt-in AlphaEvolve and Vertex AI Gemini `# EVOLVE-BLOCK` code evolution harness with Abstract Syntax Tree (AST) sandbox, `+1e6` lookahead probe, and 3-Gate Anti-Overfitting Ratchet. |
+| **[`report/`](./report/README.md)** | Self-contained interactive HTML and JSON executive report builder (`export_report`). |
+
+### SDK, Workbench, Review, Registry & AI Agent Surfaces
+
+These eight subpackages expose user-facing Python APIs, live monitoring, BigQuery registry persistence, Knowledge Catalog integration, and Model Context Protocol (MCP) tooling:
+
+| Subpackage | Purpose |
+| :--- | :--- |
+| **[`sdk/`](./sdk/README.md)** | Top-level `Forecaster` and `Registry` Python SDK classes coordinating planning, execution, monitoring, repair, and conversational queries. |
+| **[`workbench/`](./workbench/README.md)** | `WorkbenchMixin` and `PlaygroundWorkbenchMixin` binding diagnostics, elasticity, similarity, Adaptive Conformal Inference (ACI), copula, reconciliation, and optimization methods onto `Forecaster`. |
+| **[`playground/`](./playground/README.md)** | Pure-offline single-series and panel bake-off sandbox (`run_model`, `bakeoff`) requiring zero cloud credentials. |
+| **[`review/`](./review/README.md)** | Live run progress monitoring, post-run leaderboard and calibration analysis, two-tier feature attributions, and matplotlib visualizations. |
+| **[`registry/`](./registry/README.md)** | BigQuery Data Definition Language (DDL), column/object descriptions, deterministic `run_id` hashing, Storage Write API streaming, **11 analytical SQL views**, and operator maintenance verbs. |
+| **[`bq_agent/`](./bq_agent/README.md)** | Knowledge Catalog Business Glossary (**44 terms**) and `DataProfile` scans, strict scope discovery, **32 Golden SQL queries**, stateful BigQuery `DataAgent` chat, and offline Q&A router. |
+| **[`surfaces/`](./surfaces/README.md)** | Deterministic generator and drift checker for `run_config.schema.json`, `llms.txt`, `llms-full.txt`, skill reference files, `visual_architecture.md` sync, and release notes. |
+| **[`mcp_server/`](./mcp_server/README.md)** | Built-in `stdio` JSON-RPC 2.0 MCP server (`python -m scale_forecasting.mcp`) exposing 7 read-only resources and **14 tools** with `--allow-launch` guards. |
+
+### Planning, Profiling, Sizing & Cloud Runtime Lifecycle
+
+These eight subpackages translate panel profiles and live regional quotas into sized cluster, VM, and pod submissions with reconciliation probes:
+
+| Subpackage | Purpose |
+| :--- | :--- |
+| **[`planning/`](./planning/README.md)** | Offline run planning, panel feasibility analysis, artifact staging helpers, and dry-run plan inspection. |
+| **[`profiling/`](./profiling/README.md)** | Empirical per-cell CPU/memory/wall-time measurement, representative series sampling, 7-runtime duration and cost prediction, and cost-weighted bucketing. |
+| **[`resources/`](./resources/README.md)** | Machine-type catalog, GPU compatibility validation, and concrete worker/executor sizing across all 7 runtimes. |
+| **[`quota/`](./quota/README.md)** | Live regional CPU and GPU quota inspection and pre-launch headroom checks. |
+| **[`probes/`](./probes/README.md)** | Live runtime-to-registry status reconciliation, job cancellation, and abandoned-row settling. |
+| **[`clusters/`](./clusters/README.md)** | Pure Vertex AI Ray cluster naming, labels, and shared cluster bracket specifications. |
+| **[`gce/`](./gce/README.md)** | Direct GCE Single-VM submission with container boot metadata and triple-redundant zero-orphan auto-delete teardown. |
+| **[`gke/`](./gke/README.md)** | GKE Indexed Job (`gke_mode="job"`) and KubeRay (`gke_mode="ray"`) manifest builders, submission, and pod monitoring. |
 
 ---
 
 ## Top-Level Modules by Role
 
-### 1. User & Orchestration Entrypoints
-- **[`sdk.py`](./sdk.py) & [`workbench.py`](./workbench.py):** The Python SDK (`Forecaster` in `sdk.py` for planning, running, monitoring, probing, cancelling, settling, retrying runs, compiling Glass-Box auto-configs (`build_config`), running closed-loop `autofocus` sessions (`auto`), and running opt-in runtime `# EVOLVE-BLOCK` code evolution (`evolve`), mixed with `WorkbenchMixin` / `PlaygroundWorkbenchMixin` in `workbench.py` for post-run diagnostics, decomposing promo/price elasticity (`promo_elasticity_df`), synthesizing cold-start/NPI transfers (`cold_start_transfer_df`, `plot_cold_start_transfer`), computing time-series similarity & analog clusters (`similarity_df`, `similarity_matrix_df`, `similarity_clusters_df`, `similarity_embeddings_df`, `find_similar_series_df`, `plot_similarity_map`), tracking online ACI intervals (`aci_df`, `plot_aci`), simulating joint copula trajectories & VaR/CVaR tail risk (`sample_trajectories`, `tail_risk_df`, `plot_trajectories`), running full-chain margin/inventory scenarios (`simulate_scenarios`), solving prescriptive price/promo calendars (`optimize_scenario`, `plot_optimal_scenario`), solving lifecycle markdown, perishable expiry, warehouse space reclamation, vendor contract volume, & assortment rationalization MILPs (`optimize_clearance_df`, `plot_clearance_schedule`, `optimize_contract_volume_df`, `optimize_assortment_df`), optimizing multi-SKU portfolio inventory, simplex size-curve integer pre-packs, and lateral store-to-store rebalancing (`optimize_inventory_df`, `plot_inventory_frontier`, `optimize_prepacks_df`, `optimize_rebalancing_df`), reconciling temporal hierarchies (`temporal_reconcile_df`), solving top-down Goal-Seek target allocations (`allocate_target`, `plot_goal_seek`), and exporting executive reports; `Registry` for dataset maintenance).
-- **[`auto.py`](./auto.py) & [`auto_policy.py`](./auto_policy.py):** Glass-Box Auto-Forecaster (`build_config`, `auto_forecast`, `inspect_panel_for_auto`), Observational Astronomy Exposure Tiers (`first_light`, `wide_field`, `deep_sky`, `deep_field`), 5 `n_series` scale regimes (`micro` to `hyperscale`), 4-anchor baseline ladder (`select_default_baselines`), scale-aware hierarchy reconciliation (`select_hierarchy_reconciliation_methods`), Step 0 price/promo `@monotone`, `holiday_window`, compositional simplex (`is_compositional_simplex`), cold-start (`n_cold_start_series`), and similarity cluster (`optimal_similarity_clusters`, `similarity_silhouette_score`, `has_similarity_clusters`) detection, evolutionary decision policy (`select_tier_models_and_features`, `propose_autofocus_pass`, `propose_autofocus_dag_branches` including `@similarity_global`, `@similarity_cold_start`, and `similarity_hierarchy`), and bounded closed-loop `Plan -> Execute -> Observe -> Review -> Re-Plan` (`autofocus=True`) controller.
-- **[`benchmarks.py`](./benchmarks.py):** Deterministic 20-panel Synthetic Data-Generating Process (DGP) Benchmark Suite (`load_benchmark`, `list_benchmarks`, `benchmark_catalog`, `python -m scale_forecasting.benchmarks`) + 9-Dataset Public Open-Data Benchmark Suite (`fetch_public_benchmark`, `list_public_benchmarks`, `public_benchmark_catalog` for M5, Favorita, M4, Monash, and ETT) with known ground-truth signals, true vs. decoy covariates, all-decoy univariate regimes, multi-level hierarchies, hourly multi-seasonality, cold-start launches (`cold_start_short_history`), macro volatility shifts (`regime_shift_volatility_drift`), and oracle future actuals.
-- **[`main.py`](./main.py):** Primary CLI and orchestration entrypoint (`python -m scale_forecasting.main --config ...` and `--auto` / `--init-config`).
-- **[`review.py`](./review.py):** Live run progress monitoring (`monitor_run`), post-run evaluation (`review_run`), two-tier feature attribution analytics (`build_attributions_frame`, `plot_attributions`), and matplotlib visualization helpers.
-- **[`diagnostics.py`](./diagnostics.py), [`elasticity.py`](./elasticity.py), [`goal_seek.py`](./goal_seek.py), [`inventory_optimizer.py`](./inventory_optimizer.py), [`scenario_optimizer.py`](./scenario_optimizer.py), [`clearance_optimizer.py`](./clearance_optimizer.py), [`scenarios.py`](./scenarios.py) & [`report.py`](./report.py):** Econometric Forecast Value Added (`compute_fva`) with Harvey–Leybourne–Newbold (1997) modified Diebold–Mariano & Wilcoxon significance tests, Robinson/Chernozhukov Double/Debiased ML promo & price elasticity decomposition (`compute_promo_elasticity_decomposition` / `promo_elasticity_df`, `summarize_promo_elasticity`, `plot_promo_elasticity`), lead-time horizon decay (`compute_horizon_decay`), Trigg tracking-signal bias audits (`compute_bias_report`), AR(1)-aware temporal/lead-time rollups (`rollup_time`), operational inventory & replenishment policy translators (`compute_inventory_policy`, `plot_inventory_policy`), multi-SKU portfolio-constrained inventory replenishment, simplex size-curve integer pre-pack allocation & lateral store-to-store rebalancing (`optimize_inventory_portfolio`, `plot_inventory_frontier`, `estimate_simplex_size_curves`, `optimize_prepacks`, `optimize_prepacks_df`, `optimize_rebalancing`, `optimize_rebalancing_df`), prescriptive price & promotional calendar optimization (`optimize_scenario`, `plot_optimal_scenario`), lifecycle markdown & perishable expiry MILP, warehouse/shelf space reclamation, vendor contract volume / Take-or-Pay & assortment delisting transference optimization (`optimize_clearance`, `optimize_clearance_df`, `optimize_contract_volume`, `optimize_contract_volume_df`, `optimize_assortment`, `optimize_assortment_df`, `plot_clearance_schedule`), realized accuracy & drift scoring (`compute_realized_accuracy`), cross-run revision stability (`compute_revision_stability`), Top-$N$ exception triage (`compute_exceptions_queue`), top-down Goal-Seek QP target allocation (`allocate_forecast_target`, `summarize_goal_seek`, `plot_goal_seek`), 5-stage full-chain counterfactual scenario simulation (`simulate_scenarios`), and self-contained interactive HTML/JSON reports (`export_report`, `python -m scale_forecasting.report`).
-- **[`playground.py`](./playground.py):** Offline single-series and panel bake-off sandbox (`python -m scale_forecasting.playground`) for testing models, backtests, diagnostics, promo elasticity, cold-start transfer, time-series similarity & analog search, online ACI, copula tail risk, portfolio inventory optimization, simplex pre-pack allocation, lateral store rebalancing, prescriptive scenario optimization, lifecycle clearance, contract volume & assortment delisting optimization, temporal reconciliation, Goal-Seek target allocation, scenarios, and HTML reports without cloud infrastructure.
-- **[`agent_surfaces.py`](./agent_surfaces.py) & [`mcp.py`](./mcp.py):** Single-source generator/drift-checker for JSON Schema, `llms.txt`, `llms-full.txt`, and `skills/scale-forecasting/references/*.md`, local environment readiness probe (`probe_environment`), and built-in `stdio` Model Context Protocol server (`python -m scale_forecasting.mcp`, 14 tools including `ask_forecast_registry`).
-- **[`airflow_emit.py`](./airflow_emit.py) & [`airflow_tasks.py`](./airflow_tasks.py):** Renders any `RunConfig` into a standalone Cloud Composer / Airflow Python DAG (`dag_<run_id>.py`) and provides the task callables it executes.
+### 1. Configuration, Schemas & Entrypoints
 
-### 2. Core Forecasting & Evaluation Pipeline
-- **[`worker.py`](./worker.py):** Defines `run_cell(series, model_name, cfg) -> CellResult` — the single per-series unit of work shared across local, Spark, Ray, Vertex `CustomJob`, GCE, and GKE execution, plus `run_panel_model` for cross-series global/hybrid/`@similarity_global` models.
-- **[`features.py`](./features.py), [`simplex.py`](./simplex.py), [`cold_start.py`](./cold_start.py) & [`similarity.py`](./similarity.py):** Builds historical and future exogenous design matrices (target transforms `log1p`/`boxcox` plus Aitchison compositional `clr`/`ilr` log-ratio transforms with multiplicative zero replacement and Helmert contrast matrices, country holidays, moving-holiday lead/lag windows, Fourier terms, binary-segmentation level shifts, `static_covariates`, `future_covariates`, `past_covariates`, `exog`, `exog_lags`, composable `@<tag>` model variant resolution, cold-start / NPI analog donor transfer `cold_start_transfer_df`, `match_cold_start_donors`, `fit_bass_diffusion`, `fit_weibull_lifecycle`, and 7-lens time-series similarity, Takens phase-space / Kuramoto spectral embeddings, spectral clustering, lead-lag discovery, and launch-prefix kinematic matching `compute_similarity_matrix`, `cluster_by_similarity_df`, `find_similar_series_df`, `match_cold_start_launch_prefix_df`, `plot_similarity_map`).
-- **[`monotonicity.py`](./monotonicity.py):** Economic sign constraint inference (`infer_monotonic_constraints`), config/variant merging (`resolve_monotonic_constraints`), feature-aligned constraint vector construction (`build_monotonic_constraint_vector`), and `scipy.optimize.lsq_linear` bounded Ridge regression (`fit_sign_constrained_ridge`) for `@monotone` model variants (`lightgbm`, `xgboost`, `catboost`, `regression_lags` / `ridge_lags`).
-- **[`holiday_window.py`](./holiday_window.py):** Multi-day moving-holiday lead/lag window configuration (`HolidayWindowConfig`) and deterministic pre-holiday build-up (`pre_holiday_window`, `days_to_next_holiday`) and post-holiday slump (`post_holiday_window`, `days_since_prev_holiday`, `holiday_offset_days`) ramp generators (`build_holiday_window_features`).
-- **[`backtest.py`](./backtest.py):** Rolling-origin cross-validation (`expanding`, `sliding`, `expanding_frozen`, `expanding_stale`), short-series policies, fold geometry resolution, and metric panel scoring.
-- **[`calibration.py`](./calibration.py), [`aci.py`](./aci.py) & [`copula.py`](./copula.py):** Out-of-fold conformal prediction-interval calibration, online Adaptive Conformal Inference (`compute_aci_trajectory`, `compute_aci_df`, `calibrate_intervals_aci`, `plot_aci`) with horizon-delay buffering and EWMA volatility normalization (`aci_normalized`), joint cross-series & cross-horizon Gaussian and Student-$t$ copula trajectory simulation (`sample_trajectories`, `plot_trajectories`), and portfolio VaR / CVaR tail-risk analytics (`compute_tail_risk`).
-- **[`reconciliation.py`](./reconciliation.py) & [`temporal_reconciliation.py`](./temporal_reconciliation.py):** Hyndman FPP3 cross-sectional hierarchical and grouped forecast reconciliation (`bottom_up`, `top_down`, `middle_out`, `ols`, `wls_struct`, `wls_var`, `mint_shrink`, `mint_nonneg`), Athanasopoulos et al. (2017) Temporal Hierarchies (`THieF` via `reconcile_temporal_forecasts` and `reconcile_series_temporal`), and Kourentzes & Athanasopoulos (2019) Simultaneous Cross-Temporal Reconciliation (`cross_temporal_mint`).
-- **[`hpo.py`](./hpo.py):** Optuna hyperparameter optimization (`fleetwide` sampled pre-pass or `per_series` in-worker studies).
-- **[`ensembler.py`](./ensembler.py) & [`ensemble_run.py`](./ensemble_run.py):** Pure mathematical blending (`mean`, `median`, `inverse_error`, `nnls`, `ridge`, `xgb`) and the registry-backed ensemble job runner (including cross-run ensembling).
-- **[`seasonality.py`](./seasonality.py):** Maps pandas frequency codes (`D`, `W`, `MS`, `h`, etc.) to seasonal periods and Fourier harmonic counts.
+These modules own the `RunConfig` Pydantic contract, CLI parsing, DAG orchestration, and backward-compatible public facades over the subpackages above:
 
-### 3. DAG Planning, Sizing & Hardware Preflight
-- **[`config.py`](./config.py):** Pydantic models defining `RunConfig` and all nested configuration blocks.
-- **[`settings.py`](./settings.py) & [`identity.py`](./identity.py):** Resolves deployment settings from `SF_*` environment variables and parses `<slug>-<12hex>` run and job identifiers.
-- **[`dag.py`](./dag.py) & [`router.py`](./router.py):** Splits a config's models into per-family `FamilyJobNode`s, wires shared-cluster brackets and ensemble dependencies, and routes in-process execution.
-- **[`launch_plan.py`](./launch_plan.py) & [`commands.py`](./commands.py):** Builds dry-run plans, stages configs to GCS, records `STAGED`/`EMITTED` registry rows, and emits copy-pasteable `gcloud` / `python` launch commands.
-- **[`validation.py`](./validation.py):** Panel inspection (`inspect_source_panel`), workload estimation (`estimate_workload`), and preflight feasibility reporting (`check_feasibility`).
-- **[`hardware.py`](./hardware.py) & [`device_audit.py`](./device_audit.py):** GPU usefulness classification, hardware preflight validation, and runtime CUDA device verification.
-- **[`quota.py`](./quota.py), [`capacity.py`](./capacity.py) & [`compute_fallback.py`](./compute_fallback.py):** Live regional CPU/GPU quota inspection, capacity-exhausted backoff/clamping, and multi-region/machine-type fallback chains.
+| Module(s) | Purpose |
+| :--- | :--- |
+| [`__init__.py`](./__init__.py), [`py.typed`](./py.typed) | PEP 562 lazy package root avoiding heavy eager imports, plus PEP 561 marker advertising authoritative type annotations (`mypy` zero-error gate). |
+| [`config.py`](./config.py), [`config_literals.py`](./config_literals.py), [`config_blocks.py`](./config_blocks.py), [`config_compute.py`](./config_compute.py), [`config_schema.py`](./config_schema.py), [`config_io.py`](./config_io.py), [`config_resolution.py`](./config_resolution.py) | Layered frozen Pydantic `RunConfig` contract: Layer-0 literals, domain/compute config blocks, root schema validation, JSON/GCS loaders, and `@<tag>` model-variant expansion. |
+| [`main.py`](./main.py), [`cli.py`](./cli.py), [`cli_reports.py`](./cli_reports.py), [`orchestrator.py`](./orchestrator.py) | Primary CLI entrypoint (`python -m scale_forecasting.main`), report/DAG formatting helpers, and multi-family parallel run orchestration with cell borrowing. |
+| [`airflow_emit.py`](./airflow_emit.py), [`airflow_tasks.py`](./airflow_tasks.py) | Renders any `RunConfig` into a standalone Cloud Composer (Airflow) DAG (`dag_<run_id>.py`) and provides the task callables each node invokes. |
+| [`auto.py`](./auto.py), [`auto_policy.py`](./auto_policy.py), [`benchmarks.py`](./benchmarks.py), [`agent_surfaces.py`](./agent_surfaces.py), [`mcp.py`](./mcp.py) | Backward-compatible top-level facades delegating to `autoforecast/`, `policy/`, `benchmark_bank/`, `surfaces/`, and `mcp_server/`. |
+| [`clearance_optimizer.py`](./clearance_optimizer.py), [`inventory_optimizer.py`](./inventory_optimizer.py), [`scenario_optimizer.py`](./scenario_optimizer.py), [`ensemble_run.py`](./ensemble_run.py), [`temporal_reconciliation.py`](./temporal_reconciliation.py), [`launch_plan.py`](./launch_plan.py) | Backward-compatible facades over `commercial/`, `inventory/`, `scenario_optimization/`, `ensemble_runner/`, `reconciliation/`, and `planning/`. |
 
-### 4. Cloud Submission, Code Delivery & Cluster Lifecycle
-- **[`code_delivery.py`](./code_delivery.py) & [`staging.py`](./staging.py):** Packages `src/scale_forecasting` into a deterministic zip for Spark/Vertex/GCE/GKE and builds the locked `uv` `runtime_env` for Ray.
-- **[`job_launch.py`](./job_launch.py), [`job_wait.py`](./job_wait.py), [`job_outcome.py`](./job_outcome.py) & [`submitters.py`](./submitters.py):** Dispatches family jobs in parallel threads, handles platform attempt-counter walks, polls job completion, and rolls family outcomes up into the run status.
-- **[`submit.py`](./submit.py), [`batch_infra.py`](./batch_infra.py) & [`batch_telemetry.py`](./batch_telemetry.py):** Dataproc Serverless batch submission and telemetry extraction.
-- **[`dataproc_cluster.py`](./dataproc_cluster.py), [`cluster_submit.py`](./cluster_submit.py), [`cluster_deps.py`](./cluster_deps.py) & [`cluster_telemetry.py`](./cluster_telemetry.py):** Ephemeral and named Dataproc GCE cluster creation, packed-venv init action wiring, PySpark job submission, and teardown.
-- **[`ray_cluster.py`](./ray_cluster.py), [`ray_submit.py`](./ray_submit.py), [`ray_jobs.py`](./ray_jobs.py), [`ray_infra.py`](./ray_infra.py), [`ray_telemetry.py`](./ray_telemetry.py) & [`ray_reaper.py`](./ray_reaper.py):** Ray on Vertex AI cluster lifecycle, autoscaling pool configuration, bearer-token-resilient job polling, and leaked-cluster reaping (`reap-clusters` / `sweep_on_launch`).
-- **[`vertex_submit.py`](./vertex_submit.py), [`gce_submit.py`](./gce_submit.py), [`gke_submit.py`](./gke_submit.py) & [`automl_submit.py`](./automl_submit.py):** Serverless Vertex AI `CustomJob` (`runtime="vertex"`), direct Compute Engine Single-VM (`runtime="gce"`), Google Kubernetes Engine (`runtime="gke"`, `gke_mode="job" | "ray"`, `ray_mode="gke"`), and Vertex AI AutoML Tabular Workflow (`runtime="vertex_automl"`) submission, worker-pool sizing, regional/zonal capacity fallback, and zero-orphan lifecycle management.
-- **[`shared_clusters.py`](./shared_clusters.py):** Reference-counted cluster sharing when multiple model families co-locate on one ephemeral Dataproc or Ray cluster.
-- **[`retry_run.py`](./retry_run.py) & [`retry_policy.py`](./retry_policy.py):** Cell-level and family-level surgical repair (`--retry` / `Forecaster.retry()`), targeting only failed or missing `(series_id, model)` pairs.
-- **[`spark_entry.py`](./spark_entry.py), [`ray_entry.py`](./ray_entry.py), [`vertex_entry.py`](./vertex_entry.py), [`_entry.py`](./_entry.py) & [`_infra_args.py`](./_infra_args.py):** Remote driver/worker entrypoints executed inside Dataproc, Ray, Vertex AI `CustomJob`, GCE, and GKE jobs.
-- **[`smoke_run.py`](./smoke_run.py) & [`notebook_acceptance.py`](./notebook_acceptance.py):** Post-deploy Terraform smoke runner and headless Colab Enterprise notebook execution harness.
-- **[`errors.py`](./errors.py):** Typed exception hierarchy under one base so callers can `except ScaleForecastError`: `ConfigError`, `DataError` (pre-flight contract violations, raised before compute fans out), `ModelError` (captured into the `CellResult` inside workers, raised only in direct use), `RegistryError`, `EngineError`, `JobIdTaken` (an `EngineError` for a job id the platform already holds), and `MissingExtraError` (also an `ImportError`, so a bare `except ImportError` still catches it). The extras seam lives here too: `EXTRA_MODULES` maps each cloud-facing extra (`gcp`, `notebook`, `spark`, `ray`, `submit`, `models-automl`) to the import names that prove it is installed, `is_importable()` probes one module without importing it, and `require_extra(extra, purpose=...)` raises `MissingExtraError` with the exact `pip install "scale-forecasting[<extra>]"` / `uv sync --extra <extra>` line — called once at every entry point that needs the extra (`main.run`, the submitters, `registry.ops`, plotting) so a core-only install fails with guidance instead of a `ModuleNotFoundError` from deep inside a client library. Also the package's logging seam: `get_logger()` (named loggers that attach nothing and propagate — the package logger carries one `NullHandler`, so Airflow, a notebook, or any host routes the records with its own configuration) and `configure_cli_logging()` (the root handler every `python -m scale_forecasting.<module>` entry point installs unless the host already has one; `SF_LOG_LEVEL` sets the level).
-- **[`py.typed`](./py.typed):** PEP 561 marker shipped in the wheel. It tells downstream type-checkers that the package's annotations are authoritative, which is why `mypy src/scale_forecasting` is a CI gate (zero errors) and not a suggestion: every public signature is a promise someone else's checker will hold us to.
+### 2. Core Forecasting & Calibration Primitives
+
+These pure-offline modules provide calibration, transforms, sign constraints, moving-holiday windows, optuna tuning, and shared sparse-MILP helpers:
+
+| Module(s) | Purpose |
+| :--- | :--- |
+| [`calibration.py`](./calibration.py), [`calibration_primitives.py`](./calibration_primitives.py), [`aci.py`](./aci.py) | Out-of-Fold (OOF) conformal interval calibration, shared calibration math primitives, and online Adaptive Conformal Inference (ACI) with volatility normalization. |
+| [`transforms.py`](./transforms.py), [`seasonality.py`](./seasonality.py) | Target transforms (`none`, `log1p`, `boxcox`, `clr`, `ilr`) and pandas frequency-to-seasonal-period / Fourier-harmonic mappings. |
+| [`monotonicity.py`](./monotonicity.py), [`holiday_window.py`](./holiday_window.py) | Economic `@monotone` sign-constraint resolution (`lsq_linear` bounded Ridge and tree constraints) and asymmetric pre/post-holiday window ramps. |
+| [`hpo.py`](./hpo.py), [`prescriptive_frames.py`](./prescriptive_frames.py) | Optuna Hyperparameter Optimization (HPO) (`fleetwide` or `per_series`) and shared sparse-MILP constraint and frame primitives used across retail optimizers. |
+
+### 3. DAG Planning, Sizing, Quotas & Validation
+
+These modules resolve infrastructure identity, validate source panels, split models into family DAG nodes, and handle capacity fallbacks:
+
+| Module(s) | Purpose |
+| :--- | :--- |
+| [`settings.py`](./settings.py), [`identity.py`](./identity.py), [`errors.py`](./errors.py) | `SF_*` deployment settings, calling-principal audit identity, typed `ScaleForecastError` hierarchy (`MissingExtraError`, `JobIdTaken`, etc.), extras probing, and shared logging seam. |
+| [`dag.py`](./dag.py), [`router.py`](./router.py), [`commands.py`](./commands.py), [`workload.py`](./workload.py) | Splits models into per-family `FamilyJobNode`s, wires shared-cluster and ensemble edges, estimates dry-run cell fan-out, and emits portable launch commands. |
+| [`validation.py`](./validation.py), [`hardware.py`](./hardware.py), [`device_audit.py`](./device_audit.py) | Pre-flight input-contract validator, GPU usefulness and provisioned hardware carriers, and runtime CUDA utilization audit verdicts. |
+| [`capacity.py`](./capacity.py), [`compute_fallback.py`](./compute_fallback.py) | Structured capacity-exhaustion state tracking and ordered multi-region, zone, and machine-type failover chains. |
+
+### 4. Cloud Submission, Code Delivery & Worker Entrypoints
+
+These modules ship application code at submit time, launch and monitor jobs across all cloud runtimes, manage shared clusters, and drive surgical repairs:
+
+| Module(s) | Purpose |
+| :--- | :--- |
+| [`code_delivery.py`](./code_delivery.py), [`staging.py`](./staging.py), [`shared_clusters.py`](./shared_clusters.py) | Deterministic `src.zip` packaging for Spark/Vertex/GCE/GKE, Ray `uv` `runtime_env` assembly, Cloud Storage artifact staging, and reference-counted cluster sharing. |
+| [`job_launch.py`](./job_launch.py), [`job_wait.py`](./job_wait.py), [`job_outcome.py`](./job_outcome.py), [`submitters.py`](./submitters.py) | Parallel per-family job dispatch, attempt-counter handling, liveness-aware polling, terminal status roll-ups, and the unified runtime-submitter interface. |
+| [`submit.py`](./submit.py), [`batch_infra.py`](./batch_infra.py), [`batch_telemetry.py`](./batch_telemetry.py), [`spark_properties.py`](./spark_properties.py) | Dataproc Serverless batch submission, deployment envelope resolution, GPU Spark property assembly, and live telemetry readers. |
+| [`dataproc_cluster.py`](./dataproc_cluster.py), [`cluster_submit.py`](./cluster_submit.py), [`cluster_deps.py`](./cluster_deps.py), [`cluster_telemetry.py`](./cluster_telemetry.py) | Ephemeral and named Dataproc GCE cluster lifecycle, packed-venv init action wiring, PySpark submission, and teardown. |
+| [`ray_cluster.py`](./ray_cluster.py), [`ray_submit.py`](./ray_submit.py), [`ray_jobs.py`](./ray_jobs.py), [`ray_infra.py`](./ray_infra.py), [`ray_telemetry.py`](./ray_telemetry.py), [`ray_reaper.py`](./ray_reaper.py) | Ray on Vertex AI cluster lifecycle, autoscaling pools, bearer-token-resilient job polling, telemetry flattening, and leaked-cluster reaping. |
+| [`vertex_submit.py`](./vertex_submit.py), [`gce_submit.py`](./gce_submit.py), [`gke_submit.py`](./gke_submit.py), [`automl_submit.py`](./automl_submit.py) | Launchers for Vertex AI `CustomJob`, GCE Single-VM (facade over `gce/`), GKE Indexed Job/KubeRay (facade over `gke/`), and Vertex AI AutoML Tabular Workflows. |
+| [`retry_run.py`](./retry_run.py), [`retry_policy.py`](./retry_policy.py) | Pure repair classifier and confirmation-gated surgical retry targeting only failed or missing `(series_id, model)` cells. |
+| [`_entry.py`](./_entry.py), [`_infra_args.py`](./_infra_args.py), [`spark_entry.py`](./spark_entry.py), [`ray_entry.py`](./ray_entry.py), [`vertex_entry.py`](./vertex_entry.py) | Shared on-cluster worker entrypoints and CLI-to-`SF_*` infrastructure argument mapping for Dataproc, Ray, Vertex AI, GCE, and GKE jobs. |
+| [`smoke_run.py`](./smoke_run.py), [`notebook_acceptance.py`](./notebook_acceptance.py) | Post-deploy Terraform smoke entrypoint and headless Colab Enterprise acceptance harness across all 13 notebooks. |

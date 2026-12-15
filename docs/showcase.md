@@ -2,16 +2,16 @@
 
 <p align="center">
   <b>From a 5-Second Local Baseline to Hybrid Spark &amp; TimesFM, Knowledge Catalog Governance, and Conversational Q&amp;A</b><br>
-  <i>Benchmark your trusted statistical and tree models alongside BigQuery ARIMA_PLUS &amp; TimesFM without cloud DevOps — then explore accuracy, Forecast Value Added, bias alerts, and drivers in BigQuery or plain English.</i>
+  <i>Benchmark your trusted statistical and tree models alongside BigQuery ARIMA_PLUS &amp; TimesFM without cloud DevOps — then explore accuracy, Forecast Value Added (FVA), bias alerts, and drivers in BigQuery or plain English.</i>
 </p>
 
-Every step below is backed by [`configs/forecaster_showcase.json`](https://github.com/statmike/scale-forecasting/blob/main/configs/forecaster_showcase.json) (`run_id`: `forecaster-showcase-f67fec77de66`) with expandable cloud outputs and a live 4-turn BigQuery `DataAgent` transcript (`sf-conv-953ee3a44057`).
+Every step below uses [`configs/forecaster_showcase.json`](https://github.com/statmike/scale-forecasting/blob/main/configs/forecaster_showcase.json) (`run_id`: `forecaster-showcase-f67fec77de66`). Expandable blocks include the live cloud outputs and a 4-turn BigQuery `DataAgent` transcript (`sf-conv-953ee3a44057`), so you can follow along with or without a live project.
 
 ```mermaid
-flowchart LR
-    S1["1. Local Baseline<br/>CPU · 21 Metrics · $0"] --> S2["2. Hybrid Config<br/>Baselines + ARIMA+ &amp; TimesFM"]
-    S2 --> S3["3. Ephemeral Compute<br/>Auto-Sized Spark + BQ · $0 Idle"]
-    S3 --> S4["4. Governed Registry<br/>5 Tables · 11 Views · 44 Terms"]
+flowchart TD
+    S1["1. Local Baseline<br/>CPU · 21 Metrics · $0"] --> S2["2. Hybrid Config<br/>Baselines + ARIMA_PLUS & TimesFM"]
+    S2 --> S3["3. Ephemeral Compute<br/>Auto-Sized Spark + BigQuery · $0 Idle"]
+    S3 --> S4["4. Governed Registry<br/>5 Tables · 11 Views · 44 Glossary Terms"]
     S4 --> S5["5. Conversational Agent<br/>Console UI · CLI · Python"]
 
     classDef local fill:#E8F0FE,stroke:#4285F4,stroke-width:2px,color:#174EA6
@@ -25,6 +25,8 @@ flowchart LR
 ```
 
 ## What This Walkthrough Proves
+
+The table below maps four common practitioner questions to the live proof in Steps 1–5:
 
 | Practitioner Question | Key Proof | Surface &amp; Step |
 | :--- | :--- | :--- |
@@ -79,7 +81,7 @@ python -m scale_forecasting.bq_agent --dataset scale_forecasting --run-id foreca
 
 **Surface:** **`[Terminal or Python]`** · *Local CPU &amp; in-memory synthetic data — zero BigQuery tables, credentials, or cloud spend.*
 
-Step 1 touches **no database or cloud table**: `playground` generates a built-in, reproducible `730`-day synthetic pandas `DataFrame` in local memory (`playground.sample_data()`, series `s_000000`–`s_000002`, or pass your own `DataFrame` / CSV in Python) and scores any of the 31 Python models across all **21 point and interval metrics**:
+Step 1 touches **no database or cloud service**. The `playground` CLI generates a reproducible `730`-day synthetic pandas `DataFrame` in local memory (`playground.sample_data()`, series `s_000000`–`s_000002`, or your own DataFrame/CSV in Python) and scores any of the 31 Python models across all **21 point and interval metrics**, including Weighted Absolute Percentage Error (WAPE):
 
 ```bash
 source .venv/bin/activate  # repo clone — or in a fresh venv: pip install "scale-forecasting[models-stats,models-trees]"
@@ -88,6 +90,8 @@ source .venv/bin/activate  # repo clone — or in a fresh venv: pip install "sca
 ```bash
 python -m scale_forecasting.playground --model holtwinters --horizon 14 --backtest
 ```
+
+**What good looks like:** The command finishes in about 5 seconds, prints `status: ok`, and displays all 21 evaluation metrics (for `s_000000`, `holtwinters` reaches `wape=0.061` and `r2=0.769`).
 
 <details markdown="1">
 <summary><b>View pre-recorded output — <code>python -m scale_forecasting.playground</code> (~5s, $0.00 cloud spend)</b></summary>
@@ -140,7 +144,7 @@ python -c 'from scale_forecasting import playground; bo = playground.bakeoff(mod
 
 **Surface:** **`[Editor + Terminal]`** · *Review [`configs/forecaster_showcase.json`](https://github.com/statmike/scale-forecasting/blob/main/configs/forecaster_showcase.json), check pre-flight cost/folds, and execute.*
 
-Without rewriting modeling code, this config forecasts `25` daily series (`14`-day horizon) from the seeded BigLake Iceberg panel (`source_series_covariates_iceberg`) — running Python statistical/ML baselines on Serverless Spark in parallel with BigQuery `arima_plus` (running as `ARIMA_PLUS_XREG` with future covariates) and zero-shot **`timesfm`** (`AI.FORECAST`), then fitting out-of-fold (**OOF**) ensembles (`inverse_error` and Non-Negative Least Squares `nnls`):
+Without rewriting modeling code, this config forecasts `25` daily series (`14`-day horizon) from the seeded BigLake Iceberg panel (`source_series_covariates_iceberg`). It runs Python statistical and tree baselines on Serverless Spark in parallel with BigQuery `arima_plus` (`ARIMA_PLUS_XREG` with future covariates) and zero-shot **`timesfm`** (`AI.FORECAST`), then fits out-of-fold (OOF) ensembles (`inverse_error` and Non-Negative Least Squares (`nnls`)):
 
 ```json
 {
@@ -192,7 +196,7 @@ Without rewriting modeling code, this config forecasts `25` daily series (`14`-d
 - **Mixed univariate + covariate models (`on_unsupported_covariates: "fallback"`):** `lightgbm`, `arima_plus` (automatically upgraded from `ARIMA_PLUS` to `ARIMA_PLUS_XREG`), and `timesfm` ingest `is_holiday`, `promo_flag`, and `price_index`; univariate baselines (`naive_seasonal`, `holtwinters`, `theta`) fall back to target history automatically.
 - **Pre-flight fold &amp; cost check (`--dry-run --feasibility`):** Confirms every series has enough history for 2 rolling backtest folds and estimates runtime and USD cost before launching compute ([Cost estimates &amp; controls](./cost_estimates.md)).
 - **Idempotency &amp; cell borrowing (`reuse_prior_runs: true`):** Skips duplicate runs and reuses already-computed `(series, model)` cells when you iterate on the config.
-- **1 JSON Config, 5 Launch Surfaces &amp; 7 Cloud Runtimes:** Run this exact file unchanged from the **CLI** (`main`), **Python SDK** (`Forecaster.from_file`), **Interactive Notebooks** (Colab Enterprise `sf-main` / Jupyter), **Cloud Composer 3 / Airflow** (`--emit-airflow` generates the DAG), or **Headless Cloud Batch / CI containers** (`submit` / `--config-uri gs://...`) — and switch `"python_runtime"` across Spark, Ray, Vertex AI, GCE, GKE, AutoML, or BigQuery SQL with zero code changes.
+- **1 JSON Config, 5 Launch Surfaces &amp; 7 Cloud Runtimes:** Run this file unchanged from the **CLI** (`main`), **Python SDK** (`Forecaster.from_file`), **Interactive Notebooks** (Colab Enterprise `sf-main` or Jupyter), **Cloud Composer 3 / Airflow** (`--emit-airflow` emits the Directed Acyclic Graph (DAG)), or **Headless Cloud Batch / CI containers** (`submit` / `--config-uri gs://...`). Switch `"python_runtime"` across Spark, Ray, Vertex AI, Compute Engine (GCE), Google Kubernetes Engine (GKE), AutoML, or BigQuery SQL with zero code changes.
 
 > [!NOTE]
 > **Expected Runtime & Cloud Cost:** **Cold run:** `~$0.22–$0.35 USD` total (`~2m` BigQuery `timesfm`/`arima_plus`; `~4–6m` Serverless Spark with warm image cache or `~12–16m` on first regional image pull; `$0.00` idle afterward). **Unchanged repeat run:** `~9s` (`$0.00`). **Incremental edit:** `~25–45s` (`0.00s` borrow of unchanged models; pass `--force` for a full cold re-run).
@@ -314,11 +318,15 @@ print("completed:", res.run_id)
 
 **Surface:** **`[Terminal]`** *(print `--links`)* → **`[Cloud Console: Compute & Storage Tabs]`** *(inspect managed execution).*
 
+Print direct Google Cloud Console links for this run so you can verify the exact Spark batches, BigQuery jobs, and Cloud Storage artifacts that executed:
+
 ```bash
 python -m scale_forecasting.bq_agent --dataset scale_forecasting --run-id forecaster-showcase-f67fec77de66 --links
 ```
 
 *(Static links below omit project IDs — select your project in the Console top bar, or **Cmd+Click** the `--links` terminal output where `?project=<your-project-id>` is pre-filled.)*
+
+Each tab below confirms that compute ran automatically and scaled back to zero once the Directed Acyclic Graph (DAG) completed:
 
 | `[Cloud Console]` Tab | What to Check | Automated Under the Hood |
 | :--- | :--- | :--- |
@@ -378,9 +386,11 @@ Google Cloud Console Links (project=your-gcp-project-id, dataset=scale_forecasti
 
 **Surface:** **`[Cloud Console: BigQuery Explorer & Knowledge Catalog]`** *(links `[2]`, `[3]`, and `[9]`–`[16]` from `--links`).*
 
+Every run writes into the same self-documenting BigQuery registry and **Knowledge Catalog** glossary, giving analysts and Sales and Operations Planning (S&OP) leaders one consistent definition of accuracy, Forecast Value Added (FVA), and bias:
+
 - **[BigQuery Explorer → `scale_forecasting`](https://console.cloud.google.com/bigquery) (Link `[2]`):** Click any of the **5 append-only tables** or **11 analytical SQL views** → **Schema** to inspect governed `OPTIONS(description=...)` column definitions, or **Preview** to inspect rows ([Output schemas](./output_schemas.md)).
 - **[Knowledge Catalog → Glossaries](https://console.cloud.google.com/dataplex/dp-glossaries) (Link `[3]`):** Open `sf-glossary-scale-forecasting` to browse **44 governed forecasting & S&OP definitions** linked directly to the BigQuery tables and views:
-  - **Pooled WAPE (`pooled_wape`):** Volume-weighted percentage error `SUM(|actual - forecast|) / SUM(|actual|)` across the shared holdout window (prevents low-volume SKUs from skewing overall accuracy).
+  - **Pooled Weighted Absolute Percentage Error (`pooled_wape`):** Volume-weighted percentage error `SUM(|actual - forecast|) / SUM(|actual|)` across the shared holdout window so low-volume Stock Keeping Units (SKUs) do not skew overall accuracy.
   - **Forecast Value Added (`fva_wape_delta`, `fva_relative_lift_pct`):** Accuracy gain over the seasonal naive baseline (`naive_seasonal`), measuring whether each modeling or ensemble layer earns its complexity: `(baseline_wape - pooled_wape) / baseline_wape`.
   - **Trigg's Tracking Signal (`tracking_signal`):** Cumulative signed bias divided by smoothed absolute error; values beyond `±4.0` flag sustained under-forecasting (`< -4.0`) or over-forecasting (`> +4.0`).
 
@@ -410,7 +420,9 @@ Google Cloud Console Links (project=your-gcp-project-id, dataset=scale_forecasti
 
 ### Holdout Leaderboard & Forecast Value Added (`v_fva_waterfall`)
 
-All **6 base models + 2 ensembles** are scored on the exact same `350` out-of-fold holdout points (`25` series × `14` days, `holdout_fold_id = 1`). **Forecast Value Added (`FVA`)** answers whether adding statistical models, external drivers, or ensembles actually improves accuracy over a free, zero-effort **`naive_seasonal`** baseline ("same day last week", `21.43%` WAPE here): `fva_wape_delta = baseline_wape - pooled_wape` measures percentage-point error reduction, and **`fva_relative_lift_pct = (baseline_wape - pooled_wape) / baseline_wape`** measures the share of baseline error eliminated (positive = value added; negative = complexity made the forecast worse):
+All **6 base models and 2 ensembles** are scored on the exact same `350` out-of-fold (OOF) holdout points (`25` series × `14` days, `holdout_fold_id = 1`). **Forecast Value Added (FVA)** tests whether adding statistical models, external drivers, or ensembles actually beats a free **`naive_seasonal`** baseline ("same day last week", `21.43%` Weighted Absolute Percentage Error (WAPE) here).
+
+In the table below, `fva_wape_delta = baseline_wape - pooled_wape` tracks percentage-point error reduction alongside pooled Mean Absolute Error (`pooled_mae`), and **`fva_relative_lift_pct = (baseline_wape - pooled_wape) / baseline_wape`** measures the share of baseline error eliminated (positive means value added; negative means added complexity hurt accuracy):
 
 | Rank | Model (`model_type`) | FVA Stage (`stage_name`) | Execution Engine | `pooled_wape` | `pooled_mae` | FVA Lift (`fva_relative_lift_pct`) |
 | :---: | :--- | :--- | :--- | ---: | ---: | ---: |
@@ -428,7 +440,9 @@ All **6 base models + 2 ensembles** are scored on the exact same `350` out-of-fo
 
 ### Same Governance Schema & Auto-Sizing at 100,000 Series (`v_run_summary` + `v_executive_sop_summary`)
 
-Without changing a single table or view, the registry governs `25`-series runs alongside **100,000-series** fleet runs ([`configs/explode_100k.json`](https://github.com/statmike/scale-forecasting/blob/main/configs/explode_100k.json), [`configs/ray_100k.json`](https://github.com/statmike/scale-forecasting/blob/main/configs/ray_100k.json), [Quota, throughput, and scale](./quota_and_scale.md)) — automatically scaling compute from `2–3` executors up to `160` vCPUs (and back to `0` when done). Here `total_forecast_units` is the champion model's summed forward `yhat` demand across all series and horizon days (`backtest_on = false` indicates a forward-only production run):
+Without changing a single table or view, the registry governs `25`-series runs alongside **100,000-series** fleet runs ([`configs/explode_100k.json`](https://github.com/statmike/scale-forecasting/blob/main/configs/explode_100k.json), [`configs/ray_100k.json`](https://github.com/statmike/scale-forecasting/blob/main/configs/ray_100k.json), [Quota, throughput, and scale](./quota_and_scale.md)). Compute scales automatically from `2–3` executors up to `160` vCPUs (tracked in Data Compute Unit-hours (`DCU-hrs`) on Serverless Spark) and returns to `0` when done.
+
+In the comparison below, `total_forecast_units` is the champion model's summed forward `yhat` demand across all series and horizon days (`backtest_on = false` marks a forward-only production run):
 
 | `run_id` | `n_series` | Runtime &amp; Auto-Sized Compute Shape (`job_telemetry`) | `backtest_on` | `runtime_seconds` | `champion_model` | `champion_pooled_wape` | `total_forecast_units` |
 | :--- | ---: | :--- | :---: | ---: | :--- | ---: | ---: |
@@ -442,12 +456,12 @@ Without changing a single table or view, the registry governs `25`-series runs a
 
 ## Step 5 — Talk to Your Forecast in Terminal, Python, or BigQuery Studio
 
-**Surface:** **`[Cloud Console: BigQuery Agents Hub]`** *(zero-code UI)* **OR** **`[Terminal: --chat]`** *(developer CLI).*
+**Surface:** **`[Cloud Console: BigQuery Agents Hub]`** *(zero-code UI)* **OR** **`[Terminal: --chat]`** *(interactive CLI).*
 
-`output.ensure_bq_agent: true` registers **`sf-registry-scale-forecasting`** — a stateful **BigQuery Conversational Analytics `DataAgent`** pre-loaded with all 11 views, 44 Knowledge Catalog glossary definitions, and 32 verified SQL examples so questions translate directly into auditable BigQuery SQL:
+Setting `output.ensure_bq_agent: true` registers **`sf-registry-scale-forecasting`**, a stateful **BigQuery Conversational Analytics `DataAgent`** pre-loaded with all 11 views, 44 Knowledge Catalog glossary definitions, and 32 verified SQL examples. Every natural-language question compiles to auditable BigQuery SQL:
 
 - **Option A — `[Cloud Console]` (Zero Code):** Open **[BigQuery Studio → Agents Hub](https://console.cloud.google.com/bigquery/agents_hub)** (link `[1]` from `--links`), click **`scale-forecasting Registry Agent (scale_forecasting)`**, and paste any question below.
-- **Option B — `[Terminal]` (`--chat` REPL):** Launch `--chat`, then type `/starters` → **`1`–`4`** (and **`/sql`** after any turn to print the exact BigQuery SQL from memory):
+- **Option B — `[Terminal]` (`--chat` interactive session):** Launch `--chat`, then type `/starters` → **`1`–`4`** (and **`/sql`** after any turn to print the exact BigQuery SQL from memory):
 
 ```bash
 python -m scale_forecasting.bq_agent --dataset scale_forecasting --run-id forecaster-showcase-f67fec77de66 --chat
@@ -472,6 +486,8 @@ python -m scale_forecasting.bq_agent --dataset scale_forecasting --run-id foreca
 </details>
 
 ### 4 Ready-to-Ask Questions (Console Agents Hub or `--chat`)
+
+Each turn below runs in either BigQuery Studio Agents Hub or the `--chat` CLI and shows which governed SQL view answers the question:
 
 | Turn | Copy-Paste Question (Works in Console Agents Hub &amp; `--chat`) | `--chat` Key | View(s) Queried &amp; Live Answer Summary |
 | :---: | :--- | :---: | :--- |
@@ -608,6 +624,8 @@ python -m scale_forecasting.main --config configs/forecaster_showcase.json
 python -m scale_forecasting.bq_agent --dataset scale_forecasting --links
 python -m scale_forecasting.bq_agent --dataset scale_forecasting --chat
 ```
+
+Use the companion guides below to deploy the full lakehouse, connect notebooks and Model Context Protocol (MCP) agents, or plan 100,000-series budgets:
 
 | Next Step | Guide |
 | :--- | :--- |

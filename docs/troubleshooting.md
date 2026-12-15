@@ -1,37 +1,38 @@
 # Troubleshooting
 
-The single home for known issues seen building and running this at scale, each as
-**symptom → cause → fix / where it's handled**. Most are already handled in code or config; this
-doc explains *why* the handling exists so you recognize the symptom fast.
+When a large forecasting run stalls, hits quota, or disagrees with BigQuery, you want a fast **symptom → cause → fix** lookup. Most known edge cases are already handled automatically in code; this guide explains *why* those guards exist so you can diagnose what happened and pick the right recovery command.
 
-Grouped by where it bites: [In-flight runs](#in-flight-runs--probe-settle-cancel) ·
-[Capacity](#capacity--the-cloud-has-no-room) · [Ray](#ray-on-vertex) · [Spark](#spark-on-dataproc) ·
-[Registry / writes](#registry--writes) · [Install / extras](#install--extras) ·
-[Versions](#versions--runtimes) · [Deploy / Terraform](#deploy--terraform) · [Notebooks](#notebooks).
+Jump directly to a category: [In-flight runs](#in-flight-runs--probe-settle-cancel) · [Capacity](#capacity--the-cloud-has-no-room) · [Ray](#ray-on-vertex) · [Spark](#spark-on-dataproc) · [Registry / writes](#registry--writes) · [Install / extras](#install--extras) · [Versions](#versions--runtimes) · [Deploy / Terraform](#deploy--terraform) · [Notebooks](#notebooks).
 
 ---
 
 ## In-flight runs — probe, settle, cancel
 
-The rest of this page is symptom-keyed. This section is the **tool** you reach for when the symptom
-is *"I can't tell what this run is doing"* — a bar that has stopped moving, a job that may or may not
-still exist, a run you want to stop without losing what it already produced.
+Reach for this section whenever a progress bar stops moving, a job's real state is unclear, or you need to stop a run without losing forecasts that already landed.
 
-**Why the registry alone can't answer.** A `run_jobs` row is written *by the job*. A job that dies
-without writing — a preempted VM, a torn-down cluster, a driver OOM — leaves its row `RUNNING`
-forever. That row is visually identical to a slow but healthy job. The **probe** exists to break
-that tie by asking the runtime itself.
+**Why the registry alone cannot answer:** Each `run_jobs` row is updated *by the job*. If a worker VM is preempted or a driver hits Out of Memory (OOM) before writing its terminal status, the row remains `RUNNING` forever — visually identical to a slow healthy run. **Probing** breaks that tie by asking the underlying cloud runtime directly.
+
+The diagram below shows how probing leads cleanly to waiting, settling stale rows, and closing the run header.
 
 ```mermaid
 flowchart TD
-    Watch["monitor_run(run_id)<br/>Check quiet_seconds"] -->|"Suspiciously quiet"| Probe["main --probe / monitor(probe=True)<br/>Query Dataproc · Vertex Ray · Vertex CustomJob · GCE · GKE · Vertex AutoML · BigQuery"]
-    Probe -->|"RUNNING_CONFIRMED"| Wait["Healthy & Running<br/>Keep waiting (or --cancel --force)"]
-    Probe -->|"STALE_REGISTRY or<br/>LIKELY_COMPLETED"| SettleOK["Work Landed<br/>main --settle --force → COMPLETED"]
-    Probe -->|"LOST or<br/>ABANDONED_WAIT"| SettleFail["Job Gone / Walk Abandoned<br/>main --settle --force → FAILED"]
-    SettleOK & SettleFail --> Close["All Job Rows Terminal<br/>registry.ops close-runs --yes"]
+    Watch["1. Watch Progress<br/>monitor_run(run_id) · quiet_seconds"]
+    Probe["2. Reconcile Against Cloud Runtime<br/>main --probe / monitor(probe=True)<br/>(Dataproc · Ray · Vertex · GCE · GKE · AutoML · BQ)"]
+    Wait["Healthy &amp; Running<br/>Keep waiting (or --cancel --force)"]
+    SettleOK["Work Landed<br/>main --settle --force -> COMPLETED"]
+    SettleFail["Job Gone / Walk Abandoned<br/>main --settle --force -> FAILED"]
+    Close["3. Finalize Run Header<br/>registry.ops close-runs --yes"]
+
+    Watch -->|"Suspiciously quiet"| Probe
+    Probe -->|"RUNNING_CONFIRMED"| Wait
+    Probe -->|"STALE_REGISTRY or<br/>LIKELY_COMPLETED"| SettleOK
+    Probe -->|"LOST or<br/>ABANDONED_WAIT"| SettleFail
+    SettleOK & SettleFail --> Close
 ```
 
 ### Probe a run
+
+Use `--probe` (CLI) or `Forecaster.probe()` (SDK) to check every non-terminal family against its live cloud runtime:
 
 ```bash
 python -m scale_forecasting.main --config CONFIG --probe            # whole run
@@ -43,24 +44,18 @@ Forecaster(cfg).probe()  # the same report
 Forecaster(cfg).monitor(probe=True)  # progress bars *with* the reconciliation attached
 ```
 
-The probe reads the registry, then escalates every **non-terminal** family to its own runtime
-(Dataproc / Vertex Ray / Vertex CustomJob / Compute Engine / GKE / Vertex AutoML / BigQuery) using the `probe_handle` recorded in
-`run_jobs.job_telemetry` at launch. Three properties are worth knowing before you put it in a loop:
+Probing reads the registry and queries the active runtime (Dataproc, Vertex AI Ray, Vertex AI `CustomJob`, Compute Engine (GCE), Google Kubernetes Engine (GKE), Vertex AI AutoML, or BigQuery) via the `probe_handle` stamped in `run_jobs.job_telemetry`. Keep three properties in mind:
 
-- **It is advisory.** Every native call is capped (20 s) and any error degrades that family to
-  `UNKNOWN`. A probe never raises and never hangs, so it cannot take down the thing that called it.
-- **A terminal run short-circuits.** Nothing is escalated and no native call is made, so probing a
-  finished run is free.
-- **It is not a poll.** `quiet_seconds` (free, in every `monitor()`) is the cheap signal; the probe
-  is the deliberate escalation when an age has grown suspicious. Reach for it by exception.
+- **Advisory and bounded:** Each runtime call is capped at 20 seconds and degrades to `UNKNOWN` on error, so a probe never hangs or crashes a monitoring loop.
+- **Free on finished runs:** Already-terminal runs short-circuit without calling any runtime API.
+- **Escalation, not a poll:** Check free `quiet_seconds` in `monitor()` first; invoke `probe=True` only when silence grows suspicious.
 
 ### Read the verdict
 
-Each family comes back with one of seven verdicts. The two columns that matter are what the registry
-says and what the runtime says; `disagreement` is set only when they contradict each other.
+Each family returns one of seven verdicts, summarized in the table below. `disagreement` is set only when the registry and cloud runtime contradict each other.
 
 | Verdict | Means | What to do |
-|---|---|---|
+| :--- | :--- | :--- |
 | `TRUST_REGISTRY` | Terminal, or never launched — nothing to reconcile. | Nothing. |
 | `RUNNING_CONFIRMED` | The runtime confirms the job is alive. | Wait. The bar is slow, not dead. |
 | `STALE_REGISTRY` | The runtime is terminal but the row never caught up. | The run is over; `--settle` writes that down. |
@@ -114,10 +109,10 @@ Forecaster(cfg).settle()  # preview
 Forecaster(cfg).settle(yes=True, reason="…")  # execute
 ```
 
-Six readings settle; everything else is refused:
+The six verdict combinations in the table below settle automatically; every other state is refused so live or ambiguous jobs are never overwritten.
 
 | Verdict | Registry says | Runtime says | Cells | Settles to |
-|---|---|---|---|---|
+| :--- | :--- | :--- | :--- | :--- |
 | `STALE_REGISTRY` | any | `SUCCEEDED` | all landed | `COMPLETED` |
 | `STALE_REGISTRY` | any | `FAILED` | any | `FAILED`, `failure_reason=RUNTIME_FAILED` |
 | `LIKELY_COMPLETED` | any | job gone | all landed | `COMPLETED` |
@@ -161,11 +156,7 @@ Six more things worth knowing:
   is silent, so the rows are re-read afterwards and each outcome reports the status it *actually*
   ended up with — which is what the headline counts.
 
-The audit trail lands under `run_jobs.job_telemetry.$.settle`: `settled_by` (resolved from ADC
-unless you pass `actor`), `settled_at`, your `reason`, plus the whole of the evidence — `from_status`,
-`verdict`, `native_state`, `n_done` / `n_expected`. A settled row is the one row in the registry
-whose terminal status was written by somebody who was not running the job, so it carries enough for
-a reader a week later to re-derive the decision and disagree with it.
+The audit trail lands under `run_jobs.job_telemetry.$.settle` with `settled_by` (from Application Default Credentials (ADC) unless `actor` is passed), `settled_at`, your `reason`, and full evidence (`from_status`, `verdict`, `native_state`, `n_done` / `n_expected`). Every manual settlement therefore stays auditable after the fact.
 
 ### Cancel safely
 
@@ -208,10 +199,7 @@ where it is. What changes is the *label*: the family's status becomes `CANCELLED
 masquerading as a complete run. The dedupe-on-read views mean a later full re-run of the same config
 supersedes it without double-counting.
 
-The audit trail lands under `run_jobs.job_telemetry.$.cancel` and records both intent and observed
-reality: `cancelled_by` (resolved from ADC unless you pass `actor`), `cancelled_at`, your `reason`,
-plus `native_state_at_cancel` and `n_done_at_cancel` — what was actually stopped, not just what was
-asked for.
+The audit trail lands under `run_jobs.job_telemetry.$.cancel` recording `cancelled_by` (resolved from Application Default Credentials (ADC) unless `actor` is passed), `cancelled_at`, your `reason`, `native_state_at_cancel`, and `n_done_at_cancel` — capturing both intent and what was actually stopped.
 
 To remove the partial data as well, that is a separate, explicit step:
 `python -m scale_forecasting.registry.ops drop-run RUN_ID` (see
@@ -292,13 +280,10 @@ cluster. This is a **live, non-terminal** state — the work has not started and
 **Symptom:** a family went terminal without ever running.
 **Cause:** the walk used up its attempt budget or its wall-clock budget without finding room. The
 finished ledger is still on the row.
-**Fix:** re-submit — often unchanged, since a stockout is transient. If the ledger shows
-`HARD_CEILING` on every candidate, waiting will not help: that is a quota this project is not
-allowed past, so either request more quota or ask for less (fewer GPUs, a different accelerator).
-Verdicts, and what each one does to the walk:
+**Fix:** re-submit — often unchanged, since stockouts are transient. If every candidate recorded `HARD_CEILING`, waiting will not help: request more regional quota or reduce the footprint (fewer GPUs or a smaller machine shape). The table below explains how each capacity verdict steers the region walk.
 
 | Verdict | Means | Effect |
-|---|---|---|
+| :--- | :--- | :--- |
 | `TRANSIENT_CAPACITY` | No machines right now. | Hop to the next candidate, and come back to this one after the back-off. |
 | `HARD_CEILING` | A quota you cannot exceed. | Hop, and drop this candidate from later passes — waiting cannot raise a quota. |
 | `CONFIG_FAULT` | The request itself is wrong (bad machine type, retired image). | Stop immediately and re-raise. Another zone cannot fix it. |
@@ -318,13 +303,9 @@ patient you are is an operational knob, not part of what you asked for. See the 
 ## Ray on Vertex
 
 ### Ray job submission hangs, or HTTP 524 on `/api/version`
-**Symptom:** the driver connects but job submission never returns, or the client gets a 524 timeout
-hitting the cluster's `/api/version`.
-**Cause:** the cluster needs **both** a PSC-I network attachment **and** a sufficiently large head
-node (`n1-standard-16`+). Either one alone still 524s — it is a cluster-side capacity/networking
-issue, not the client's location.
-**Fix:** ensure the Terraform network attachment is applied and `compute.ray_head_machine_type` is
-`n1-standard-16` or larger. See [deploying_on_gcp.md](./deploying_on_gcp.md).
+**Symptom:** the driver connects, but job submission hangs or returns HTTP `524` hitting `/api/version`.
+**Cause:** the cluster needs **both** a Private Service Connect Interface (PSC-I) network attachment **and** a head node of `n1-standard-16` or larger; missing either triggers a `524`.
+**Fix:** ensure Terraform's network attachment is applied and `compute.ray_head_machine_type` is `n1-standard-16` or larger (see [deploying_on_gcp.md](./deploying_on_gcp.md)).
 
 ### Ray job fails at env setup — `No matching distribution for torch==…+cu126`
 **Symptom:** the cluster comes up and the job is submitted, but it goes straight to `FAILED` with
@@ -342,17 +323,14 @@ same-named wheel exists on PyPI). If you re-pin torch to a different CUDA minor,
 places.
 
 ### Ray driver OOM — no traceback, killed at "uploading package"
-**Symptom:** the run dies with no Python traceback, often right after logging the package upload.
-**Cause:** the driver/orchestrator RSS outgrew a small VM. An OOM-kill leaves no traceback.
-**Fix:** run the orchestrator on a VM with ≥64 GB (e.g. `e2-highmem-8`). See
-[operations.md](./operations.md).
+**Symptom:** the run exits with no Python traceback right after logging the package upload.
+**Cause:** the driver process Resident Set Size (RSS) outgrew a small VM and was Out-of-Memory (OOM) killed by the OS.
+**Fix:** run the orchestrator on a VM with at least 64 GB RAM (for example `e2-highmem-8`); see [operations.md](./operations.md).
 
 ### Long Ray run 401s after ~60 minutes
-**Symptom:** a run polling for status starts returning 401 Unauthorized well into the run.
-**Cause:** the bearer token in the poll loop hit its TTL (~60 min). Neural Prophet on GPU is the
-long pole that pushes total runtime past the expiry.
-**Fix:** handled — the status poller does a single-retry re-auth on a 401. If you see a hard 401,
-confirm ADC is still valid on the orchestrator.
+**Symptom:** status polling starts returning `401 Unauthorized` roughly an hour into a run.
+**Cause:** the OAuth bearer token reached its ~60-minute Time to Live (TTL).
+**Fix:** handled automatically — the status poller refreshes credentials and retries on `401`. If a hard `401` persists, verify Application Default Credentials (ADC) are still valid on the orchestrator.
 
 ### Regional GPU capacity stockout
 **Symptom:** cluster create fails to obtain T4s in a region.
@@ -392,9 +370,9 @@ so this can only make frames smaller, never larger. The run's executed fan-out r
 look when one stage's tasks finish long after the rest.
 
 ### 100k batch cancelled at ~4 hours
-**Symptom:** a large batch is cancelled around the 4-hour mark.
-**Cause:** the default Dataproc batch TTL.
-**Fix:** handled — the submitter sets an explicit 24h batch TTL.
+**Symptom:** a large batch cancels near the 4-hour mark.
+**Cause:** Dataproc Serverless's default batch Time to Live (TTL).
+**Fix:** handled automatically — the submitter sets an explicit 24-hour batch TTL.
 
 ---
 

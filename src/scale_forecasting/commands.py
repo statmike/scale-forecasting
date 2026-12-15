@@ -172,7 +172,7 @@ def build_spark_commands(
         # The accelerator attachment and its knock-on sizing, from the same function `build_batch`
         # applies — ordered after the overlay and the executor cap for the same reason it is there,
         # since its memory/failure defaults read the values those two settled.
-        from .submit import apply_gpu_properties
+        from .spark_properties import apply_gpu_properties
 
         apply_gpu_properties(props, gpu_type=gpu_type, max_executors=max_executors)
     props.update(spark_executor_env(provisioned_hardware))
@@ -300,7 +300,20 @@ def build_vertex_commands(
             manage_header=False,
             provisioned_hardware=hardware,
         )
-        gcloud.append("--args=" + ",".join(["--package-uri", package_uri, *driver_args]))
+        from .code_delivery import VERTEX_BOOTSTRAP_CODE
+
+        cmd_tokens = ["/opt/venv/bin/python", "-c", VERTEX_BOOTSTRAP_CODE]
+        arg_tokens = ["--package-uri", package_uri, *driver_args]
+        cmd_delim = next(
+            (d for d in ("@", "|", "~", "%", ";") if not any(d in tok for tok in cmd_tokens)),
+            "|",
+        )
+        arg_delim = next(
+            (d for d in ("@", "|", "~", "%", ";") if not any(d in tok for tok in arg_tokens)),
+            "|",
+        )
+        gcloud.append(f"--command=^{cmd_delim}^" + cmd_delim.join(cmd_tokens))
+        gcloud.append(f"--args=^{arg_delim}^" + arg_delim.join(arg_tokens))
         native = shell_join(gcloud)
 
     return LaunchCommands(runtime="vertex", universal=shell_join(argv), native=native)

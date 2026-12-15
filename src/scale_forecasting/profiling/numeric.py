@@ -27,7 +27,7 @@ def usable(value: float | int | None) -> TypeGuard[float]:
     a wall time of 0 is a fit too fast to time, and a GPU peak of 0 is a fit that allocated
     nothing. All three must collapse to ``None`` rather than be maxed or medianed into a size.
     """
-    return value is not None and math.isfinite(value) and value > 0
+    return value is not None and not isinstance(value, bool) and math.isfinite(value) and value > 0
 
 
 def safe_max(values: Sequence[float | int | None]) -> float | None:
@@ -65,9 +65,15 @@ def as_optional_int(value: Any) -> int | None:
     ``peak_gpu_bytes`` and ``process_rss_bytes`` must not collapse a missing reading to ``0``: a
     consumer reading zero device bytes would pack ten tasks onto a device that fits two.
     """
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     try:
-        return int(value)
+        fval = float(value)
     except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fval):
+        return None
+    try:
+        return int(fval)
+    except (TypeError, ValueError, OverflowError):
         return None

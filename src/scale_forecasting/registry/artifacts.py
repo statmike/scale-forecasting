@@ -73,6 +73,8 @@ def artifact_gcs_uri(local_path: str, run_id: str, artifact_root: str) -> str:
     basename = PurePath(local_path).name
     if not basename:
         raise ValueError(f"local_path has no filename component: '{local_path}'")
+    if not run_id or "/" in run_id or "\\" in run_id or run_id in (".", "..") or ".." in run_id:
+        raise ValueError(f"run_id contains invalid path characters: {run_id!r}")
     root = artifact_root.rstrip("/")
     rel = PurePosixPath(run_id) / basename
     return f"{root}/{rel}"
@@ -193,7 +195,8 @@ def list_prefixes(
 
     bucket_name, root_prefix = split_gcs_uri(settings.artifact_root)
     client = storage.Client(project=settings.project_id)
-    scans = [f"{root_prefix}/{r}/" for r in run_ids] if run_ids is not None else [f"{root_prefix}/"]
+    head = f"{root_prefix}/" if root_prefix else ""
+    scans = [f"{head}{r}/" for r in run_ids] if run_ids is not None else [head]
     counts: dict[str, list[int]] = {}
     for scan in scans:
         for blob in client.list_blobs(bucket_name, prefix=scan):
@@ -210,14 +213,26 @@ def delete_prefixes(
     settings: Settings, run_ids: Sequence[str]
 ) -> int:  # pragma: no cover - GCP I/O, @gcp smoke
     """Delete every object under the named runs' artifact prefixes; return the object count."""
+    from google.api_core import exceptions as gcp_exc
     from google.cloud import storage
+
+    from ..errors import RegistryError
 
     bucket_name, root_prefix = split_gcs_uri(settings.artifact_root)
     client = storage.Client(project=settings.project_id)
     bucket = client.bucket(bucket_name)
+    head = f"{root_prefix}/" if root_prefix else ""
     deleted = 0
     for run_id in run_ids:
-        for blob in client.list_blobs(bucket_name, prefix=f"{root_prefix}/{run_id}/"):
-            bucket.blob(blob.name).delete()
-            deleted += 1
+        try:
+            for blob in client.list_blobs(bucket_name, prefix=f"{head}{run_id}/"):
+                try:
+                    bucket.blob(blob.name).delete()
+                    deleted += 1
+                except gcp_exc.NotFound:
+                    continue
+        except Exception as exc:  # re-raised with artifact context
+            raise RegistryError(
+                f"failed deleting artifact prefix {head}{run_id}/ in gs://{bucket_name}: {exc}"
+            ) from exc
     return deleted

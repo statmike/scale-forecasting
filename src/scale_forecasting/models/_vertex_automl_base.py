@@ -164,11 +164,11 @@ class VertexAutoMLBaseModel(BaseModel):
             )
 
         mode = params.get("training_mode")
-        if mode is not None and str(mode) != "global":
+        if mode is not None and str(mode) not in ("global", "similarity_global"):
             raise ConfigError(
                 f"model_params.{cls.name}.training_mode={mode!r} is invalid; "
                 f"'{cls.name}' is a managed global cross-series model and only supports "
-                "training_mode='global'."
+                "training_mode='global' or 'similarity_global'."
             )
 
         automl_mode = params.get("automl_mode")

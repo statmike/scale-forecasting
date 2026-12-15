@@ -548,7 +548,7 @@ def assemble_metadata_row(
         "point_forecast_source": result.point_forecast_source,
         "point_forecast_decision": result.point_forecast_decision,
         "interval_calibration": result.interval_calibration,
-        "point_forecast_margin": result.point_forecast_margin,
+        "point_forecast_margin": _as_float(result.point_forecast_margin),
         # Whether the hyperparameter search behind `best_params` reserved the newest fold, or had
         # no inner fold left and scored on all of them. NULL on the majority of cells, where no
         # search ran at all. It is here rather than derivable because the answer depends on this
@@ -734,29 +734,59 @@ def _as_float(value: Any) -> float | None:
     return f if math.isfinite(f) else None  # NaN and ±Inf → NULL
 
 
+def _sanitize_json_value(value: Any) -> Any:
+    """Recursively scrub non-finite floats and NumPy scalars so ``json.dumps(..., allow_nan=False)``
+    succeeds.
+    """
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if hasattr(value, "item") and callable(value.item):
+        try:
+            scalar = value.item()
+        except (TypeError, ValueError):
+            scalar = value
+        if scalar is not value:
+            return _sanitize_json_value(scalar)
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            if isinstance(v, float) and not math.isfinite(v):
+                continue
+            if hasattr(v, "item") and callable(v.item):
+                try:
+                    sv = v.item()
+                except (TypeError, ValueError):
+                    sv = v
+                if isinstance(sv, float) and not math.isfinite(sv):
+                    continue
+                v = sv
+            cleaned[str(k)] = _sanitize_json_value(v)
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(item) for item in value]
+    return value
+
+
 def _as_json(value: Any) -> str | None:
     """Serialize a dict (or None/empty) to a JSON string, or None.
 
-    Non-finite values (NaN/±Inf) are dropped from a dict before serializing: Python's
+    Non-finite values (NaN/±Inf) are scrubbed recursively before serializing: Python's
     ``json.dumps`` emits the bare literals ``NaN``/``Infinity`` by default, which are invalid
     JSON — and BigQuery's ``JSON`` column parser rejects them ("syntax error while parsing value
-    - invalid literal"), failing the whole Storage Write API append. A quantile dict on a runaway
-    series (``log1p``'s ``expm1`` overflow) can carry such values; dropping the offending keys —
-    parity with `_as_float`'s scalar NULL — keeps the row writable. An all-non-finite dict
-    collapses to NULL.
+    - invalid literal"), failing the whole Storage Write API append.
     """
     if value is None or (isinstance(value, dict) and not value):
         return None
     if isinstance(value, str):
-        return value
+        return value if value.strip() else None
     if isinstance(value, dict):
-        clean = {
-            k: v for k, v in value.items() if not (isinstance(v, float) and not math.isfinite(v))
-        }
+        clean = _sanitize_json_value(value)
         if not clean:
             return None
-        return json.dumps(clean, sort_keys=True)
-    return json.dumps(value, sort_keys=True)
+        return json.dumps(clean, sort_keys=True, allow_nan=False)
+    return json.dumps(_sanitize_json_value(value), sort_keys=True, allow_nan=False)
 
 
 def as_date(value: Any) -> Any:
@@ -774,14 +804,20 @@ _as_date = as_date
 
 
 def _as_int(value: Any) -> int | None:
-    """Coerce to int, mapping missing/NaN to None — the INT64 counterpart of `_as_float`.
+    """Coerce to int, mapping missing/NaN/Inf to None — the INT64 counterpart of `_as_float`.
 
     A pandas column that ever held a NaN comes back as float, so ``int(rec[...])`` on a value that
     round-tripped through a frame is not safe on its own.
     """
-    if value is None or value != value:  # None or NaN
+    if value is None or isinstance(value, bool):
         return None
-    return int(value)
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) else None
+    try:
+        fval = float(value)
+    except (TypeError, ValueError):
+        return None
+    return int(fval) if math.isfinite(fval) else None
 
 
 def as_float(*args: Any, **kwargs: Any) -> Any:

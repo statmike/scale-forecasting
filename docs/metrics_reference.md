@@ -1,8 +1,10 @@
 # Evaluation metrics reference
 
-`scale-forecasting` computes **21 built-in evaluation metrics** for every `(series, model)` cell during rolling-origin backtesting. Every metric subclasses [`BaseMetric`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/metrics/base_metric.py) in its own module under [`src/scale_forecasting/metrics/`](https://github.com/statmike/scale-forecasting/tree/main/src/scale_forecasting/metrics) and is listed in `METRIC_NAMES` in [`src/scale_forecasting/metrics/__init__.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/metrics/__init__.py).
+Forecasting leaderboards break down quickly when different engines compute accuracy differently or fail on zero-volume days. `scale-forecasting` avoids that drift by scoring every model family and ensemble strategy through one shared Python function (`metrics.compute_metrics`).
 
-All five model families (`statistical`, `ml`, `deep_learning`, `automl`, and `native`) and all eight ensemble strategies are scored through the exact same Python function (`metrics.compute_metrics`), guaranteeing that a metric column in `forecast_metadata` has an identical mathematical definition regardless of which compute engine produced the forecast.
+The platform computes **21 built-in evaluation metrics** (**16 point metrics** and **5 interval metrics**) for every `(series, model)` cell during rolling-origin backtesting. Every metric subclasses [`BaseMetric`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/metrics/base_metric.py) in its own module under [`src/scale_forecasting/metrics/`](https://github.com/statmike/scale-forecasting/tree/main/src/scale_forecasting/metrics) and registers in `METRIC_NAMES` inside [`src/scale_forecasting/metrics/__init__.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/metrics/__init__.py).
+
+Because all five model families (`statistical`, `ml`, `deep_learning`, `automl`, and `native`) and all eight ensemble strategies pass through the same scoring layer, every metric column in `forecast_metadata` shares one exact mathematical definition regardless of compute engine.
 
 ```mermaid
 flowchart TD
@@ -43,7 +45,9 @@ flowchart TD
 
 ## Complete 21-metric catalog
 
-Every metric in `METRIC_NAMES` is computed on each backtest fold and averaged across folds onto the cell's summary row in `forecast_metadata`. Any registered metric can be selected as `backtest.decision_metric`.
+Every metric in `METRIC_NAMES` is calculated on each Out-of-Fold (OOF) backtest fold and averaged across folds onto the cell's summary row in `forecast_metadata`. You can point `backtest.decision_metric` at any registered metric—Weighted Absolute Percentage Error (`wape`) is the default because it weights errors by volume and handles zero-demand days cleanly.
+
+The table below lists all **21 metrics** (`16` point + `5` interval), their optimization direction, residual-calibration preference, and formulas:
 
 | Metric | Category | `direction` | `mean_optimal` | Needs `y_train` | Needs Intervals | Formula & Summary |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -73,11 +77,11 @@ Every metric in `METRIC_NAMES` is computed on each backtest fold and averaged ac
 
 ## Mathematical definitions & edge-case behavior
 
-Every metric implementation guards all divisors and domain boundaries, returning `float("nan")` rather than raising when a quantity is undefined for a specific series or fold.
+Real enterprise panels contain zero-demand stretches, flat series, and occasional negative adjustments. Every metric guards all divisors and domain boundaries, returning `float("nan")` rather than raising when a quantity is undefined for a specific series or fold.
 
 ### 1. Relative & percentage point metrics
 
-Let $y_1, \dots, y_H$ denote the validation actuals and $\hat{y}_1, \dots, \hat{y}_H$ denote the point forecasts, with error $e_t = \hat{y}_t - y_t$:
+Relative metrics let you compare accuracy across SKUs or stores with wildly different unit volumes. Let $y_1, \dots, y_H$ denote the validation actuals and $\hat{y}_1, \dots, \hat{y}_H$ denote the point forecasts, with error $e_t = \hat{y}_t - y_t$:
 
 - **`wape` (Weighted Absolute Percentage Error):**
   $$\text{WAPE} = \frac{\sum_{t=1}^H |e_t|}{\sum_{t=1}^H |y_t|}$$
@@ -99,6 +103,8 @@ Let $y_1, \dots, y_H$ denote the validation actuals and $\hat{y}_1, \dots, \hat{
 
 ### 2. Scale-dependent & log-scale point metrics
 
+Scale-dependent metrics stay in native business units (cases, dollars, watts), making them easy to tie directly to operational cost. Log-scale error (`rmsle`) measures relative ratios symmetrically on non-negative targets:
+
 - **`mae` (Mean Absolute Error):** $\frac{1}{H}\sum_{t=1}^H |e_t|$.
 - **`mse` (Mean Squared Error):** $\frac{1}{H}\sum_{t=1}^H e_t^2$.
 - **`rmse` (Root Mean Squared Error):** $\sqrt{\text{MSE}}$.
@@ -113,7 +119,7 @@ Let $y_1, \dots, y_H$ denote the validation actuals and $\hat{y}_1, \dots, \hat{
 
 ### 3. Training-scaled point metrics
 
-Training-scaled metrics normalize out-of-fold error by the in-sample variation of the fold's own training window $y_1^{\text{train}}, \dots, y_T^{\text{train}}$ (observations at or before the fold's `cutoff_date`):
+Training-scaled metrics normalize Out-of-Fold (OOF) error by the in-sample variation of the fold's own training window $y_1^{\text{train}}, \dots, y_T^{\text{train}}$ (observations at or before `cutoff_date`). Values below `1.0` beat the naive benchmark on that series, making them ideal for panel-wide comparisons:
 
 - **`mase` (Mean Absolute Scaled Error, $m = 1$):**
   $$\text{MASE} = \frac{\text{MAE}}{\frac{1}{T - 1}\sum_{t=2}^T |y_t^{\text{train}} - y_{t-1}^{\text{train}}|}$$
@@ -141,7 +147,7 @@ Training-scaled metrics normalize out-of-fold error by the in-sample variation o
 
 ### 5. Prediction-interval & quantile quality metrics
 
-Prediction intervals $[\hat{y}_t^{\text{lower}}, \hat{y}_t^{\text{upper}}]$ are evaluated at the nominal $(q_{\text{low}}, q_{\text{high}}) = (0.10, 0.90)$ quantile pair ($1 - \alpha = 0.80$, $\alpha = 0.20$). Ensemble rows do not emit prediction intervals, so all five interval metrics evaluate to `NaN` on ensembles.
+Point forecasts alone hide risk when inventory holding costs and stockout penalties are asymmetric. Prediction intervals (PIs) $[\hat{y}_t^{\text{lower}}, \hat{y}_t^{\text{upper}}]$ are evaluated at the nominal $(q_{\text{low}}, q_{\text{high}}) = (0.10, 0.90)$ quantile pair ($1 - \alpha = 0.80$, $\alpha = 0.20$). Ensemble rows combine point forecasts only, so all five interval metrics evaluate to `NaN` on ensembles.
 
 - **`coverage` (Empirical Coverage):**
   $$\text{Coverage} = \frac{1}{H}\sum_{t=1}^H \mathbb{I}\left(\hat{y}_t^{\text{lower}} \le y_t \le \hat{y}_t^{\text{upper}}\right)$$
@@ -159,39 +165,41 @@ Prediction intervals $[\hat{y}_t^{\text{lower}}, \hat{y}_t^{\text{upper}}]$ are 
 
 ## How `direction` and `mean_optimal` drive the pipeline
 
-Each metric class declares two behavioral flags that integrate it with HPO, ensembling, and point-forecast calibration:
+Metrics do more than fill a leaderboard table—they actively steer Hyperparameter Optimization (HPO), ensemble weighting, and bias calibration. Each metric class declares two flags so downstream modules never hardcode metric-specific branches:
 
 1. **`direction` (`"lower"`, `"higher"`, or `"zero"`):**
-   `metrics.loss_of(name, value)` converts any metric into a scalar loss where smaller is always better:
+   `metrics.loss_of(name, value)` maps any metric to a scalar loss where smaller is always better:
    - `"lower"` (18 metrics): $\text{loss} = \text{value}$
    - `"higher"` (`coverage`, `r2`): $\text{loss} = 1.0 - \text{value}$
    - `"zero"` (`bias`): $\text{loss} = |\text{value}|$
    - Non-finite (`NaN`): $\text{loss} = +\infty$
-   This single transformation drives Optuna trial ranking (`hpo.py`), `inverse_error` ensemble weights (`ensembler.py`), and `ensemble.prune_threshold`.
+   This single helper drives Optuna trial ranking (`hpo.py`), `inverse_error` ensemble weights (`ensembler.py`), and `ensemble.prune_threshold`.
 
 2. **`mean_optimal` (`True` or `False`):**
-   Used by [`calibration.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/calibration.py) and `config.corrected_arm_for()` to pair each metric with the statistically optimal residual shift under `output.point_forecast: "auto"`:
-   - **`mean_optimal = True`** (`rmse`, `mse`, `rmsse`, `msse`, `r2`, `cv`, `bias`): Squared-error and variance-based metrics are optimized by shifting the raw forecast by the **mean** out-of-fold residual (`"mean"` arm).
-   - **`mean_optimal = False`** (all absolute-error, percentage-error, log-error, and interval metrics): Minimized by shifting by the **median** residual (`"median"` arm).
+   [`calibration.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/calibration.py) and `config.corrected_arm_for()` use this flag to choose the statistically optimal residual shift under `output.point_forecast: "auto"`:
+   - **`mean_optimal = True`** (`rmse`, `mse`, `rmsse`, `msse`, `r2`, `cv`, `bias`): Squared-error and variance metrics are minimized by shifting raw predictions by the **mean** Out-of-Fold (OOF) residual (`"mean"` arm).
+   - **`mean_optimal = False`** (all absolute-error, percentage-error, log-error, and interval metrics): Minimized by shifting by the **median** OOF residual (`"median"` arm).
 
 ---
 
 ## Model independence, AutoML objectives, explainability & hierarchical scoring
 
-- **Zero model dependency:** Every metric is a pure function of `MetricContext(y_true, yhat, y_train, lower, upper, seasonal_period)` and never reads model-internal diagnostics. All 34 models (`statistical`, `ml`, `deep_learning`, `automl`, and `native`) supply `y_train` and 80% prediction intervals (`(0.10, 0.90)` quantiles), so all 21 metrics populate for every model regardless of runtime or `training_mode` (`local`, `global`, `hybrid`). Ensemble rows combine point forecasts only, so the 5 interval metrics (`coverage`, `pinball`, `interval_score`, `interval_width`, `msis`) evaluate to `NaN` on ensembles.
-- **Vertex AI AutoML `optimization_objective` vs. Post-Fit 21-Metric Scoring:** When training `vertex_l2l`, `vertex_tide`, `vertex_tft`, or `vertex_seq2seq` on `runtime = "vertex_automl"`, `model_params.<model>.optimization_objective` (`"minimize-wape-mae"` default, `"minimize-mae"`, `"minimize-rmse"`, `"minimize-rmsle"`, `"minimize-mape"`, or `"minimize-quantile-loss"`) governs the internal neural loss during Vertex AI Stage-1 architecture tuning and Stage-2 model training. Once `BatchPredictionJob` returns out-of-fold validation forecasts, `automl_engine.py` evaluates those predictions through the exact same Python `metrics.compute_metrics` pipeline so all 21 columns in `forecast_metadata` and `v_model_leaderboard` are 100% comparable against `spark`, `ray`, `vertex`, `gce`, `gke`, and `bigquery` models.
-- **Evaluation Metrics vs. Fit Diagnostics & Two-Tier Feature Attributions:**
-  - **21 Evaluation Metrics (`forecast_metadata.<metric>`):** Measure *how accurate and well-calibrated* the forecast was on held-out folds (`wape`, `mase`, `rmsse`, `coverage`, `interval_score`, …) using a uniform mathematical scale across all 34 models.
-  - **Two-Tier Feature Attributions (`forecast_metadata.fit_diagnostics["feature_attributions"]` & `forecast_predictions.explanations`):** Explain *why* a model produced its forecast—storing normalized series/global driver importance in Tier 1 and per-horizon-step signed attributions (`{"baseline_score": float, "attributions": {feature: float}}`) in Tier 2 across all 9 explainable models (`xgboost`, `lightgbm`, `catboost`, `regression_lags`, `random_forest`, `vertex_l2l`, `vertex_tide`, `vertex_tft`, `vertex_seq2seq`). Inspect and plot both tiers via `forecaster.attributions_df()` and `forecaster.plot_attributions()` (see [Models Reference — Two-Tier Explainability](./models_reference.md#two-tier-explainability-and-attribution-mechanics)).
+Keeping evaluation decoupled from model internals means you can trust comparisons across Python workers, Vertex AI AutoML, BigQuery SQL, and reconciled hierarchies:
+
+- **Zero model dependency:** Every metric is a pure function of `MetricContext(y_true, yhat, y_train, lower, upper, seasonal_period)` and never inspects model internals. All **37 models** (`statistical`, `ml`, `deep_learning`, `automl`, and `native`) supply `y_train` and 80% prediction intervals (`(0.10, 0.90)` quantiles), so all 21 metrics populate across every runtime and `training_mode` (`local`, `global`, `hybrid`). Ensemble rows combine point forecasts only, so the 5 interval metrics (`coverage`, `pinball`, `interval_score`, `interval_width`, `msis`) evaluate to `NaN` on ensembles.
+- **Vertex AI AutoML `optimization_objective` vs. post-fit 21-metric scoring:** When training `vertex_l2l`, `vertex_tide`, `vertex_tft`, or `vertex_seq2seq` on `runtime = "vertex_automl"`, `model_params.<model>.optimization_objective` (`"minimize-wape-mae"` default, `"minimize-mae"`, `"minimize-rmse"`, `"minimize-rmsle"`, `"minimize-mape"`, or `"minimize-quantile-loss"`) guides internal neural loss during Vertex AI training. Once `BatchPredictionJob` returns OOF validation forecasts, `automl_engine.py` scores them through the same `metrics.compute_metrics` pipeline so every column in `forecast_metadata` and `v_model_leaderboard` is directly comparable against Spark, Ray, Vertex CustomJob, Compute Engine (GCE), Google Kubernetes Engine (GKE), and BigQuery models.
+- **Evaluation metrics vs. two-tier feature attributions:**
+  - **21 evaluation metrics (`forecast_metadata.<metric>`):** Measure *how accurate and well-calibrated* the forecast was on held-out folds (`wape`, `mase`, `rmsse`, `coverage`, `interval_score`, ...) on one uniform scale across all 37 models.
+  - **Two-tier feature attributions (`forecast_metadata.fit_diagnostics["feature_attributions"]` & `forecast_predictions.explanations`):** Explain *why* a model produced its forecast across all **10 explainable models** (`xgboost`, `lightgbm`, `catboost`, `regression_lags`, `random_forest`, `vertex_l2l`, `vertex_tide`, `vertex_tft`, `vertex_seq2seq`, and `arima_plus`). Inspect and plot both tiers with `forecaster.attributions_df()` and `forecaster.plot_attributions()` (see [Models Reference — Two-Tier Explainability](./models_reference.md#two-tier-explainability-and-attribution-mechanics)).
 - **Scoring reconciled hierarchies (`hierarchy.enabled: true`):**
-  - After [`reconciliation.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/reconciliation.py) projects base forecasts onto the coherent subspace ($\tilde{y_h} = S G \hat{y_h}$), `reconcile_run_results` re-runs `metrics.compute_metrics` on every node in the hierarchy (`"__total__"`, intermediate rollups such as `"region=NA"`, and bottom `ts_id` leaves) using the reconciled point forecasts and reconciled interval bounds (`yhat_lower`, `yhat_upper`).
-  - Because `build_hierarchical_panel` sums historical actuals bottom-up for every upper-level node, each aggregate node carries its own true historical `y_train` into `MetricContext`. Training-scaled metrics (`mase`, `mase_seasonal`, `rmsse`, `msse`, `msis`) and volume-weighted relative metrics (`wape`, `ope`) are therefore scale-free and directly comparable across root, regional, category, and leaf levels.
+  - After [`reconciliation.py`](https://github.com/statmike/scale-forecasting/blob/main/src/scale_forecasting/reconciliation/__init__.py) projects base forecasts onto the coherent subspace ($\tilde{y_h} = S G \hat{y_h}$), `reconcile_run_results` re-runs `metrics.compute_metrics` on every node (`"__total__"`, intermediate rollups such as `"region=NA"`, and bottom `ts_id` leaves) using reconciled point forecasts and reconciled interval bounds (`yhat_lower`, `yhat_upper`).
+  - Because `build_hierarchical_panel` sums historical actuals bottom-up for every aggregate node, each node carries its true historical `y_train` into `MetricContext`. Training-scaled metrics (`mase`, `mase_seasonal`, `rmsse`, `msse`, `msis`) and volume-weighted metrics (`wape`, `ope`) stay scale-free and directly comparable across root, regional, category, and leaf levels.
 
 ---
 
 ## Adding a custom metric
 
-Adding a new metric requires **one file** in `src/scale_forecasting/metrics/` and **one entry in `METRIC_NAMES`** in `src/scale_forecasting/metrics/__init__.py`:
+When your business tracks a domain-specific loss (such as asymmetric stockout cost), adding a new metric takes **one file** in `src/scale_forecasting/metrics/` and **one entry in `METRIC_NAMES`** in `src/scale_forecasting/metrics/__init__.py`:
 
 1. Copy [`docs/metric_template.py`](https://github.com/statmike/scale-forecasting/blob/main/docs/metric_template.py) to `src/scale_forecasting/metrics/my_metric.py`.
 2. Set `name`, `direction`, any `needs_*` flags, `mean_optimal`, and implement `compute(ctx)`.

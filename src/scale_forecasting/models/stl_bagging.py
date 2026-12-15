@@ -9,14 +9,15 @@ forecast paths, then read empirical quantiles off the ensemble (so intervals are
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
 
 from ..errors import ModelError
-from ..features import invert_transform
 from ..seasonality import seasonal_period
+from ..transforms import invert_transform
 from .base_model import DEFAULT_QUANTILES, BaseModel, register
 
 if TYPE_CHECKING:
@@ -78,13 +79,26 @@ class StlBagging(BaseModel):
         seasonal_future = np.resize(last_season, steps)
         center = (base + seasonal_future)[-horizon:]
 
-        # Bagging: add block-bootstrapped remainder draws to the point path.
+        # Bagging: add moving-block bootstrapped remainder draws preserving autocorrelation.
         rng = np.random.default_rng(self.ctx.seed)
-        clean_resid = self._resid[~np.isnan(self._resid)]
+        clean_resid = self._resid[np.isfinite(self._resid)]
         paths = np.empty((_N_BAG, horizon), dtype=float)
-        for b in range(_N_BAG):
-            draw = rng.choice(clean_resid, size=horizon, replace=True)
-            paths[b] = center + draw
+        n_res = len(clean_resid)
+        if n_res == 0:
+            paths[:] = center
+        else:
+            block_len = min(n_res, max(2, min(self._period, round(math.sqrt(n_res)))))
+            n_blocks = math.ceil(horizon / block_len)
+            max_start = n_res - block_len
+            for b in range(_N_BAG):
+                if max_start <= 0:
+                    starts = rng.integers(0, n_res, size=horizon)
+                    draw = clean_resid[starts]
+                else:
+                    starts = rng.integers(0, max_start + 1, size=n_blocks)
+                    blocks = [clean_resid[s : s + block_len] for s in starts]
+                    draw = np.concatenate(blocks)[:horizon]
+                paths[b] = center + draw
 
         # Empirical quantiles off the bagged ensemble — monotonic in q, so bounds stay
         # ordered by construction.

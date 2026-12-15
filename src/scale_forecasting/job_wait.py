@@ -27,7 +27,6 @@ its own two numbers.
 
 from __future__ import annotations
 
-import contextlib
 from typing import Any
 
 from .errors import EngineError, get_logger
@@ -65,6 +64,8 @@ def wait_for_job(
     wait_timeout: float,
     grace_s: int,
     since: Any,
+    settings: Any = None,
+    models: list[str] | None = None,
 ) -> Any:  # pragma: no cover - GCP I/O, exercised by the @gcp smokes
     """Block until the job is terminal, cancelling it if it stops producing anything.
 
@@ -85,8 +86,13 @@ def wait_for_job(
     deadline = started + wait_timeout
     watching = grace_s > 0
     while True:
+        # Cap each poll slice to the remaining deadline so short wait_timeout values never
+        # overshoot.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise FuturesTimeoutError(f"{label} exceeded wait_timeout={wait_timeout}s")
         try:
-            return operation.result(timeout=_WATCHDOG_INTERVAL_SECONDS)
+            return operation.result(timeout=min(_WATCHDOG_INTERVAL_SECONDS, remaining))
         except FuturesTimeoutError:
             if time.monotonic() >= deadline:
                 raise
@@ -95,15 +101,17 @@ def wait_for_job(
         elapsed = time.monotonic() - started
         if elapsed < grace_s:
             continue
-        cells = cells_written(run_id, since=since)
+        cells = cells_written(run_id, since=since, settings=settings, models=models)
         if cells:
             _log.info("%s has written %d cell(s); watchdog stands down", label, cells)
             watching = False
             continue
         if is_stalled(elapsed_s=elapsed, grace_s=grace_s, cells=cells):
             _log.error("%s has written no cells in %.0f min; cancelling", label, elapsed / 60)
-            with contextlib.suppress(Exception):  # a cancel that fails must not mask the diagnosis
+            try:
                 operation.cancel()
+            except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+                _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
             raise EngineError(
                 f"{label} wrote no forecast rows in {elapsed / 60:.0f} minutes and was "
                 f"cancelled (stall watchdog; raise SF_STALL_GRACE_S, or set it to 0, if this run "

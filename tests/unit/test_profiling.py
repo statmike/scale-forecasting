@@ -2199,7 +2199,7 @@ def test_profile_for_run_short_circuits_before_importing_the_registry() -> None:
     """`source="none"` must cost nothing — not even a lazy import of the BigQuery client."""
     monkey = pytest.MonkeyPatch()
     with monkey.context() as m:
-        m.setattr(source, "_RESOLVED", {})
+        m.setattr(source, "_resolved_cache", {})
         m.setitem(__import__("sys").modules, "scale_forecasting.registry.harvest", None)
         assert source.profile_for_run(_sourced("none")) is None
 
@@ -2226,7 +2226,7 @@ def test_profile_for_run_memoizes_so_every_family_job_sizes_off_one_lookup() -> 
 
     monkey = pytest.MonkeyPatch()
     with monkey.context() as m:
-        m.setattr(source, "_RESOLVED", {})
+        m.setattr(source, "_resolved_cache", {})
         m.setattr("scale_forecasting.registry.harvest", _FakeBQ, raising=False)
         m.setitem(__import__("sys").modules, "scale_forecasting.registry.harvest", _FakeBQ)
         cfg = _cfg()
@@ -2354,7 +2354,7 @@ def test_the_baseline_is_reachable_from_the_real_chain_when_discovery_finds_noth
 
     monkey = pytest.MonkeyPatch()
     with monkey.context() as m:
-        m.setattr(source, "_RESOLVED", {})
+        m.setattr(source, "_resolved_cache", {})
         m.setitem(__import__("sys").modules, "scale_forecasting.registry.harvest", _NoCandidates)
         resolved = source.profile_for_run(_sourced("auto"))
 

@@ -28,15 +28,18 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pandas as pd
 
-from ..errors import ConfigError
+from ..errors import ConfigError, get_logger
 from .client import DEFAULT_GEMINI_MODEL, create_evolution_client, probe_alphaevolve_access
 from .evaluator import CandidateEvaluation, EvolutionEvaluator
-from .sandbox import compile_candidate_symbol, validate_candidate_ast, verify_no_future_leakage
-from .targets import EVOLVE_TARGETS, get_target_seed, synthesize_evolved_features
+from .sandbox import execute_in_sandbox, validate_candidate_ast, verify_candidate_in_sandbox
+from .targets import EVOLVE_TARGETS, get_target_seed
+
+_log = get_logger(__name__)
 
 __all__ = [
     "EvolveConfig",
@@ -44,11 +47,13 @@ __all__ = [
     "run_evolution",
 ]
 
-_BENCHMARK_ALIASES: dict[str, str] = {
-    "dgp_06_promo_saturation_decoy": "dgp_04_true_vs_decoy_covs",
-    "promo_saturation_decoy": "dgp_04_true_vs_decoy_covs",
-    "smooth_seasonal": "dgp_01_smooth_seasonal",
-}
+_BENCHMARK_ALIASES: Mapping[str, str] = MappingProxyType(
+    {
+        "dgp_06_promo_saturation_decoy": "dgp_04_true_vs_decoy_covs",
+        "promo_saturation_decoy": "dgp_04_true_vs_decoy_covs",
+        "smooth_seasonal": "dgp_01_smooth_seasonal",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -126,8 +131,10 @@ class EvolveConfig:
         raise ConfigError(f"Cannot coerce {type(obj).__name__} into EvolveConfig.")
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize configuration to a plain JSON-friendly dictionary."""
-        raw = dataclasses.asdict(self)
+        """Serialize configuration to a plain JSON-friendly dictionary (shallow — safe on live
+        Forecasters).
+        """
+        raw: dict[str, Any] = {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
         if raw.get("mock_candidates") is not None:
             raw["mock_candidates"] = list(raw["mock_candidates"])
         if raw.get("from_runs") is not None:
@@ -167,6 +174,7 @@ class EvolveResult:
     diagnostics: dict[str, Any] = field(default_factory=dict)
     predictions_df: pd.DataFrame | None = None
     model_name: str = DEFAULT_GEMINI_MODEL
+    session: Any = None
 
     def emit_airflow_dag(
         self,
@@ -180,11 +188,36 @@ class EvolveResult:
         If ``output_path`` is provided, writes the DAG Python source to ``output_path`` and returns
         the rendered DAG source code string.
         """
+        import re
+        import shlex
         import tempfile
 
         eff_dag_id = dag_id or f"scale_forecasting_evolve_{self.target}"
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", eff_dag_id):
+            raise ConfigError(f"Invalid Airflow dag_id {eff_dag_id!r}; expected ^[A-Za-z0-9_.-]+$.")
         default_export = Path(tempfile.gettempdir()) / f"evolved_{self.target}.py"
         export_target = self.export_path or str(default_export)
+        task_id_safe = re.sub(r"[^A-Za-z0-9_.-]", "_", f"evolve_{self.target}_with_3gate_ratchet")
+        bash_cmd = shlex.join(
+            [
+                "python",
+                "-m",
+                "scale_forecasting.evolve",
+                "--target",
+                str(self.target),
+                "--backend",
+                str(self.backend_used),
+                "--model-name",
+                str(self.model_name),
+                "--export-path",
+                str(export_target),
+            ]
+        )
+        desc = (
+            f"Scheduled 3-Gate Anti-Overfitting evolution for "
+            f"target={self.target} (backend={self.backend_used}, model={self.model_name})"
+        )
+        dag_tags = ["scale-forecasting", "evolve", str(self.target), str(self.backend_used)]
         dag_source = f'''"""Airflow DAG for scheduled scale_forecasting.evolve ({self.target})."""
 
 from __future__ import annotations
@@ -201,26 +234,17 @@ DEFAULT_ARGS = {{
 }}
 
 with DAG(
-    dag_id="{eff_dag_id}",
+    dag_id={eff_dag_id!r},
     default_args=DEFAULT_ARGS,
-    description=(
-        "Scheduled 3-Gate Anti-Overfitting evolution for "
-        "target={self.target} (backend={self.backend_used}, model={self.model_name})"
-    ),
-    schedule="{schedule}",
+    description={desc!r},
+    schedule={schedule!r},
     start_date=datetime(2026, 1, 1),
     catchup=False,
-    tags=["scale-forecasting", "evolve", "{self.target}", "{self.backend_used}"],
+    tags={dag_tags!r},
 ) as dag:
     evolve_and_verify = BashOperator(
-        task_id="evolve_{self.target}_with_3gate_ratchet",
-        bash_command=(
-            "python -m scale_forecasting.evolve "
-            "--target {self.target} "
-            "--backend {self.backend_used} "
-            "--model-name {self.model_name} "
-            "--export-path {export_target}"
-        ),
+        task_id={task_id_safe!r},
+        bash_command={bash_cmd!r},
     )
 '''
         if output_path is not None:
@@ -398,7 +422,7 @@ def run_evolution(
     cfg = EvolveConfig.model_validate(base_dict)
     spec = get_target_seed(cfg.target)
 
-    # Fast offline dry-run path (validates AST + temporal causality in <0.1s)
+    # Fast offline dry-run path (validates AST + temporal causality for actual cfg.target)
     if cfg.dry_run:
         ast_check = validate_candidate_ast(spec.seed_code)
         sample_df = pd.DataFrame(
@@ -409,7 +433,17 @@ def run_evolution(
                 "promo": [float(i % 2) for i in range(16)],
             }
         )
-        causal_check = verify_no_future_leakage(synthesize_evolved_features, sample_df, horizon=4)
+        status, payload = verify_candidate_in_sandbox(
+            spec.seed_code,
+            spec.entrypoint,
+            cfg.target,
+            sample_df,
+            horizon=4,
+            timeout_seconds=cfg.timeout_seconds,
+        )
+        if status != "OK":
+            raise ConfigError(f"Seed failed dry-run sandbox verification: {payload}")
+        causal_check = bool(payload) if cfg.target in ("features", "model") else True
         dry_lb = pd.DataFrame(
             [
                 {
@@ -419,15 +453,15 @@ def run_evolution(
                     "backend": cfg.backend,
                     "ast_valid": ast_check.valid,
                     "causal_valid": causal_check,
-                    "inner_cv_score": 0.10,
-                    "baseline_score": 0.10,
+                    "inner_cv_score": float("nan"),
+                    "baseline_score": float("nan"),
                     "inner_fva_pct": 0.0,
                     "dm_pvalue": 1.0,
                     "worst_decile_fva_pct": 0.0,
                     "gate1_passed": False,
                     "gate2_passed": False,
-                    "lockdown_baseline_score": 0.10,
-                    "lockdown_candidate_score": 0.10,
+                    "lockdown_baseline_score": float("nan"),
+                    "lockdown_candidate_score": float("nan"),
                     "gate3_passed": False,
                     "promoted": False,
                     "status": "dry_run",
@@ -521,7 +555,7 @@ def run_evolution(
     )
 
     prof_dict = evaluator.profile_dict
-    f_cfg = getattr(evaluator.forecaster, "config", None)
+    f_cfg = getattr(evaluator.forecaster, "config", None) or getattr(evaluator, "config", None)
     f_feats = getattr(f_cfg, "features", None) if f_cfg is not None else None
     f_hier = getattr(f_cfg, "hierarchy", None) if f_cfg is not None else None
     mono_constraints: dict[str, Any] = (
@@ -596,6 +630,7 @@ def run_evolution(
         **structural_diag,
     }
 
+    best_parent_score = float(evaluator.baseline_score)
     for gen in range(1, cfg.max_evaluations + 1):
         cand_code = client.propose_candidate(
             target=cfg.target,
@@ -620,8 +655,14 @@ def run_evolution(
             code=cand_code,
             score=cand_eval.inner_cv_score,
             diagnostics=cand_diag,
+            generation=gen,
         )
-        if cand_eval.gate1_passed and math.isfinite(cand_eval.inner_cv_score):
+        if (
+            cand_eval.gate1_passed
+            and math.isfinite(cand_eval.inner_cv_score)
+            and cand_eval.inner_cv_score < best_parent_score
+        ):
+            best_parent_score = cand_eval.inner_cv_score
             current_parent_code = cand_code
             last_diag = cand_diag
 
@@ -653,25 +694,30 @@ def run_evolution(
     if cfg.lockdown_override_score is not None:
         forced_lock = float(cfg.lockdown_override_score)
         forced_g3 = bool(forced_lock < evaluator.lockdown_baseline_score - 1e-9)
-        forced_promoted = bool(final_eval.gate1_passed and final_eval.gate2_passed and forced_g3)
-        forced_reason = (
-            None
-            if forced_promoted
-            else (
+        inner_ok = bool(final_eval.gate1_passed and final_eval.gate2_passed)
+        forced_promoted = bool(inner_ok and forced_g3)
+        if not inner_ok:
+            forced_status = final_eval.status
+            forced_reason = final_eval.rejection_reason
+        elif forced_promoted:
+            forced_status = "promoted_champion"
+            forced_reason = None
+        else:
+            forced_status = "rejected_gate3"
+            forced_reason = (
                 f"Gate 3 (Held-Out Lockdown Fold): candidate improved inner CV "
                 f"({final_eval.inner_cv_score:.4f} < {final_eval.baseline_score:.4f}) "
                 f"but degraded on the unseen lockdown fold "
                 f"({forced_lock:.4f} >= {evaluator.lockdown_baseline_score:.4f}). "
                 f"Ratcheted back to Forecaster.auto() baseline."
             )
-        )
         final_eval = CandidateEvaluation(
             **{
                 **final_eval.__dict__,
                 "lockdown_candidate_score": forced_lock,
                 "gate3_passed": forced_g3,
                 "promoted": forced_promoted,
-                "status": "promoted_champion" if forced_promoted else "rejected_gate3",
+                "status": forced_status,
                 "rejection_reason": forced_reason,
             }
         )
@@ -701,14 +747,19 @@ def run_evolution(
             * (final_eval.lockdown_baseline_score - final_eval.lockdown_candidate_score)
             / final_eval.lockdown_baseline_score
         )
-        fva_pct = max(fva_pct, lock_fva)
+        fva_pct = lock_fva
 
     materialized_preds_df: pd.DataFrame | None = None
     if cfg.target == "ensemble":
         try:
             if final_eval.promoted:
-                champ_fn = compile_candidate_symbol(champion_code, spec.entrypoint)
-                champ_weights = champ_fn(evaluator.oof_df.copy(), evaluator.profile_dict)
+                champ_weights = execute_in_sandbox(
+                    champion_code,
+                    spec.entrypoint,
+                    evaluator.oof_df.copy(),
+                    evaluator.profile_dict,
+                    timeout_seconds=cfg.timeout_seconds,
+                )
                 materialized_preds_df = evaluator.materialize_ensemble_predictions(
                     champ_weights, model_label="ensemble_evolved"
                 )
@@ -717,13 +768,15 @@ def run_evolution(
                 materialized_preds_df = evaluator.materialize_ensemble_predictions(
                     {reigning: 1.0}, model_label=reigning
                 )
-        except Exception:  # noqa: BLE001 - best-effort forward prediction materialization
+        except Exception as exc:  # noqa: BLE001 - best-effort forward prediction materialization
+            _log.warning("Could not materialize evolved ensemble predictions: %r", exc)
             materialized_preds_df = None
 
     merged_diagnostics: dict[str, Any] = {
         **evaluator.pool_diagnostics,
         "model_name": cfg.model_name,
         "reigning_champion_model": evaluator.reigning_champion_model,
+        "inner_fva_pct": final_eval.inner_fva_pct,
         "gate1_passed": final_eval.gate1_passed,
         "gate2_passed": final_eval.gate2_passed,
         "gate3_passed": final_eval.gate3_passed,
@@ -748,6 +801,7 @@ def run_evolution(
         export_path=cfg.export_path,
         leaderboard_df=leaderboard_df,
         forecaster=evaluator.forecaster,
+        session=evaluator.session,
         assessment=assessment_df,
         evaluations_run=len(evaluations),
         wall_seconds=time.monotonic() - t_start,

@@ -167,10 +167,21 @@ def rank_harvest_candidates(
         # far below the resolution at which one harvest is better evidence than another.
         return round(abs(math.log(n) - math.log(target_series)), 2)
 
-    # Sort keys are (runtime tier asc, distance asc, measured_at desc). measured_at is a datetime,
-    # so negating it is not available; sorting repeatedly with a stable sort, least-significant key
-    # first, gives the same order and needs no key arithmetic.
-    ordered = sorted(candidates, key=lambda c: c["measured_at"], reverse=True)
+    # Sort keys are (runtime tier asc, distance asc, measured_at desc). measured_at may be None
+    # on legacy/incomplete rows; place non-null timestamps ahead of None without TypeError.
+    from datetime import UTC, datetime
+
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+
+    def _measured_at_key(cand: dict[str, Any]) -> tuple[bool, datetime]:
+        ts = cand.get("measured_at")
+        if ts is None:
+            return (False, epoch)
+        if isinstance(ts, datetime):
+            return (True, ts if ts.tzinfo is not None else ts.replace(tzinfo=UTC))
+        return (False, epoch)
+
+    ordered = sorted(candidates, key=_measured_at_key, reverse=True)
     ordered.sort(key=distance)
     ordered.sort(key=runtime_tier)
     return str(ordered[0]["run_id"])

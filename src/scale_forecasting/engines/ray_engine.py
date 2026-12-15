@@ -129,7 +129,18 @@ def build_series_bound(ids: Iterable[Any], limit: int | None, id_col: str) -> st
     """
     if limit is None:
         return None
-    distinct = sorted({str(i) for i in ids})
+    raw_list = list(ids)
+    if not raw_list:
+        return None
+    # P0-10: emit unquoted INT64 literal when series IDs are integers so BigQuery Storage Read
+    # API never fails with "No matching signature for operator <= for argument types: INT64,
+    # STRING".
+    if all(isinstance(v, int) and not isinstance(v, bool) for v in raw_list):
+        distinct_ints = sorted(set(raw_list))
+        if limit >= len(distinct_ints):
+            return None
+        return f"`{id_col}` <= {distinct_ints[limit - 1]}"
+    distinct = sorted({str(i) for i in raw_list})
     if not distinct or limit >= len(distinct):
         return None
     boundary = distinct[limit - 1]
@@ -590,7 +601,9 @@ def run(
                 ray.shutdown()
 
         # Close the header from the collected statuses (owner mode; contributor → main.run).
-        outcome = ray_io.aggregate_status(status_pdf)
+        from .spark_io import aggregate_status
+
+        outcome = aggregate_status(status_pdf)
         runtime_seconds = time.perf_counter() - started
         hdr.finalize(status=outcome.status, n_series=outcome.n_series)
     _log.info(

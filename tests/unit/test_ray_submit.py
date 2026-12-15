@@ -593,8 +593,7 @@ def test_submit_ray_n_series_override_resizes_and_changes_run_id(
 def test_submit_ray_no_wait_skips_poll_telemetry_and_teardown_check(
     _stubbed_lifecycle: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # wait=False returns the job id right after submit: no telemetry stamp, no terminal-state raise,
-    # but the ephemeral cluster is still torn down in the finally (fire-and-forget would orphan it).
+    # wait=False is valid on a standing (reuse) cluster: skips poll, telemetry, and teardown.
     calls = _stubbed_lifecycle
 
     def _immediate_submit(
@@ -611,12 +610,27 @@ def test_submit_ray_no_wait_skips_poll_telemetry_and_teardown_check(
 
     monkeypatch.setattr(ray_jobs, "_submit_and_poll", _immediate_submit)
     job_id, _resource_name, _region = ray_submit.submit_ray(
-        _cfg(), settings=_settings(), infra=_infra(), wait=False
+        _cfg(),
+        settings=_settings(),
+        infra=_infra(),
+        cluster_name="standing-ray",
+        wait=False,
     )
     assert job_id == "job-nw"
     assert calls["wait"] is False
     assert calls["telemetry"] is None  # no telemetry without wait
-    assert calls["deleted"] == 1  # still torn down
+    assert calls["deleted"] == 0  # standing cluster is left alone
+
+
+def test_submit_ray_no_wait_rejects_ephemeral_cluster(
+    _stubbed_lifecycle: dict[str, Any],
+) -> None:
+    # P0-18: --no-wait on an ephemeral Vertex Ray cluster must fail fast instead of destroying
+    # the cluster mid-job or leaking billing resources.
+    from scale_forecasting.errors import ConfigError
+
+    with pytest.raises(ConfigError, match="--no-wait"):
+        ray_submit.submit_ray(_cfg(), settings=_settings(), infra=_infra(), wait=False)
 
 
 # --- region fallback: resolution + the multi-region create loop --------------------------------

@@ -267,42 +267,47 @@ def run(
                     # wrote the row, and a column that only one engine fills breaks that.
                     span_by_ts: dict[str, tuple[Any, Any]] = {}
                     for fold_id, back_steps in plan:
-                        for stmt in build_fold_create_statements(
-                            cfg,
-                            model_name,
-                            dataset,
-                            fold_id,
-                            back_steps,
-                            registry_dataset=registry_dataset,
-                            snapshot_millis=snapshot_millis,
-                        ):
-                            _query(stmt)
-                        eval_df = _query(
-                            build_eval_query(
+                        try:
+                            for stmt in build_fold_create_statements(
                                 cfg,
                                 model_name,
                                 dataset,
+                                fold_id,
+                                back_steps,
                                 registry_dataset=registry_dataset,
-                                back_steps=back_steps,
-                                fold_id=fold_id,
                                 snapshot_millis=snapshot_millis,
-                            )
-                        ).to_dataframe()
-                        # The fold model has served its forecast — drop it so backtest runs don't
-                        # leave orphaned sf_model_*_f{k} objects behind. Best-effort: a failed
-                        # cleanup must not sink an otherwise-good run (results already read above).
-                        for stmt in build_fold_drop_statements(
-                            cfg, model_name, dataset, fold_id, registry_dataset=registry_dataset
-                        ):
-                            try:
+                            ):
                                 _query(stmt)
-                            except Exception as exc:  # noqa: BLE001 - cleanup is best-effort
-                                log.warning(
-                                    "fold model cleanup failed (%s f%d): %s",
+                            eval_df = _query(
+                                build_eval_query(
+                                    cfg,
                                     model_name,
-                                    fold_id,
-                                    exc,
+                                    dataset,
+                                    registry_dataset=registry_dataset,
+                                    back_steps=back_steps,
+                                    fold_id=fold_id,
+                                    snapshot_millis=snapshot_millis,
                                 )
+                            ).to_dataframe()
+                        finally:
+                            # Always drop the temporary fold model (even when eval fails) so
+                            # backtest runs never leave orphaned sf_model_*_f{k} objects behind.
+                            for stmt in build_fold_drop_statements(
+                                cfg,
+                                model_name,
+                                dataset,
+                                fold_id,
+                                registry_dataset=registry_dataset,
+                            ):
+                                try:
+                                    _query(stmt)
+                                except Exception as exc:  # noqa: BLE001 - cleanup is best-effort
+                                    log.warning(
+                                        "fold model cleanup failed (%s f%d): %s",
+                                        model_name,
+                                        fold_id,
+                                        exc,
+                                    )
                         fold_oof, fold_panels = _score_fold(
                             eval_df,
                             hist_by_id,

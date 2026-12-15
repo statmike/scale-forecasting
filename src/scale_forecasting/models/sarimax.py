@@ -12,8 +12,8 @@ import numpy as np
 import pandas as pd
 
 from ..errors import ModelError
-from ..features import invert_transform
 from ..seasonality import seasonal_period
+from ..transforms import invert_transform
 from .base_model import DEFAULT_QUANTILES, BaseModel, register
 
 if TYPE_CHECKING:
@@ -68,15 +68,20 @@ class Sarimax(BaseModel):
         # tail: statsmodels counts steps from the fit, so the gap has to be walked, not jumped.
         fc = self._fitted.get_forecast(self._forecast_steps(horizon), exog=self._forecast_exog(X))
         mean = np.asarray(fc.predicted_mean, dtype=float)[-horizon:]
-        sigma = np.asarray(fc.se_mean, dtype=float)[-horizon:]
+        sigma_raw = np.asarray(fc.se_mean, dtype=float)[-horizon:]
+        sigma = np.where(np.isfinite(sigma_raw) & (sigma_raw >= 0.0), sigma_raw, 0.0)
         t, lam = self.ctx.transform, self.ctx.transform_lambda
         qmap = {q: invert_transform(mean + norm.ppf(q) * sigma, t, lam) for q in quantiles}
         ds = self._forecast_index(horizon)
         return self._assemble_frame(ds, qmap, raw=invert_transform(mean, t, lam))
 
     def recondition(self, y_new: pd.Series, X_new: pd.DataFrame | None = None) -> None:
+        if len(y_new) == 0:
+            return
         self._fitted = self._fitted.append(y_new.astype(float), exog=X_new, refit=False)
         self._last_date = y_new.index[-1]
+        self._origin_offset = 0
+        self._gap_exog = None
 
     @classmethod
     def search_space(cls, trial: optuna.Trial) -> dict[str, Any]:

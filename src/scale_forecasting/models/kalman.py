@@ -16,8 +16,8 @@ import numpy as np
 import pandas as pd
 
 from ..errors import ModelError
-from ..features import invert_transform
 from ..seasonality import seasonal_period
+from ..transforms import invert_transform
 from .base_model import DEFAULT_QUANTILES, BaseModel, register
 
 if TYPE_CHECKING:
@@ -81,8 +81,12 @@ class KalmanForecaster(BaseModel):
         return self._assemble_frame(ds, qmap, raw=invert_transform(mean, t, lam))
 
     def recondition(self, y_new: pd.Series, X_new: pd.DataFrame | None = None) -> None:
+        if len(y_new) == 0:
+            return
         self._fitted = self._fitted.append(y_new.astype(float), exog=X_new, refit=False)
         self._last_date = y_new.index[-1]
+        self._origin_offset = 0
+        self._gap_exog = None
 
     @classmethod
     def search_space(cls, trial: optuna.Trial) -> dict[str, Any]:

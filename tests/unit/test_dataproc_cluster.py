@@ -880,7 +880,9 @@ def test_cluster_init_script_reads_metadata_and_unpacks_to_absolute_dir() -> Non
     # Python points at — so driver + executors resolve the same interpreter.
     assert "attributes/sf-venv-archive-uri" in script
     assert "attributes/sf-venv-dir" in script
-    assert 'tar xzf /tmp/sf-venv.tar.gz -C "${VENV_DIR}"' in script
+    assert 'TMP_ARCHIVE="$(mktemp -t sf-venv.XXXXXX.tar.gz)"' in script
+    assert "trap 'rm -f -- \"${TMP_ARCHIVE}\"' EXIT" in script
+    assert 'tar xzf "${TMP_ARCHIVE}" --no-same-owner -C "${VENV_DIR}"' in script
     assert "set -euo pipefail" in script  # a fetch/unpack failure fails the node, not silently bare
     assert cluster_deps._VENV_PYTHON == "/opt/sf-venv/bin/python"
 

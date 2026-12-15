@@ -27,6 +27,7 @@ imports cleanly from a repo checkout — so a static name check is the only chea
 from __future__ import annotations
 
 import ast
+import re
 import sys
 from pathlib import Path
 
@@ -307,18 +308,275 @@ def test_no_eval_or_unsandboxed_exec() -> None:
     assert not offenders, "unsafe eval()/exec() calls in src/:\n  " + "\n  ".join(offenders)
 
 
-def test_hub_module_line_count_ceilings() -> None:
-    """Enforce Anti-Bloat Guardrail 3: hub modules (`sdk.py`, `playground.py`, `workbench.py`) must
-    remain below 3,500 lines.
+def test_no_module_exceeds_line_count_ceiling() -> None:
+    """Enforce hard < 1,000-line ceiling on every executable logic module under `src/`,
+    with a tiny explicit allowlist (< 1,200L max) reserved strictly for pure declarative
+    catalogs, plus forbid vague or artificial module names (`utils.py`, `helpers.py`,
+    `common.py`, `misc.py`, `*_part\\d+.py`).
     """
-    ceilings = {
-        "sdk.py": 3500,
-        "playground.py": 3500,
-        "workbench.py": 3500,
-    }
-    offenders: list[str] = []
-    for rel, max_lines in ceilings.items():
-        n_lines = len((SRC / rel).read_text(encoding="utf-8").splitlines())
+    logic_ceiling = 1000
+    declarative_allowlist: dict[str, tuple[int, str]] = {}
+    forbidden_stems = frozenset({"utils", "helpers", "common", "misc"})
+    artificial_split_re = re.compile(r".*_part\d+$")
+
+    size_offenders: list[str] = []
+    name_offenders: list[str] = []
+    for path in sorted(SRC.rglob("*.py")):
+        rel = str(path.relative_to(SRC))
+        stem = path.stem
+        if stem in forbidden_stems or artificial_split_re.fullmatch(stem):
+            name_offenders.append(f"{rel} (forbidden vague/artificial module name {stem!r})")
+        n_lines = len(path.read_text(encoding="utf-8").splitlines())
+        if rel in declarative_allowlist:
+            max_lines, _reason = declarative_allowlist[rel]
+            assert max_lines <= 1200, f"declarative allowlist cap > 1200 for {rel}"
+        else:
+            max_lines = logic_ceiling
         if n_lines >= max_lines:
-            offenders.append(f"{rel}: {n_lines} lines >= ceiling {max_lines}")
-    assert not offenders, "hub modules exceeding line-count ceiling:\n  " + "\n  ".join(offenders)
+            size_offenders.append(f"{rel}: {n_lines} lines >= ceiling {max_lines}")
+
+    assert not name_offenders, "forbidden module names in src/:\n  " + "\n  ".join(name_offenders)
+    assert not size_offenders, "modules exceeding line-count ceiling:\n  " + "\n  ".join(
+        size_offenders
+    )
+
+
+def _build_internal_import_graph(*, include_type_checking: bool) -> dict[str, set[str]]:
+    """Build directed internal module import graph covering both top-level and lazy imports."""
+    module_names: set[str] = set()
+    path_to_mod: dict[Path, str] = {}
+    for path in sorted(SRC.rglob("*.py")):
+        rel = path.relative_to(SRC)
+        if rel.name == "__init__.py":
+            parts = rel.parts[:-1]
+            mod = "scale_forecasting" if not parts else "scale_forecasting." + ".".join(parts)
+        else:
+            mod = "scale_forecasting." + ".".join(rel.with_suffix("").parts)
+        module_names.add(mod)
+        path_to_mod[path] = mod
+
+    graph: dict[str, set[str]] = {m: set() for m in module_names}
+
+    def _resolve_target(src_mod: str, is_pkg: bool, mod_name: str, level: int) -> str | None:
+        if level > 0:
+            pkg_parts = src_mod.split(".") if is_pkg else src_mod.split(".")[:-1]
+            up = level - 1
+            if up > len(pkg_parts):
+                return None
+            base = pkg_parts[: len(pkg_parts) - up] if up else pkg_parts
+            cand = ".".join([*base, *mod_name.split(".")]) if mod_name else ".".join(base)
+        else:
+            cand = mod_name
+        if cand in module_names:
+            return cand
+        return None
+
+    def _walk_node(node: ast.AST, src_mod: str, is_pkg: bool, edges: set[str]) -> None:
+        if (
+            not include_type_checking
+            and isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and node.test.id == "TYPE_CHECKING"
+        ):
+            return
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in module_names and alias.name != src_mod:
+                    edges.add(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base_target = _resolve_target(src_mod, is_pkg, node.module or "", node.level)
+            any_non_submod = False
+            for alias in node.names:
+                if alias.name == "*":
+                    any_non_submod = True
+                    continue
+                sub = f"{node.module}.{alias.name}" if node.module else alias.name
+                sub_target = _resolve_target(src_mod, is_pkg, sub, node.level)
+                if sub_target and sub_target != src_mod:
+                    edges.add(sub_target)
+                else:
+                    any_non_submod = True
+            if base_target and base_target != src_mod and (node.module or any_non_submod):
+                edges.add(base_target)
+        for child in ast.iter_child_nodes(node):
+            _walk_node(child, src_mod, is_pkg, edges)
+
+    for path, src_mod in path_to_mod.items():
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        is_pkg = path.name == "__init__.py"
+        _walk_node(tree, src_mod, is_pkg, graph[src_mod])
+    return graph
+
+
+def _tarjan_sccs(graph: dict[str, set[str]]) -> list[list[str]]:
+    """Return all strongly connected components with >= 2 modules using Tarjan's algorithm."""
+    index = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    sccs: list[list[str]] = []
+
+    def strongconnect(node: str) -> None:
+        nonlocal index
+        indices[node] = index
+        lowlink[node] = index
+        index += 1
+        stack.append(node)
+        on_stack.add(node)
+        for nbr in sorted(graph.get(node, ())):
+            if nbr not in indices:
+                strongconnect(nbr)
+                lowlink[node] = min(lowlink[node], lowlink[nbr])
+            elif nbr in on_stack:
+                lowlink[node] = min(lowlink[node], indices[nbr])
+        if lowlink[node] == indices[node]:
+            comp: list[str] = []
+            while True:
+                w = stack.pop()
+                on_stack.remove(w)
+                comp.append(w)
+                if w == node:
+                    break
+            if len(comp) > 1:
+                sccs.append(sorted(comp))
+
+    for mod in sorted(graph):
+        if mod not in indices:
+            strongconnect(mod)
+    return sccs
+
+
+def test_source_import_graph_is_acyclic() -> None:
+    """Enforce zero runtime SCCs and zero static SCCs across top-level and lazy imports."""
+    runtime_sccs = _tarjan_sccs(_build_internal_import_graph(include_type_checking=False))
+    static_sccs = _tarjan_sccs(_build_internal_import_graph(include_type_checking=True))
+    assert not runtime_sccs, "runtime import cycles (SCCs) detected:\n  " + "\n  ".join(
+        " <-> ".join(comp) for comp in runtime_sccs
+    )
+    assert not static_sccs, "static import cycles (SCCs) detected:\n  " + "\n  ".join(
+        " <-> ".join(comp) for comp in static_sccs
+    )
+
+
+def test_no_mutable_upper_case_constants() -> None:
+    """Forbid bare or nested mutable `UPPER_CASE` `dict`/`list`/`set` containers.
+
+    Lookup tables must use immutable `types.MappingProxyType`, `tuple`, or `frozenset`.
+    Only the two explicit live plugin registries (`models/base_model.py:_REGISTRY` and
+    `metrics/base_metric.py:_REGISTRY`) are permitted to be mutable `UPPER_CASE` containers,
+    and only `registry/ids.py:{_REMOVED_DEFAULTS, _DEFAULT_ELIDED}` may retain inner JSON
+    `list` defaults for bit-for-bit `run_id` content-hash parity against `model_dump(mode='json')`.
+    """
+    allowed_registries = frozenset(
+        {
+            ("models/base_model.py", "_REGISTRY"),
+            ("metrics/base_metric.py", "_REGISTRY"),
+        }
+    )
+    allowed_nested_json_lists = frozenset(
+        {
+            ("registry/ids.py", "_REMOVED_DEFAULTS"),
+            ("registry/ids.py", "_DEFAULT_ELIDED"),
+        }
+    )
+    mutable_call_names = frozenset({"dict", "list", "set", "OrderedDict", "defaultdict"})
+
+    def _has_nested_mutable(expr: ast.AST) -> str | None:
+        if isinstance(expr, ast.Call):
+            fn_name = (
+                expr.func.id
+                if isinstance(expr.func, ast.Name)
+                else (expr.func.attr if isinstance(expr.func, ast.Attribute) else "")
+            )
+            if fn_name == "MappingProxyType" and expr.args:
+                arg0 = expr.args[0]
+                if isinstance(arg0, ast.Dict):
+                    for key_node, child in zip(arg0.keys, arg0.values, strict=True):
+                        if key_node is None:
+                            # `**spread` unpacks directly into the MappingProxyType's backing dict.
+                            if isinstance(child, ast.Dict):
+                                for sub_v in child.values:
+                                    found = _has_nested_mutable(sub_v)
+                                    if found:
+                                        return found
+                            elif isinstance(child, ast.DictComp):
+                                found = _has_nested_mutable(child.value)
+                                if found:
+                                    return found
+                            continue
+                        found = _has_nested_mutable(child)
+                        if found:
+                            return found
+                    return None
+                if isinstance(arg0, ast.DictComp):
+                    return _has_nested_mutable(arg0.value)
+                return _has_nested_mutable(arg0)
+            if fn_name in ("tuple", "frozenset"):
+                for arg in expr.args:
+                    if isinstance(arg, (ast.List, ast.Set, ast.Tuple)):
+                        for elt in arg.elts:
+                            found = _has_nested_mutable(elt)
+                            if found:
+                                return found
+                return None
+            if fn_name in mutable_call_names:
+                return f"call {fn_name}"
+            return None
+        if isinstance(expr, (ast.Dict, ast.List, ast.Set, ast.DictComp, ast.ListComp, ast.SetComp)):
+            return type(expr).__name__
+        if isinstance(expr, ast.Tuple):
+            for elt in expr.elts:
+                found = _has_nested_mutable(elt)
+                if found:
+                    return found
+        return None
+
+    offenders: list[str] = []
+    for path in sorted(SRC.rglob("*.py")):
+        rel = str(path.relative_to(SRC))
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in tree.body:
+            name: str | None = None
+            val: ast.expr | None = None
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                name, val = node.targets[0].id, node.value
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.value is not None
+            ):
+                name, val = node.target.id, node.value
+            if not name or val is None:
+                continue
+            core = name.lstrip("_")
+            if not (core and core.isupper() and any(ch.isalpha() for ch in core)):
+                continue
+            if (rel, name) in allowed_registries:
+                continue
+            if isinstance(
+                val, (ast.Dict, ast.List, ast.Set, ast.DictComp, ast.ListComp, ast.SetComp)
+            ):
+                offenders.append(f"{rel}:{node.lineno}: {name} ({type(val).__name__})")
+            elif isinstance(val, ast.Call):
+                fn_name = (
+                    val.func.id
+                    if isinstance(val.func, ast.Name)
+                    else (val.func.attr if isinstance(val.func, ast.Attribute) else "")
+                )
+                if fn_name in mutable_call_names:
+                    offenders.append(f"{rel}:{node.lineno}: {name} (call {fn_name})")
+                elif fn_name == "MappingProxyType" and (rel, name) not in allowed_nested_json_lists:
+                    nested_kind = _has_nested_mutable(val)
+                    if nested_kind:
+                        offenders.append(
+                            f"{rel}:{node.lineno}: {name} (nested mutable {nested_kind})"
+                        )
+    assert not offenders, (
+        "mutable UPPER_CASE module constants (wrap in MappingProxyType / tuple / frozenset):\n  "
+        + "\n  ".join(offenders)
+    )

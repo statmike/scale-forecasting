@@ -11,6 +11,7 @@ Not a public API: the leading underscore marks it internal to ``models``.
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
@@ -19,6 +20,8 @@ import numpy as np
 import pandas as pd
 
 from ..errors import ModelError
+
+_log = logging.getLogger(__name__)
 
 
 class SupportsPredict(Protocol):
@@ -126,9 +129,13 @@ def build_design(
         for c in exog.columns:
             cols[c] = exog[c].to_numpy(dtype=float)
     design = pd.DataFrame(cols, index=idx)
-    valid = design.dropna()
+    design_arr = design.to_numpy(dtype=float)
+    y_num = pd.to_numeric(y, errors="coerce")
+    y_arr = y_num.to_numpy(dtype=float)
+    valid_mask = np.isfinite(design_arr).all(axis=1) & np.isfinite(y_arr)
+    valid = design.loc[valid_mask]
     feature_names = list(design.columns)
-    return valid, y.loc[valid.index], feature_names
+    return valid, y_num.loc[valid.index], feature_names
 
 
 def fit_direct_models(
@@ -170,21 +177,27 @@ def recursive_predict(
     Each step assembles the same feature row (lags from the growing history + calendar +
     exog), predicts, and appends the prediction to the history for the next step.
     """
-    series = history.copy()
+    buf: list[float] = history.astype(float).tolist()
     future_exog = _check_not_reserved(future_exog, lags=lags)
+    if future_exog is not None and len(future_exog) < len(future_index):
+        raise ModelError(f"future_exog has {len(future_exog)} rows for horizon {len(future_index)}")
+    cal = _calendar(future_index)
+    exog_arrays = (
+        {c: future_exog[c].to_numpy(dtype=float) for c in future_exog.columns}
+        if future_exog is not None
+        else {}
+    )
     preds: list[float] = []
-    for i, ts in enumerate(future_index):
-        row: dict[str, float] = {f"lag_{lag}": float(series.iloc[-lag]) for lag in lags}
-        cal = _calendar(pd.DatetimeIndex([ts]))
-        row.update({k: float(v[0]) for k, v in cal.items()})
-        if future_exog is not None:
-            for c in future_exog.columns:
-                row[c] = float(future_exog.iloc[i][c])
+    for i in range(len(future_index)):
+        row: dict[str, float] = {f"lag_{lag}": buf[-lag] for lag in lags}
+        row.update({k: float(v[i]) for k, v in cal.items()})
+        for c, arr in exog_arrays.items():
+            row[c] = float(arr[i])
         x = np.array([[row[name] for name in feature_names]], dtype=float)
         raw = estimator.predict(x)
         yhat = float(np.asarray(raw, dtype=float).ravel()[0])
         preds.append(yhat)
-        series = pd.concat([series, pd.Series([yhat], index=[ts])])
+        buf.append(yhat)
     return np.asarray(preds, dtype=float)
 
 
@@ -320,7 +333,8 @@ def _step_shap_or_linear_contribs(
                 else np.full(d, delta / max(1, d), dtype=float)
             )
             base_val = float(baseline_score)
-    except Exception:  # noqa: BLE001 - explainability is best-effort
+    except Exception as _exc:  # noqa: BLE001 - explainability is best-effort
+        _log.debug("Handled fallback exception in %s: %s", __name__, _exc)
         return None
 
     if contribs is None or base_val is None or not math.isfinite(base_val):
@@ -345,16 +359,22 @@ def recursive_explain(
     lags: Sequence[int] = LAGS,
 ) -> list[dict[str, Any] | None]:
     """Roll ``estimator`` forward over ``future_index`` and return per-step local attributions."""
-    series = history.copy()
+    buf: list[float] = history.astype(float).tolist()
     future_exog = _check_not_reserved(future_exog, lags=lags)
+    if future_exog is not None and len(future_exog) < len(future_index):
+        raise ModelError(f"future_exog has {len(future_exog)} rows for horizon {len(future_index)}")
+    cal = _calendar(future_index)
+    exog_arrays = (
+        {c: future_exog[c].to_numpy(dtype=float) for c in future_exog.columns}
+        if future_exog is not None
+        else {}
+    )
     explanations: list[dict[str, Any] | None] = []
-    for i, ts in enumerate(future_index):
-        row: dict[str, float] = {f"lag_{lag}": float(series.iloc[-lag]) for lag in lags}
-        cal = _calendar(pd.DatetimeIndex([ts]))
-        row.update({k: float(v[0]) for k, v in cal.items()})
-        if future_exog is not None:
-            for c in future_exog.columns:
-                row[c] = float(future_exog.iloc[i][c])
+    for i in range(len(future_index)):
+        row: dict[str, float] = {f"lag_{lag}": buf[-lag] for lag in lags}
+        row.update({k: float(v[i]) for k, v in cal.items()})
+        for c, arr in exog_arrays.items():
+            row[c] = float(arr[i])
         x = np.array([[row[name] for name in feature_names]], dtype=float)
         raw = estimator.predict(x)
         yhat = float(np.asarray(raw, dtype=float).ravel()[0])
@@ -367,7 +387,7 @@ def recursive_explain(
                 baseline_score=baseline_score,
             )
         )
-        series = pd.concat([series, pd.Series([yhat], index=[ts])])
+        buf.append(yhat)
     return explanations
 
 

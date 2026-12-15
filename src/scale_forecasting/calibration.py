@@ -1,7 +1,7 @@
 """Out-of-fold calibration of the point forecast and the prediction interval — pure.
 
 Every model has to emit one number per future date, so something decides what that number
-*means*. Until this module existed, the decision was an accident: ten of sixteen models built
+*means*. Until this module existed, the decision was an accident: most models built
 their band with `BaseModel.residual_intervals`, `_assemble_frame` took the 0.5 quantile of that
 band as `yhat`, and the shipped point forecast was silently `prediction + median(in-sample
 residual)`. Nobody chose it, nothing named it, and the other six models got no such correction —
@@ -60,16 +60,25 @@ from __future__ import annotations
 import json
 import logging
 import math
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
 
+from .calibration_primitives import (
+    MIN_RESIDUALS_PER_STEP,
+    MIN_RESIDUALS_TOTAL,
+    Calibration,
+    StepCalibration,
+    empirical_quantile,
+    rearrange_monotone_quantiles,
+    window_residuals,
+)
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from .config import OutputConfig
+    from .config_blocks import OutputConfig
 
 _log = logging.getLogger(__name__)
 
@@ -129,7 +138,7 @@ _MIN_FOLDS_FOR_AUTO = 3
 # The prediction frame after calibration: `models.base_model.PREDICTION_COLUMNS` plus the one
 # column only this module can produce. A model cannot emit `yhat_adjusted` — the correction is
 # estimated from folds the model itself never sees — so putting it in the model contract would mean
-# sixteen models each filling a column none of them owns. The two constants stay separate and
+# every model each filling a column none of them owns. The two constants stay separate and
 # `tests/unit/test_calibration.py` pins the relationship, which is the part that could drift.
 # Spelled out literally rather than derived, because importing `base_model` here would reach
 # `models/__init__` and pull the whole model stack onto the submit path.
@@ -166,72 +175,10 @@ CALIBRATED_COLUMNS: tuple[str, ...] = (
 # The alternative — pooling the *shape* across series while keeping the *scale* per series — is
 # strictly better and genuinely available at our scale, but it needs a cross-series reduce stage
 # that does not exist in the worker. Left as follow-on work rather than faked here.
-_MIN_RESIDUALS_PER_STEP = 12
-MIN_RESIDUALS_PER_STEP = _MIN_RESIDUALS_PER_STEP
-
-# Minimum residuals overall before any OOF calibration is attempted. Below this the in-sample
-# fallback is not obviously worse and the OOF estimate is certainly unstable.
-_MIN_RESIDUALS_TOTAL = 8
-MIN_RESIDUALS_TOTAL = _MIN_RESIDUALS_TOTAL
-
-
-@dataclass(frozen=True)
-class StepCalibration:
-    """Residual statistics for one horizon step (or pooled across all of them)."""
-
-    quantiles: dict[float, float]
-    mean: float
-    n: int
-
-
-@dataclass(frozen=True)
-class Calibration:
-    """What the out-of-fold residuals say about this cell's error, by horizon step.
-
-    `by_step` is empty when no step cleared `_MIN_RESIDUALS_PER_STEP` on its own; `pooled` is
-    always populated and is the fallback for any step missing from `by_step`. `source` records
-    which of the two actually did the work, so the registry carries the distinction rather than
-    leaving a reader to infer it from the fold count.
-    """
-
-    by_step: dict[int, StepCalibration]
-    pooled: StepCalibration
-    source: str
-
-    def for_step(self, step: int) -> StepCalibration:
-        """Per-step statistics if they were estimable, else the pooled fallback."""
-        return self.by_step.get(step, self.pooled)
-
-
-def empirical_quantile(sorted_residuals: np.ndarray, q: float) -> float:
-    """A residual quantile that does not systematically under-cover on a small sample.
-
-    `np.quantile` interpolates *between* order statistics, which makes it a fine point estimate and
-    a poor tail bound: at n=14 its 10th/90th pair sits at index 1.3 and 11.7, leaving two of the
-    fourteen points outside on each side. Achieved coverage is then 0.71 against a nominal 0.8, and
-    the gap does not close until n is in the hundreds — measured at 0.645 (n=8), 0.700 (n=14), 0.748
-    (n=30), 0.787 (n=120). That is exactly the sample size a three-fold backtest produces, so left
-    alone it would hand back a band that is too narrow at the fold counts people actually run.
-
-    The fix is to take an order statistic outward of the interpolated point rather than through it:
-    the ``ceil((n+1)q)``-th for an upper quantile, the ``floor((n+1)q)``-th for a lower one. The
-    median is left on the plain interpolated value — this widens tails, it does not move the centre,
-    and the centre is what the point-forecast arm reads. Simulated coverage becomes 0.78–0.87 across
-    n=8…120 instead of 0.65–0.79: slightly conservative on the smallest samples, which is the right
-    direction for an interval. A band a little too wide is honest; one too narrow is a false claim.
-
-    This is the finite-sample rank correction, not conformal prediction — see the module docstring.
-    Borrowing the arithmetic does not import the guarantee, which needs exchangeability we do not
-    have.
-    """
-    n = sorted_residuals.size
-    if q == 0.5:
-        return float(np.quantile(sorted_residuals, q))
-    rank = math.ceil((n + 1) * q) if q > 0.5 else math.floor((n + 1) * q)
-    return float(sorted_residuals[min(max(rank - 1, 0), n - 1)])
-
-
+_MIN_RESIDUALS_PER_STEP = MIN_RESIDUALS_PER_STEP
+_MIN_RESIDUALS_TOTAL = MIN_RESIDUALS_TOTAL
 _empirical_quantile = empirical_quantile
+_window_residuals = window_residuals
 
 
 def _summarize(residuals: np.ndarray, quantiles: Sequence[float]) -> StepCalibration:
@@ -242,25 +189,6 @@ def _summarize(residuals: np.ndarray, quantiles: Sequence[float]) -> StepCalibra
         mean=float(np.mean(residuals)),
         n=int(residuals.size),
     )
-
-
-def window_residuals(by_step: dict[int, np.ndarray], step: int, steps: Sequence[int]) -> np.ndarray:
-    """Residuals for `step`, widening symmetrically into neighbours until there are enough.
-
-    Returns an empty array if even the full horizon cannot reach the threshold — the caller then
-    falls back to pooled, which is the same sample but honestly labelled.
-    """
-    radius, span = 0, max(steps) - min(steps)
-    while radius <= span:
-        picked = [by_step[s] for s in steps if abs(s - step) <= radius and s in by_step]
-        stacked = np.concatenate(picked) if picked else np.empty(0)
-        if stacked.size >= _MIN_RESIDUALS_PER_STEP:
-            return stacked
-        radius += 1
-    return np.empty(0)
-
-
-_window_residuals = window_residuals
 
 
 def calibrate_from_arrays(
@@ -400,21 +328,6 @@ def apply_calibration(
     out["yhat"] = raw if arm == "raw" else out["yhat_adjusted"].to_numpy(dtype=float)
     out["quantiles"] = pd.array(qjson, dtype="string")
     return out[list(CALIBRATED_COLUMNS)], cal.source
-
-
-def rearrange_monotone_quantiles(q_map: dict[float, float]) -> dict[float, float]:
-    """Chernozhukov, Fernández-Val & Galichon (2010) monotone quantile rearrangement.
-
-    Sorts the finite quantile levels ``q_1 < q_2 < ... < q_k`` and arranges their values into
-    non-decreasing order ``v_(1) <= v_(2) <= ... <= v_(k)``, eliminating quantile crossing by
-    construction while weakly improving $L_p$ estimation accuracy.
-    """
-    finite_pairs = sorted((float(q), float(v)) for q, v in q_map.items() if math.isfinite(float(v)))
-    if not finite_pairs:
-        return {}
-    qs = [p[0] for p in finite_pairs]
-    sorted_vals = np.sort(np.array([p[1] for p in finite_pairs], dtype=float))
-    return {q: float(v) for q, v in zip(qs, sorted_vals, strict=True)}
 
 
 def format_target_quantile_arm(q_star: float) -> str:
@@ -558,15 +471,31 @@ def _cumulative_round(arr: np.ndarray) -> np.ndarray:
     return out
 
 
+def _select_bounds_frame(
+    bounds_df: pd.DataFrame | Sequence[pd.DataFrame | None] | None,
+    col_name: str,
+) -> pd.DataFrame | None:
+    """Return the first non-empty candidate DataFrame containing ``col_name``."""
+    if bounds_df is None:
+        return None
+    if isinstance(bounds_df, pd.DataFrame):
+        return bounds_df if (not bounds_df.empty and col_name in bounds_df.columns) else None
+    for cand in bounds_df:
+        if cand is not None and not cand.empty and col_name in cand.columns:
+            return cand
+    return None
+
+
 def _resolve_bound_array(
     n: int,
     scalar_bound: float | None,
     col_name: str | None,
     df: pd.DataFrame,
-    bounds_df: pd.DataFrame | None,
+    bounds_df: pd.DataFrame | Sequence[pd.DataFrame | None] | None,
     *,
     default: float,
     combine_fn: Any,
+    date_col: str | None = None,
 ) -> np.ndarray:
     """Resolve a per-step lower or upper bound array of length ``n``."""
     bound = np.full(n, float(scalar_bound) if scalar_bound is not None else default, dtype=float)
@@ -574,24 +503,22 @@ def _resolve_bound_array(
         return bound
 
     col_vals: np.ndarray | None = None
+    active_bounds = _select_bounds_frame(bounds_df, col_name)
     if col_name in df.columns:
         col_vals = pd.to_numeric(df[col_name], errors="coerce").to_numpy(dtype=float)
-    elif bounds_df is not None and not bounds_df.empty and col_name in bounds_df.columns:
-        # Align by date column when both frames carry dates, else positional / carry-last.
-        df_date_col = (
-            "ds"
-            if "ds" in df.columns
-            else ("forecast_date" if "forecast_date" in df.columns else None)
+    elif active_bounds is not None:
+        df_date_col = next(
+            (c for c in (date_col, "ds", "forecast_date") if c and c in df.columns),
+            None,
         )
-        b_date_col = (
-            "ds"
-            if "ds" in bounds_df.columns
-            else ("forecast_date" if "forecast_date" in bounds_df.columns else None)
+        b_date_col = next(
+            (c for c in (date_col, "ds", "forecast_date") if c and c in active_bounds.columns),
+            None,
         )
         if df_date_col is not None and b_date_col is not None:
             b_map = (
-                bounds_df[[b_date_col, col_name]]
-                .assign(_dt=pd.to_datetime(bounds_df[b_date_col]))
+                active_bounds[[b_date_col, col_name]]
+                .assign(_dt=pd.to_datetime(active_bounds[b_date_col]))
                 .drop_duplicates(subset=["_dt"], keep="last")
                 .set_index("_dt")[col_name]
             )
@@ -599,12 +526,22 @@ def _resolve_bound_array(
                 pd.to_datetime(df[df_date_col]).map(b_map), errors="coerce"
             ).to_numpy(dtype=float)
             if np.isfinite(aligned).any():
-                # Fill any unmatched future dates with the last finite observation in bounds_df.
-                raw_b = pd.to_numeric(bounds_df[col_name], errors="coerce").dropna()
+                raw_b = pd.to_numeric(active_bounds[col_name], errors="coerce").dropna()
+                fallback_val = float(raw_b.iloc[-1]) if not raw_b.empty else np.nan
+                col_vals = np.where(np.isfinite(aligned), aligned, fallback_val)
+        elif df_date_col is not None and isinstance(active_bounds.index, pd.DatetimeIndex):
+            b_map = active_bounds[col_name]
+            aligned = pd.to_numeric(
+                pd.to_datetime(df[df_date_col]).map(b_map), errors="coerce"
+            ).to_numpy(dtype=float)
+            if np.isfinite(aligned).any():
+                raw_b = pd.to_numeric(active_bounds[col_name], errors="coerce").dropna()
                 fallback_val = float(raw_b.iloc[-1]) if not raw_b.empty else np.nan
                 col_vals = np.where(np.isfinite(aligned), aligned, fallback_val)
         if col_vals is None:
-            raw_b_arr = pd.to_numeric(bounds_df[col_name], errors="coerce").to_numpy(dtype=float)
+            raw_b_arr = pd.to_numeric(active_bounds[col_name], errors="coerce").to_numpy(
+                dtype=float
+            )
             if len(raw_b_arr) == n:
                 col_vals = raw_b_arr
             else:
@@ -633,7 +570,10 @@ def _round_array(arr: np.ndarray, mode: str) -> np.ndarray:
 def apply_output_constraints(
     df: pd.DataFrame,
     output_cfg: OutputConfig | None,
-    bounds_df: pd.DataFrame | None = None,
+    bounds_df: pd.DataFrame | Sequence[pd.DataFrame | None] | None = None,
+    *,
+    date_col: str | None = None,
+    bounds_source: pd.DataFrame | Sequence[pd.DataFrame | None] | None = None,
 ) -> pd.DataFrame:
     """Apply physical bounds (``floor``, ``cap``, ``floor_col``, ``cap_col``) and discrete
     ``integer_rounding`` post-calibration (pure).
@@ -646,7 +586,9 @@ def apply_output_constraints(
     """
     if df is None or df.empty or not has_output_constraints(output_cfg):
         return df
-    assert output_cfg is not None
+    if output_cfg is None:
+        return df
+    eff_bounds = bounds_source if bounds_source is not None else bounds_df
 
     out = df.copy()
     n = len(out)
@@ -655,18 +597,20 @@ def apply_output_constraints(
         output_cfg.floor,
         output_cfg.floor_col,
         out,
-        bounds_df,
+        eff_bounds,
         default=-np.inf,
         combine_fn=np.maximum,
+        date_col=date_col,
     )
     hi = _resolve_bound_array(
         n,
         output_cfg.cap,
         output_cfg.cap_col,
         out,
-        bounds_df,
+        eff_bounds,
         default=np.inf,
         combine_fn=np.minimum,
+        date_col=date_col,
     )
     # Ensure hi >= lo if dynamic columns cross.
     hi = np.maximum(lo, hi)
@@ -789,7 +733,14 @@ def _leave_one_fold_out(oof: pd.DataFrame, quantiles: Sequence[float], arm: str)
     return out
 
 
-def compare_arms(oof: pd.DataFrame, metric: str, arm: str = "median") -> dict[str, Any]:
+def compare_arms(
+    oof: pd.DataFrame,
+    metric: str,
+    arm: str = "median",
+    *,
+    y_train: Sequence[float] | np.ndarray | None = None,
+    seasonal_period: int = 1,
+) -> dict[str, Any]:
     """Score `raw` against the corrected arm on held-out folds — the diagnostic, not a by-product.
 
     Two corrections could be graded here and only one is the one we ship. The `yhat_adjusted` column
@@ -836,8 +787,20 @@ def compare_arms(oof: pd.DataFrame, metric: str, arm: str = "median") -> dict[st
     if not keep.any():
         return {**blank, "basis": basis}
 
+    y_train_arr = (
+        np.asarray(y_train, dtype=float) if y_train is not None and len(y_train) > 0 else None
+    )
+
     def _loss(y_arr: np.ndarray, pred: np.ndarray) -> float:
-        return loss_of(metric, compute_metrics(y_arr, pred).get(metric, float("nan")))
+        return loss_of(
+            metric,
+            compute_metrics(
+                y_arr,
+                pred,
+                y_train=y_train_arr,
+                seasonal_period=seasonal_period,
+            ).get(metric, float("nan")),
+        )
 
     raw_loss, adj_loss = _loss(y[keep], raw[keep]), _loss(y[keep], adjusted[keep])
     # Relative improvement of the adjusted arm over raw. Positive means the correction helped.
@@ -870,7 +833,14 @@ def compare_arms(oof: pd.DataFrame, metric: str, arm: str = "median") -> dict[st
     }
 
 
-def select_arm(oof: pd.DataFrame | None, metric: str, fallback: str) -> tuple[str, str]:
+def select_arm(
+    oof: pd.DataFrame | None,
+    metric: str,
+    fallback: str,
+    *,
+    y_train: Sequence[float] | np.ndarray | None = None,
+    seasonal_period: int = 1,
+) -> tuple[str, str]:
     """Choose this cell's point-forecast arm from its own held-out folds. Returns (arm, decision).
 
     `fallback` is the fleetwide arm the run would have used — `config.corrected_arm_for(metric)`,
@@ -911,7 +881,13 @@ def select_arm(oof: pd.DataFrame | None, metric: str, fallback: str) -> tuple[st
     if oof is None or oof.empty:
         return fallback, "auto-no-backtest"
 
-    ev = compare_arms(oof, metric, fallback)
+    ev = compare_arms(
+        oof,
+        metric,
+        fallback,
+        y_train=y_train,
+        seasonal_period=seasonal_period,
+    )
     win_rate = ev.get("fold_win_rate", float("nan"))
     enough = (
         ev.get("basis") == "leave-one-fold-out"
@@ -928,7 +904,13 @@ def select_arm(oof: pd.DataFrame | None, metric: str, fallback: str) -> tuple[st
 
 
 def resolve_arm(
-    point_forecast: str | None, oof: pd.DataFrame | None, metric: str, fallback: str
+    point_forecast: str | None,
+    oof: pd.DataFrame | None,
+    metric: str,
+    fallback: str,
+    *,
+    y_train: Sequence[float] | np.ndarray | None = None,
+    seasonal_period: int = 1,
 ) -> tuple[str, str]:
     """The arm a cell forecasts with, and why: ``(arm, decision)``.
 
@@ -940,5 +922,11 @@ def resolve_arm(
     asks this one question, so it lives here rather than in each of them.
     """
     if point_forecast == "auto":
-        return select_arm(oof, metric, fallback)
+        return select_arm(
+            oof,
+            metric,
+            fallback,
+            y_train=y_train,
+            seasonal_period=seasonal_period,
+        )
     return point_forecast or "median", "configured"

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
 import pandas as pd
 
 from .config import RunConfig
@@ -93,9 +94,10 @@ def validate_panel(
 
     # 4. Timestamp parses, target (and dynamic exog) numeric; static covariates non-null. ----
     ds = _parse_dates(df[d.date_col], d.date_col)
-    _require_numeric(df[d.target_col], d.target_col)
+    strict_grid = cfg.data.grid_policy == "strict"
+    _require_numeric(df[d.target_col], d.target_col, allow_na=not strict_grid)
     for col in cfg.features.dynamic_covariates:
-        _require_numeric(df[col], col)
+        _require_numeric(df[col], col, allow_na=not strict_grid)
     for col in cfg.features.static_covariates:
         if df[col].isna().any():
             raise DataError(f"static covariate column '{col}' has missing (null) values")
@@ -104,6 +106,7 @@ def validate_panel(
     need, reason = _required_min_history(cfg)
     if min_history is not None:
         need, reason = min_history, f"caller-requested min_history={min_history}"
+    enforce_min_history = min_history is not None or not cfg.features.cold_start_transfer
 
     work = pd.DataFrame({"ts_id": df[d.ts_id_col].to_numpy(), "ds": ds.to_numpy()})
     for col in cfg.features.static_covariates:
@@ -112,8 +115,15 @@ def validate_panel(
     # Group order follows first appearance so the "first offender" is stable/reproducible.
     for ts_id, group in work.groupby("ts_id", sort=False):
         dates = pd.DatetimeIndex(group["ds"]).sort_values()
-        _check_series_spacing(str(ts_id), dates, d.freq)
-        if len(dates) < need:
+        if strict_grid:
+            _check_series_spacing(str(ts_id), dates, d.freq)
+        else:
+            dup = dates[dates.duplicated()]
+            if len(dup) > 0:
+                raise DataError(
+                    f"series '{ts_id}' has duplicate timestamp {dup[0].date()} for freq='{d.freq}'"
+                )
+        if enforce_min_history and len(dates) < need:
             raise DataError(
                 f"series '{ts_id}' has only {len(dates)} observations, needs >= {need} ({reason})"
             )
@@ -150,13 +160,20 @@ def _parse_dates(col: pd.Series, name: str) -> pd.Series:
     return parsed.astype("datetime64[ns]")
 
 
-def _require_numeric(col: pd.Series, name: str) -> None:
-    """Raise if ``col`` isn't numeric, naming the first offending value."""
+def _require_numeric(col: pd.Series, name: str, *, allow_na: bool = False) -> None:
+    """Raise if ``col`` isn't finite numeric (or has missing values when ``allow_na=False``)."""
     coerced = pd.to_numeric(col, errors="coerce")
     bad = coerced.isna() & col.notna()
     if bad.any():
         first = col[bad].iloc[0]
         raise DataError(f"column '{name}' must be numeric; got {first!r}")
+    if not allow_na and coerced.isna().any():
+        raise DataError(f"column '{name}' contains missing (NaN/null) values")
+    arr = coerced.to_numpy(dtype=float)
+    inf_mask = np.isinf(arr)
+    if np.any(inf_mask):
+        first_inf = arr[inf_mask][0]
+        raise DataError(f"column '{name}' must contain finite numeric values; got {first_inf!r}")
 
 
 # --- per-series spacing --------------------------------------------------------

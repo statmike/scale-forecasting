@@ -57,7 +57,7 @@ from . import ray_cluster, ray_jobs, ray_telemetry
 from .code_delivery import build_runtime_env
 from .commands import build_driver_args
 from .engines import ray_io
-from .errors import EngineError, configure_cli_logging, get_logger, require_extra
+from .errors import ConfigError, EngineError, configure_cli_logging, get_logger, require_extra
 from .ray_infra import RayInfra
 from .resources.audit import sizing_telemetry
 from .staging import stage_config
@@ -92,6 +92,8 @@ def build_entrypoint(
     head-node *driver*; the task workers get the same fact through ``runtime_env.env_vars``
     (`hardware.ray_env_vars`), which is what `submit_ray` sets.
     """
+    import shlex
+
     parts = ["python", "-m", "scale_forecasting.ray_entry"]
     parts += build_driver_args(
         config_uri,
@@ -100,7 +102,7 @@ def build_entrypoint(
         manage_header=manage_header,
         provisioned_hardware=provisioned_hardware,
     )
-    return " ".join(parts)
+    return shlex.join(parts)
 
 
 # --- I/O: config staging -------------------------------------------------------
@@ -235,6 +237,15 @@ def submit_ray(
             ray_cluster._init_vertex(settings, region)
             cluster_resource_name = ray_cluster.cluster_resource_path(settings, name, region)
         else:
+            if not wait:
+                raise ConfigError(
+                    "wait=False (--no-wait) is not supported on ephemeral Vertex Ray clusters: "
+                    "Vertex Ray has no server-side idle TTL, so immediate launcher exit would "
+                    "either destroy the cluster mid-job or leak billing resources. Pass "
+                    "wait=True or supply a standing compute.ray_cluster_name."
+                )
+            from .ray_reaper import sweep_on_launch
+
             cluster_resource_name, cluster_region = ray_cluster._create_cluster_across_regions(
                 plan,
                 infra,
@@ -243,6 +254,7 @@ def submit_ray(
                 regions,
                 policy=cfg.compute.capacity.policy_for("ray"),
                 preflight=cfg.compute.capacity.preflight,
+                on_before_create=sweep_on_launch,
             )
             region = cluster_region
             teardown_target = ray_cluster.cluster_resource_path(settings, name, cluster_region)
@@ -257,11 +269,9 @@ def submit_ray(
 
         if wait:
             if submission_id is not None:
-                import contextlib
-
                 from .registry.jobs import update_job
 
-                with contextlib.suppress(Exception):
+                try:
                     update_job(
                         submission_id,
                         settings=settings,
@@ -275,6 +285,8 @@ def submit_ray(
                             }
                         },
                     )
+                except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+                    _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
             telemetry = ray_telemetry.extract_ray_telemetry(
                 plan,
                 cluster=cluster,

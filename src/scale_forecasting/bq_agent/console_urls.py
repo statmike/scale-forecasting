@@ -1,15 +1,4 @@
-"""Pure Google Cloud Console deep-link builders for compute jobs, BigQuery views & Agents.
-
-Generates clickable Google Cloud Console URLs across all 7 ``scale-forecasting`` compute runtimes
-(``spark`` Serverless/Cluster, ``vertex``, ``ray``, ``gce``, ``gke``, ``vertex_automl``, and
-``bigquery``), the BigQuery Registry Dataset & analytical SQL views, Dataplex **Knowledge Catalog**
-Business Glossaries, **BigQuery Studio -> Agents**, and GCS artifact roots.
-
-Zero GCP client imports at module load time: when ``project_id`` is known at runtime (from ``SF_*``
-or ADC), URLs include ``?project=<project_id>`` so clicking opens directly in the caller's project;
-when ``project_id=None`` (such as offline or public documentation), URLs remain clean, valid,
-project-neutral Google Cloud Console links.
-"""
+"""Pure Google Cloud Console deep-link builders for jobs, BigQuery views & Agents."""
 
 from __future__ import annotations
 
@@ -18,9 +7,12 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
-from .glossary import default_glossary_id
+from ..registry.ddl import REGISTRY_TABLE_NAMES
+from ..registry.views import VIEW_NAMES
+from .glossary_terms import GLOSSARY_TERMS
+from .identifiers import default_agent_id, default_glossary_id
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -47,7 +39,7 @@ _REGISTRY_VIEW_SPECS: tuple[tuple[str, str], ...] = (
     ),
     (
         "v_bias_and_exceptions",
-        "Per-series Trigg tracking-signal alerts & planner exception triage",
+        "Per-series tracking-signal alerts & planner exception triage",
     ),
     (
         "v_horizon_decay",
@@ -67,14 +59,27 @@ _REGISTRY_VIEW_SPECS: tuple[tuple[str, str], ...] = (
     ),
 )
 
+_slug_agent_id = default_agent_id
 
-def _slug_agent_id(dataset_id: str) -> str:
-    """Compute the deterministic `DataAgent` ID without importing `client.py`."""
-    slug = re.sub(r"[^a-z0-9-]+", "-", dataset_id.lower()).strip("-")
-    base = f"sf-registry-{slug}" if slug else "sf-registry-agent"
-    if not base[0].isalpha():
-        base = f"sf-{base}"
-    return base[:62].rstrip("-")
+
+def _encode_segment(segment: str) -> str:
+    """Percent-encode a single URL path segment."""
+    return quote(segment, safe="")
+
+
+def _encode_path(path: str) -> str:
+    """Percent-encode every slash-delimited segment in ``path``."""
+    return "/".join(quote(part, safe="") for part in path.split("/") if part != "")
+
+
+def _escape_markdown_cell(text: str) -> str:
+    """Escape Markdown table and link metacharacters."""
+    return text.replace("\r", " ").replace("\n", " ").replace("|", "\\|").replace("]", "\\]")
+
+
+def _escape_markdown_url(url: str) -> str:
+    """Escape characters that would terminate a Markdown ``[text](url)`` target."""
+    return url.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
 
 
 def _append_query(base_url: str, params: Mapping[str, str | None]) -> str:
@@ -111,11 +116,7 @@ def build_job_console_url(
     spark_mode: str | None = None,
     probe_handle: str | Mapping[str, Any] | None = None,
 ) -> str:
-    """Build a direct Google Cloud Console URL for a single family job row.
-
-    Supports all 7 ``scale-forecasting`` compute runtimes plus ``borrowed:<run_id>`` zero-second
-    cell-reuse entries recorded when ``compute.reuse_prior_runs=True``.
-    """
+    """Build a direct Google Cloud Console URL for one family job row."""
     handle = _parse_probe_handle(probe_handle)
     eff_project = (project_id or "").strip() or None
     handle_region = str(handle.get("region") or "").strip()
@@ -134,13 +135,14 @@ def build_job_console_url(
         if eff_mode == "cluster":
             if job_id:
                 return _append_query(
-                    f"{CONSOLE_BASE_URL}/dataproc/jobs/{job_id}",
+                    f"{CONSOLE_BASE_URL}/dataproc/jobs/{_encode_segment(job_id)}",
                     {"region": eff_region, "project": eff_project},
                 )
             return _append_query(f"{CONSOLE_BASE_URL}/dataproc/jobs", {"project": eff_project})
         if job_id:
             return _append_query(
-                f"{CONSOLE_BASE_URL}/dataproc/batches/{eff_region}/{job_id}/monitoring",
+                f"{CONSOLE_BASE_URL}/dataproc/batches/{_encode_segment(eff_region)}/"
+                f"{_encode_segment(job_id)}/monitoring",
                 {"project": eff_project},
             )
         return _append_query(f"{CONSOLE_BASE_URL}/dataproc/batches", {"project": eff_project})
@@ -150,7 +152,8 @@ def build_job_console_url(
         if match:
             location, custom_job_num = match.group(1), match.group(2)
             return _append_query(
-                f"{CONSOLE_BASE_URL}/vertex-ai/locations/{location}/training/{custom_job_num}/cpu",
+                f"{CONSOLE_BASE_URL}/vertex-ai/locations/{_encode_segment(location)}"
+                f"/training/{_encode_segment(custom_job_num)}/cpu",
                 {"project": eff_project},
             )
         return _append_query(
@@ -164,7 +167,8 @@ def build_job_console_url(
         if match:
             location, cluster_id = match.group(1), match.group(2)
             return _append_query(
-                f"{CONSOLE_BASE_URL}/vertex-ai/locations/{location}/ray/{cluster_id}",
+                f"{CONSOLE_BASE_URL}/vertex-ai/locations/{_encode_segment(location)}"
+                f"/ray/{_encode_segment(cluster_id)}",
                 {"project": eff_project},
             )
         return _append_query(f"{CONSOLE_BASE_URL}/vertex-ai/ray", {"project": eff_project})
@@ -255,6 +259,7 @@ class ConsoleLinkSet:
         """Serialize link set to a JSON-compatible dictionary."""
         return {
             "project_id": self.project_id,
+            "project_number": self.project_number,
             "dataset_id": self.dataset_id,
             "region": self.region,
             "run_id": self.run_id,
@@ -278,7 +283,7 @@ class ConsoleLinkSet:
         )
 
     def format_text(self, *, include_views: bool = True) -> str:
-        """Format Console deep links as a numbered terminal / presenter checklist."""
+        """Format Console deep links as a numbered terminal checklist."""
         proj_label = self.project_id or "<select-project-in-console>"
         header = f"Google Cloud Console Links (project={proj_label}, dataset={self.dataset_id}"
         if self.run_id:
@@ -294,7 +299,7 @@ class ConsoleLinkSet:
         return "\n".join(lines)
 
     def _repr_markdown_(self) -> str:
-        """Render clickable Markdown links in Jupyter / Colab notebooks."""
+        """Render clickable Markdown links in Jupyter and Colab notebooks."""
         proj_label = f"`{self.project_id}`" if self.project_id else "*(project-neutral)*"
         title = f"#### Google Cloud Console Deep Links ({proj_label} · `{self.dataset_id}`)"
         if self.run_id:
@@ -306,9 +311,10 @@ class ConsoleLinkSet:
             "| :--- | :--- | :--- |",
         ]
         for link in self.links:
-            note = link.hint.replace("|", "\\|")
-            label = link.label.replace("|", "\\|")
-            rows.append(f"| **{label}** | [Open in Console]({link.url}) | {note} |")
+            note = _escape_markdown_cell(link.hint)
+            label = _escape_markdown_cell(link.label)
+            safe_url = _escape_markdown_url(link.url)
+            rows.append(f"| **{label}** | [Open in Console]({safe_url}) | {note} |")
         return "\n".join(rows)
 
 
@@ -324,27 +330,26 @@ def build_registry_console_urls(
     job_rows: Sequence[Mapping[str, Any]] = (),
     include_service_hubs: bool = True,
 ) -> ConsoleLinkSet:
-    """Construct a complete :class:`ConsoleLinkSet` for a forecast registry and optional ``run_id``.
-
-    Includes direct links for **BigQuery Agents Hub**, the **Registry Dataset**, key analytical SQL
-    views, **Knowledge Catalog** Business Glossaries, executed per-family compute jobs (or runtime
-    hubs), and GCS warehouse artifacts.
-    """
+    """Construct a complete ``ConsoleLinkSet`` for a forecast registry and run."""
     eff_project = (project_id or "").strip() or None
     raw_proj_num = (project_number or "").strip()
     eff_proj_num = raw_proj_num if raw_proj_num.isdigit() else None
     eff_dataset = (dataset_id or "scale_forecasting").strip()
     eff_region = (region or "us-central1").strip()
-    eff_agent_id = (agent_id or _slug_agent_id(eff_dataset)).strip()
+    eff_agent_id = (agent_id or default_agent_id(eff_dataset)).strip()
     glossary_id = default_glossary_id(eff_dataset)
 
     if eff_proj_num:
         glossary_path = (
-            f"{CONSOLE_BASE_URL}/dataplex/dp-glossaries/projects/{eff_proj_num}"
-            f"/locations/global/glossaries/{glossary_id}"
+            f"{CONSOLE_BASE_URL}/dataplex/dp-glossaries/projects/{_encode_segment(eff_proj_num)}"
+            f"/locations/global/glossaries/{_encode_segment(glossary_id)}"
         )
     else:
         glossary_path = f"{CONSOLE_BASE_URL}/dataplex/dp-glossaries"
+
+    n_reg_tables = len(REGISTRY_TABLE_NAMES)
+    n_views = len(VIEW_NAMES)
+    n_terms = len(GLOSSARY_TERMS)
 
     links: list[ConsoleLink] = [
         ConsoleLink(
@@ -372,23 +377,26 @@ def build_registry_console_urls(
                 if eff_project
                 else f"{CONSOLE_BASE_URL}/bigquery"
             ),
-            hint="5 append-only registry tables + 11 self-documenting analytical SQL views",
+            hint=(
+                f"{n_reg_tables} append-only registry tables + "
+                f"{n_views} self-documenting analytical SQL views"
+            ),
         ),
         ConsoleLink(
             category="catalog",
             label=f"Knowledge Catalog Business Glossary ({glossary_id})",
             url=_append_query(glossary_path, {"project": eff_project}),
-            hint="44 governed forecasting & S&OP definitions linked to registry tables and views",
+            hint=f"{n_terms} governed forecasting & S&OP definitions linked to registry assets",
         ),
     ]
 
     for row in job_rows:
         family = str(row.get("family") or "job")
-        rt = str(row.get("runtime") or "bigquery")
+        runtime_name = str(row.get("runtime") or "bigquery")
         sys_id = str(row.get("system_job_id") or "") or None
         status = str(row.get("status") or "")
         job_url = build_job_console_url(
-            rt,
+            runtime_name,
             system_job_id=sys_id,
             project_id=eff_project,
             region=eff_region,
@@ -398,12 +406,14 @@ def build_registry_console_urls(
         if sys_id and sys_id.startswith("borrowed:"):
             hint_text = f"0.00s cell reuse ({sys_id}); inspect in v_run_jobs"
         else:
-            hint_parts = [p for p in (f"status={status}" if status else "", sys_id or "") if p]
+            hint_parts = [
+                part for part in (f"status={status}" if status else "", sys_id or "") if part
+            ]
             hint_text = " · ".join(hint_parts)
         links.append(
             ConsoleLink(
                 category="compute",
-                label=f"Job [{family}] on {rt}",
+                label=f"Job [{family}] on {runtime_name}",
                 url=job_url,
                 hint=hint_text,
             )
@@ -446,15 +456,18 @@ def build_registry_console_urls(
         bucket_and_prefix = warehouse_uri[len("gs://") :].strip("/")
         if bucket_and_prefix:
             if run_id and eff_project:
-                storage_path = f"{bucket_and_prefix}/artifacts/{eff_project}/{eff_dataset}/{run_id}"
+                raw_storage_path = (
+                    f"{bucket_and_prefix}/artifacts/{eff_project}/{eff_dataset}/{run_id}"
+                )
             else:
-                storage_path = bucket_and_prefix
+                raw_storage_path = bucket_and_prefix
+            encoded_storage_path = _encode_path(raw_storage_path)
             links.append(
                 ConsoleLink(
                     category="storage",
                     label="Cloud Storage Warehouse & Run Artifacts",
                     url=_append_query(
-                        f"{CONSOLE_BASE_URL}/storage/browser/{storage_path}",
+                        f"{CONSOLE_BASE_URL}/storage/browser/{encoded_storage_path}",
                         {"project": eff_project},
                     ),
                     hint=warehouse_uri,

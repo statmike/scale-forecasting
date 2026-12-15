@@ -209,15 +209,22 @@ def test_plan_gke_job_ray_mode_and_kuberay_manifests() -> None:
     head_job = manifests["job"]
     head_cmd = head_job["spec"]["template"]["spec"]["containers"][0]["command"]
     assert head_cmd[2] == RAY_GKE_BOOTSTRAP_CODE
-    head_env = {
-        e["name"]: e["value"] for e in head_job["spec"]["template"]["spec"]["containers"][0]["env"]
+    assert manifests["auth_secret"]["kind"] == "Secret"
+    assert len(manifests["auth_secret"]["stringData"]["token"]) == 64
+    secret_name = manifests["auth_secret"]["metadata"]["name"]
+    head_env_entries = {
+        e["name"]: e for e in head_job["spec"]["template"]["spec"]["containers"][0]["env"]
     }
-    worker_env = {
-        e["name"]: e["value"]
+    worker_env_entries = {
+        e["name"]: e
         for e in manifests["worker_deployment"]["spec"]["template"]["spec"]["containers"][0]["env"]
     }
-    assert len(head_env["RAY_AUTH_TOKEN"]) == 64
-    assert worker_env["RAY_AUTH_TOKEN"] == head_env["RAY_AUTH_TOKEN"]
+    assert "value" not in head_env_entries["RAY_AUTH_TOKEN"]
+    assert head_env_entries["RAY_AUTH_TOKEN"]["valueFrom"]["secretKeyRef"] == {
+        "name": secret_name,
+        "key": "token",
+    }
+    assert worker_env_entries["RAY_AUTH_TOKEN"] == head_env_entries["RAY_AUTH_TOKEN"]
 
     # Single-node Ray-on-GKE omits Service and Deployment
     plan_single = plan_gke_job(
@@ -245,14 +252,15 @@ def test_plan_gke_job_ray_mode_and_kuberay_manifests() -> None:
     assert kuberay["kind"] == "RayCluster"
     assert kuberay["spec"]["workerGroupSpecs"][0]["replicas"] == 1
     kr_head_env = {
-        e["name"]: e["value"]
+        e["name"]: e
         for e in kuberay["spec"]["headGroupSpec"]["template"]["spec"]["containers"][0]["env"]
     }
     kr_worker_env = {
-        e["name"]: e["value"]
+        e["name"]: e
         for e in kuberay["spec"]["workerGroupSpecs"][0]["template"]["spec"]["containers"][0]["env"]
     }
-    assert len(kr_head_env["RAY_AUTH_TOKEN"]) == 64
+    assert "value" not in kr_head_env["RAY_AUTH_TOKEN"]
+    assert kr_head_env["RAY_AUTH_TOKEN"]["valueFrom"]["secretKeyRef"]["key"] == "token"
     assert kr_worker_env["RAY_AUTH_TOKEN"] == kr_head_env["RAY_AUTH_TOKEN"]
 
 

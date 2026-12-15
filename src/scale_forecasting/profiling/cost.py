@@ -25,6 +25,7 @@ re-declares a device table.
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -35,6 +36,8 @@ from .measure import MeasuredFit
 from .numeric import as_number, as_optional_int, safe_max, safe_median, usable
 from .sampling import SampleSpec
 from .signature import DataSignature
+
+_log = logging.getLogger(__name__)
 
 # Headroom on measured *peaks*. Matches the existing ``compute.gpu_safety_margin`` default
 # so the two safety factors do not disagree once they are unified in config.
@@ -631,7 +634,8 @@ def _harvest_family(model_type: str) -> str:
 
     try:
         return str(get_model(model_type).family)
-    except Exception:  # noqa: BLE001 - a stale model name must not sink a profile read
+    except Exception as _exc:  # noqa: BLE001 - a stale model name must not sink a profile read
+        _log.debug("Handled fallback exception in %s: %s", __name__, _exc)
         return "unknown"
 
 

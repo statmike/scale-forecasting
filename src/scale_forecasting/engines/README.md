@@ -1,59 +1,55 @@
 # Execution Engines (`src/scale_forecasting/engines/`)
 
-This subpackage implements the five execution engines that run model families across all 7 cloud runtimes:
-1. **Dataproc Spark** ([`spark_explode.py`](./spark_explode.py) + [`spark_io.py`](./spark_io.py))
-2. **Ray on Vertex AI & GKE** ([`ray_engine.py`](./ray_engine.py) + [`ray_io.py`](./ray_io.py))
-3. **Vertex AI `CustomJob`, Compute Engine Single-VM & GKE Indexed Jobs** ([`vertex_engine.py`](./vertex_engine.py))
-4. **Vertex AI AutoML & Tabular Workflows** ([`automl_engine.py`](./automl_engine.py))
-5. **BigQuery SQL Native** ([`bigquery_engine.py`](./bigquery_engine.py) + [`bigquery_sql.py`](./bigquery_sql.py) + [`bigquery_names.py`](./bigquery_names.py))
+This subpackage implements the five execution engines spanning all **7 cloud runtimes**: Dataproc Spark, Ray on Vertex AI and Google Kubernetes Engine (GKE), Vertex AI `CustomJob` / Compute Engine (GCE) Single-VM / GKE Indexed Jobs, Vertex AI AutoML Tabular Workflows, and BigQuery SQL Native.
 
-The three Python engines (`spark_explode`, `ray_engine`, and `vertex_engine`) execute the exact same per-series unit of work — [`worker.run_cell(series, model_name, cfg)`](../worker.py) (plus [`worker.run_panel_model`](../worker.py) for cross-series global/hybrid models) — and stream results incrementally to the BigQuery registry so partial progress is durable even if a job is interrupted. The Vertex AI AutoML engine (`automl_engine`) compiles and dispatches managed KFP v2 Tabular Workflow pipelines or AutoML training jobs and harvests quantiles and two-tier explanations into the registry. The BigQuery native engine compiles `RunConfig` into multi-series `CREATE MODEL` and `ML.FORECAST` / `AI.FORECAST` SQL statements that execute entirely inside BigQuery.
+All Python engines invoke the exact same per-series contract — [`worker.run_cell()`](../worker/__init__.py) and [`worker.run_panel_model()`](../worker/__init__.py) — streaming completed buckets incrementally to BigQuery so partial progress survives interruptions. Managed engines compile `RunConfig` into Kubeflow Pipelines (KFP) v2 workflows or BigQuery ML SQL and land results into the same registry tables.
 
 ```mermaid
 flowchart TD
-    src[("Source Series Table<br/>source_series_iceberg or source_series_native<br/>(Snapshot-pinned at run start)")]
+    src[("1. Source Series Table<br/>Iceberg or Native BigQuery<br/>(Snapshot-pinned at run start)")]
 
-    subgraph py_engines["1. Python Engines (Shared worker.run_cell / run_panel_model Contract)"]
-        direction TB
-        spark["Spark Engine (spark_explode.py · spark_io.py)<br/>Read via spark-bigquery connector (Arrow) · Cost-weighted bucketing + applyInPandas · Stream bucket results"]
-        ray["Ray Engine (ray_engine.py · ray_io.py)<br/>Read via BigQuery Storage Read API (Arrow) · Shard into cost-weighted chunks · Dispatch @ray.remote tasks"]
-        vtx["Vertex, GCE & GKE Engine (vertex_engine.py)<br/>Read via Storage Read API + contiguous shard pushdown · Dedicated per-model VMs/pods or ThreadPoolExecutor (LPT)"]
+    py_in["2. Python Engine Dispatch<br/>(Shared worker.run_cell contract)"]
+    aml["2. Vertex AI AutoML<br/>automl_engine.py · automl/<br/>KFP v2 Workflows & 21 metrics"]
+    bq["2. BigQuery SQL Native<br/>bigquery_engine.py · bq_sql/<br/>ARIMA_PLUS · XREG · TimesFM"]
+
+    subgraph py_engines["3. Python Compute Engines"]
+        spark["Spark Engine<br/>spark_explode.py · spark_io.py<br/>Arrow + applyInPandas"]
+        ray["Ray Engine<br/>ray_engine.py · ray/ · ray_io.py<br/>Storage Read + @ray.remote"]
+        vtx["Vertex, GCE & GKE Engine<br/>vertex_engine.py · vertex/<br/>Shard pushdown + LPT threads"]
     end
 
-    cell["2. worker.run_cell / run_panel_model<br/>Identical fit · backtest · calibrate · reconcile · predict"]
+    cell["4. worker.run_cell / run_panel_model<br/>Fit · backtest · calibrate · reconcile"]
 
-    subgraph managed_engines["3. Managed AutoML & BigQuery SQL Engines"]
-        direction TB
-        aml["Vertex AI AutoML Engine (automl_engine.py)<br/>Stage snapshot-pinned BQ views · Compile GCPC pipeline (L2L · TiDE · TFT · Seq2Seq+) · Score 21-metric panel"]
-        bq["BigQuery SQL Engine (bigquery_engine.py · bigquery_sql.py)<br/>Rolling-origin backtest folds in SQL · CREATE OR REPLACE MODEL (ARIMA_PLUS / XREG) · ML.FORECAST / AI.FORECAST (TimesFM)"]
-    end
+    reg[("5. BigQuery Run Registry<br/>forecast_metadata · predictions · oof")]
 
-    reg[("4. BigQuery Run Registry<br/>forecast_metadata · forecast_predictions · backtest_oof")]
-
-    src --> spark & ray & vtx --> cell
-    src --> aml & bq
+    src --> py_in & aml & bq
+    py_in --> spark & ray & vtx
+    spark & ray & vtx --> cell
     cell & aml & bq --> reg
 ```
 
 ---
 
-## Modules in This Subpackage
+## Modules & Internal Subpackages
 
-| File | Engine | Role |
+The top-level facades and four internal subpackages below map each cloud engine to its data-reading, scheduling, and writeback responsibilities:
+
+| File / Subpackage | Engine | Role |
 | :--- | :--- | :--- |
-| [`spark_explode.py`](./spark_explode.py) | Spark | Orchestrates a Spark family run: resolves or measures the workload profile, performs fleet-wide HPO if enabled, groups `(series_id, model)` cells into cost-weighted buckets (`bucket_target_cells`), fans them out via `groupBy("_cell").applyInPandas(...)`, and streams each completed bucket to BigQuery. |
-| [`spark_io.py`](./spark_io.py) | Spark | Low-level Spark I/O and UDF factories: snapshot-pinned `spark.read.format("bigquery")` (`read_source_series`), `make_group_runner`, and `make_chunk_runner`. Also exposed for direct user Spark scripts ([`docs/using_the_sdk.md`](../../../docs/using_the_sdk.md)). |
-| [`ray_engine.py`](./ray_engine.py) | Ray | Orchestrates a Ray family run (on Vertex AI Ray or GKE Ray): connects to the local, Vertex, or GKE Ray cluster, runs the auto-GPU calibration probe (`gpu_fraction="auto"`) when on GPU, resolves the workload profile, groups cells into cost-weighted chunks (`chunk_cells`), dispatches `@ray.remote` tasks with tuned `num_cpus`/`num_gpus`/`memory`, and harvests completed chunks via `ray.wait`. |
-| [`ray_io.py`](./ray_io.py) | Ray | Low-level Ray readers and task factories: high-throughput multi-stream BigQuery Storage Read API reader (`read_source_series` with `driver_collect` or `ray_data` mode), `chunk_cells`, and `make_chunk_runner`. |
-| [`vertex_engine.py`](./vertex_engine.py) | Vertex / GCE / GKE | Executes Python families on serverless Vertex AI `CustomJob` (`runtime="vertex"`), single-VM Compute Engine (`runtime="gce"`), and Google Kubernetes Engine Indexed Jobs (`runtime="gke", gke_mode="job"`): plans VM/pod shape and thread slots (`plan_vertex_pool`), allocates 1 dedicated VM/pod per model for `deep_learning` / global models (`effective_worker_count`), pushes contiguous `ts_id` shard ranges into the BigQuery Storage Read API (`_read_source_panel`), orders local cells by Longest Processing Time first (`LPT`), and coordinates multi-worker pools with a GCS completion barrier. |
-| [`automl_engine.py`](./automl_engine.py) | Vertex AI AutoML | Executes `automl` family models (`vertex_l2l`, `vertex_tide`, `vertex_tft`, `vertex_seq2seq`) via Gemini Enterprise / Vertex AI Tabular Workflow for Forecasting (`automl_mode="tabular_workflow"`) or managed `AutoMLForecastingTrainingJob` (`automl_mode="training_job"`), extracts reusable Stage-1 HPO artifacts (`stage_1_tuning_result_artifact_uri`) and two-tier baseline-anchored explanations, scores the 21-metric panel, applies hierarchical reconciliation, and streams results to BigQuery. |
-| [`bigquery_engine.py`](./bigquery_engine.py) | BigQuery | Executes `arima_plus` (`ARIMA_PLUS` / `ARIMA_PLUS_XREG`) and `timesfm` inside BigQuery: runs SQL backtest folds, scores the 21-metric panel (including out-of-fold conformal interval calibration and point-forecast arm selection), fits full-history models, and writes predictions and metadata to the registry. |
-| [`bigquery_sql.py`](./bigquery_sql.py) | BigQuery | Pure SQL generators (no network I/O) for `CREATE OR REPLACE MODEL`, `ML.FORECAST`, `AI.FORECAST`, fold-cutoff planning, and exogenous feature SQL expressions. Snapshot-tested in [`tests/unit/test_bigquery_sql.py`](../../../tests/unit/test_bigquery_sql.py). |
-| [`bigquery_names.py`](./bigquery_names.py) | BigQuery | Deterministic naming and reverse-matching for BigQuery ML model objects (`sf_model_<run_id>_<model>[_f<fold>]`) so [`registry/ops.py`](../registry/ops.py) (`drop-run`, `sweep-orphans`) can cleanly identify and remove BQML models belonging to a run. |
+| [`__init__.py`](./__init__.py) | Shared | Exposes the uniform `run(cfg)` engine contract across all runtimes. |
+| [`spark_explode.py`](./spark_explode.py) | Spark | Profiles workloads, runs fleet-wide Hyperparameter Optimization (HPO), packs cost-weighted cell buckets, fans out via `applyInPandas`, and streams each bucket to BigQuery. |
+| [`spark_io.py`](./spark_io.py) | Spark | Provides snapshot-pinned BigQuery Spark reads and User-Defined Function (UDF) factories (`make_group_runner`, `make_chunk_runner`) for direct Spark scripts. |
+| [`ray_engine.py`](./ray_engine.py) | Ray | Runs Ray on Vertex AI or GKE: runs GPU memory calibration (`gpu_fraction="auto"`), shards cost-weighted chunks, dispatches `@ray.remote` tasks, and harvests completed chunks via `ray.wait`. |
+| [`ray_io.py`](./ray_io.py) & [`ray/`](./ray/__init__.py) | Ray | Storage Read API loaders (`driver_collect` / `ray_data`), cluster pool sizing (`cluster_plan.py`), GPU calibration (`gpu_calibration.py`), hardware catalog, and chunking (`chunking.py`). |
+| [`vertex_engine.py`](./vertex_engine.py) & [`vertex/`](./vertex/__init__.py) | Vertex / GCE / GKE | Runs `CustomJob`, GCE Single-VM, and GKE Indexed Jobs with per-model GPU pod expansion, Storage Read `ts_id` sharding, Longest Processing Time (LPT) scheduling, and Cloud Storage pool barriers. |
+| [`automl_engine.py`](./automl_engine.py) & [`automl/`](./automl/__init__.py) | Vertex AI AutoML | Compiles and runs Vertex AI Tabular Workflows or `AutoMLForecastingTrainingJob` (`vertex_l2l`, `vertex_tide`, `vertex_tft`, `vertex_seq2seq`), harvests two-tier explanations, and scores all **21 metrics**. |
+| [`bigquery_engine.py`](./bigquery_engine.py) | BigQuery | Executes `arima_plus`, `arima_plus_xreg`, and `timesfm` inside BigQuery, runs SQL backtest folds, calibrates conformal intervals, scores all **21 metrics**, and writes registry rows. |
+| [`bigquery_sql.py`](./bigquery_sql.py) & [`bq_sql/`](./bq_sql/__init__.py) | BigQuery | Pure zero-I/O SQL renderers for `CREATE OR REPLACE MODEL`, `ML.FORECAST`, `ML.EXPLAIN_FORECAST`, `AI.FORECAST`, and backtest evaluation (snapshot-tested in [`test_bigquery_sql.py`](../../../tests/unit/test_bigquery_sql.py)). |
+| [`bigquery_names.py`](./bigquery_names.py) | BigQuery | Deterministic BigQuery ML model naming (`sf_model_<run_id>_<model>[_f<fold>]`) and reverse-matching used by [`registry/ops.py`](../registry/ops.py) during cleanup. |
 
 ---
 
 ## Key Design Patterns
 
-- **Cost-Weighted Cell Bucketing & Salvage:** All Python engines weight each `(series, model)` cell by its profiled runtime cost (`profiling/cost.py`) when packing buckets/chunks or ordering threads. Because results are committed to BigQuery after every bucket/chunk completes, a job that is cancelled or preempted midway retains all completed buckets in the registry (`PARTIAL` status), and [`retry_run.py`](../retry_run.py) (`--retry`) repairs only the missing cells.
-- **Snapshot Pinning Across Engines:** Before launching family jobs, [`main.py`](../main.py) pins a millisecond epoch timestamp (`snapshot_epoch_ms`) on the source table. Every engine reads `FOR SYSTEM_TIME AS OF` that snapshot so parallel Spark, Ray, Vertex, GCE, GKE, Vertex AutoML, and BigQuery jobs see the exact same input rows.
+- **Cost-Weighted Cell Bucketing & Salvage:** Python engines weight `(series, model)` cells using profiled cost (`profiling/cost.py`) and commit each bucket to BigQuery as it finishes, so cancelled or preempted jobs retain completed work (`PARTIAL` status) for surgical repair via `--retry`.
+- **Snapshot Pinning Across Engines:** Before launching jobs, [`main.py`](../main.py) pins one `snapshot_epoch_ms` timestamp so parallel Spark, Ray, Vertex, GCE, GKE, AutoML, and BigQuery jobs read identical `FOR SYSTEM_TIME AS OF` rows.

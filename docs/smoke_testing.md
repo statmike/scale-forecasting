@@ -1,28 +1,38 @@
 # Smoke testing guide
 
-A **smoke test** is a small, end-to-end live run (20–100 time series) that verifies a specific runtime, hardware, backtesting, HPO, feature-engineering, or ensembling combination against live Google Cloud infrastructure.
+Before trusting a change on a 100,000-series production panel, you want fast proof that each runtime, hardware profile, and modeling option works end to end on real Google Cloud infrastructure. A **smoke test** runs a small live panel (`20`–`100` time series) through one targeted combination of runtime, hardware, backtesting, Hyperparameter Optimization (HPO), covariates, reconciliation, or ensembling.
 
-- **Smoke Config Library**: [`configs/smokes/`](https://github.com/statmike/scale-forecasting/tree/main/configs/smokes) (42 JSON configs)
-- **Direct Smoke Harness**: [`tests/smokes/smoke_harness.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/smokes/smoke_harness.py)
-- **Composer / Airflow Harness**: [`tests/smokes/airflow_smoke.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/smokes/airflow_smoke.py)
-- **Live Results Record**: [System Validation Ledger](validation.md)
+- **Smoke Config Library:** [`configs/smokes/`](https://github.com/statmike/scale-forecasting/tree/main/configs/smokes) (42 JSON configs)
+- **Direct Smoke Harness:** [`tests/smokes/smoke_harness.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/smokes/smoke_harness.py)
+- **Composer / Airflow Harness:** [`tests/smokes/airflow_smoke.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/smokes/airflow_smoke.py)
+- **Live Results Record:** [System Validation Ledger](validation.md)
+
+The flowchart below traces the six verification stages executed by the smoke harness on every config.
 
 ```mermaid
 flowchart TD
-    Cfg["configs/smokes/*.json<br/>(42 Smoke Configs)"] --> Dry["1. Plan: plan_run()"] & Stage["2. Stage: stage_run() -> GCS"]
-    Dry & Stage --> Run["3. Execute: main.run() or Composer DAG"]
-    Run --> Verify["4. Verify: v_run_summary, v_run_jobs,<br/>v_model_leaderboard, cells"] & Rerun["5. Idempotent Rerun:<br/>Same run_id, deduplicated row counts"]
-    Verify & Rerun --> Trace["6. Reverse-Trace:<br/>system_job_id -> GCP Service"]
+    Cfg["configs/smokes/*.json<br/>(42 Smoke Configs)"]
+    Dry["1. Plan: plan_run()"]
+    Stage["2. Stage: stage_run() -> Cloud Storage"]
+    Run["3. Execute: main.run() or Composer DAG"]
+    Verify["4. Verify: v_run_summary, v_run_jobs,<br/>v_model_leaderboard, cells"]
+    Rerun["5. Idempotent Rerun:<br/>Same run_id, deduplicated rows"]
+    Trace["6. Reverse-Trace:<br/>system_job_id -> Google Cloud Service"]
+
+    Cfg --> Dry & Stage
+    Dry & Stage --> Run
+    Run --> Verify & Rerun
+    Verify & Rerun --> Trace
 ```
 
 ---
 
 ## Smoke Suite Overview (`01`–`42`)
 
-Configs are ordered from fastest/cheapest to most comprehensive:
+Configs are ordered from fastest and least expensive to most comprehensive. The table below lists all 42 smoke configs and what each verifies.
 
 | # | Config | What It Verifies |
-|---|--------|------------------|
+| :--- | :--- | :--- |
 | `01` | `01_serverless_cpu.json` | Spark on Dataproc Serverless CPU (`statistical` + `ml` families) |
 | `02` | `02_bq_native.json` | BigQuery-native models (`arima_plus`, `timesfm`) in BigQuery |
 | `03` | `03_serverless_gpu.json` | Dataproc Serverless GPU (`deep_learning` family on NVIDIA L4) |
@@ -37,7 +47,7 @@ Configs are ordered from fastest/cheapest to most comprehensive:
 | `12` | `12_ensemble_microbatch.json` | Ensembling in `microbatch` gather mode (poll and blend completed series incrementally) |
 | `13` | `13_native_format.json` | Reading directly from the native BigQuery source table (`source_series_native`) |
 | `14` | `14_full_dag.json` | Flagship multi-family run: 4 model families (`statistical`, `ml`, `deep_learning`, `native`) + ensemble under one `run_id` |
-| `15` | `15_airflow_multi_engine.json` | Full multi-engine DAG orchestrated by Cloud Composer 3 / Airflow |
+| `15` | `15_airflow_multi_engine.json` | Full multi-engine Directed Acyclic Graph (DAG) orchestrated by Cloud Composer 3 / Airflow |
 | `16` | `16_cluster_split_hardware.json` | Concurrent provisioning of two Dataproc Standard Clusters (one CPU, one GPU) in one run |
 | `17` | `17_gpu_absent_serverless.json` | **Negative GPU contract (Serverless L4):** refuses execution when GPU is hidden |
 | `18` | `18_gpu_absent_cluster.json` | **Negative GPU contract (Dataproc Cluster T4):** refuses execution when GPU is hidden |
@@ -57,12 +67,12 @@ Configs are ordered from fastest/cheapest to most comprehensive:
 | `32` | `32_covariates_three_tier.json` | **Three-tier covariates:** `static_covariates`, `future_covariates`, and lagged `past_covariates` (`rmsse`) |
 | `33` | `33_expanded_stats_ml.json` | **Expanded statistical & ML models:** `auto_arima`, `auto_ces`, `auto_theta`, `tbats`, `fft`, `kalman`, `random_forest`, `catboost` (`msse`) |
 | `34` | `34_global_hybrid_dl.json` | **Global & hybrid deep learning:** `tide`, `tft`, `tsmixer`, `patchtst` (global) and `neuralprophet` (hybrid) on Vertex AI Ray (`interval_score`) |
-| `35` | `35_hierarchy_reconciliation.json` | **Hierarchical forecast reconciliation:** 3-level hierarchy across all 7 FPP3 reconciliation methods (`msis`) |
-| `36` | `36_covariate_fallback_multi_runtime.json` | **Multi-runtime covariate fallback + HPO + ensemble:** 3-tier covariates across Spark, Ray (`global` DL), and BigQuery ML with `on_unsupported_covariates="fallback"`, `fleetwide` HPO, and ensembling |
+| `35` | `35_hierarchy_reconciliation.json` | **Hierarchical forecast reconciliation:** 3-level hierarchy across 7 Forecasting: Principles and Practice (FPP3) reconciliation methods (`msis`) |
+| `36` | `36_covariate_fallback_multi_runtime.json` | **Multi-runtime covariate fallback + HPO + ensemble:** 3-tier covariates across Spark, Ray (`global` deep learning), and BigQuery ML with `on_unsupported_covariates="fallback"`, `fleetwide` HPO, and ensembling |
 | `37` | `37_hierarchy_covariates_ensemble.json` | **Hierarchy + covariates + ensemble:** 3-level hierarchical reconciliation combined with 3-tier covariates, univariate fallback, and post-hoc ensembling across all hierarchy nodes |
-| `38` | `38_vertex_custom_job.json` | **Vertex AI CustomJob Multi-VM & Dedicated L4 GPU Pools (`runtime="vertex"`):** multi-VM worker pools (`workers=2` on `n2-standard-8` for `statistical` [`theta`, `sarimax`] and `ml` [`xgboost`, `lightgbm`] + `3 x g2-standard-8 + NVIDIA_L4` dedicated per-model GPU VMs for `deep_learning` [`tide`, `tsmixer` in `global` mode; `neuralprophet` in `hybrid` mode]), GCS worker-pool completion barrier, 3-tier covariates, 3-level hierarchical reconciliation, and ensembling |
-| `39` | `39_gce_single_vm.json` | **Compute Engine Single-VM (`runtime="gce"`):** single-VM Container-Optimized OS execution (`machine_type="n2-standard-8"`) across `statistical` (`theta`, `sarimax`), `ml` (`xgboost`), and `deep_learning` (`tide` in `global` mode) with triple-redundant zero-orphan VM lifecycle guarantees, 3-tier covariates, 3-level hierarchical reconciliation, and ensembling |
-| `40` | `40_gke_indexed_job.json` | **Google Kubernetes Engine (`runtime="gke"`, `gke_mode="job"`):** Kubernetes `batch/v1` Indexed Job (`completions=2`, `parallelism=2`, `JOB_COMPLETION_INDEX` rank sharding) across `statistical` (`theta`, `sarimax`), `ml` (`xgboost`, `lightgbm`), and `deep_learning` (`tide` in `global` mode) with 3-tier covariates, 3-level hierarchical reconciliation, and ensembling |
+| `38` | `38_vertex_custom_job.json` | **Vertex AI CustomJob Multi-VM & Dedicated L4 GPU Pools (`runtime="vertex"`):** multi-VM worker pools (`workers=2` on `n2-standard-8` for `statistical` [`theta`, `sarimax`] and `ml` [`xgboost`, `lightgbm`] + `3 x g2-standard-8 + NVIDIA_L4` dedicated per-model GPU VMs for `deep_learning` [`tide`, `tsmixer` in `global` mode; `neuralprophet` in `hybrid` mode]), Cloud Storage worker-pool completion barrier, 3-tier covariates, 3-level hierarchical reconciliation, and ensembling |
+| `39` | `39_gce_single_vm.json` | **Compute Engine (GCE) Single-VM (`runtime="gce"`):** single-VM Container-Optimized OS (COS) execution (`machine_type="n2-standard-8"`) across `statistical` (`theta`, `sarimax`), `ml` (`xgboost`), and `deep_learning` (`tide` in `global` mode) with triple-redundant zero-orphan VM lifecycle guarantees, 3-tier covariates, 3-level hierarchical reconciliation, and ensembling |
+| `40` | `40_gke_indexed_job.json` | **Google Kubernetes Engine (GKE) (`runtime="gke"`, `gke_mode="job"`):** Kubernetes `batch/v1` Indexed Job (`completions=2`, `parallelism=2`, `JOB_COMPLETION_INDEX` rank sharding) across `statistical` (`theta`, `sarimax`), `ml` (`xgboost`, `lightgbm`), and `deep_learning` (`tide` in `global` mode) with 3-tier covariates, 3-level hierarchical reconciliation, and ensembling |
 | `41` | `41_gke_ray.json` | **Ray on GKE (`gke_mode="ray"` & `ray_mode="gke"`):** distributed Ray (`ray==2.61.0`) on Google Kubernetes Engine exercising both `python_runtime="gke"` with `gke_mode="ray"` (`statistical` + `ml`) and `runtime="ray"` with `ray_mode="gke"` (`deep_learning`: `tide` in `global` mode), plus 3-tier covariates, 3-level hierarchical reconciliation, and ensembling |
 | `42` | `42_vertex_automl_tabular_workflow.json` | **Vertex AI Tabular Workflow for Forecasting & Two-Tier Explainability (`runtime="vertex_automl"`, `automl_mode="tabular_workflow"`):** runs `vertex_tide` (`automl` family on `vertex_automl`) alongside `xgboost` (`ml` family on `vertex` CustomJob) and `arima_plus` (`native` family on BigQuery ML) with 3-tier covariates, ensembling (`mean`, `inverse_error`, `nnls`), Stage-1 tuning artifact indexing, and Tier 1 (`fit_diagnostics.feature_attributions`) + Tier 2 (`forecast_predictions.explanations`) feature attributions |
 
@@ -71,55 +81,62 @@ Configs are ordered from fastest/cheapest to most comprehensive:
 ## Design Notes on Specialized Smokes
 
 ### Why Smoke `21` Exists alongside Smoke `14`
-Smoke `14` proves the multi-family DAG topology (`statistical`, `ml`, `deep_learning`, `native`, and `ensemble` under one `run_id`, with smoke `42` adding the 5th `automl` family) using a representative subset of models. Smoke `21` runs **all 18 Phase-A registered models** and **all 6 ensemble strategies** (including learned `ridge` and `xgb` stacking) on Dataproc Serverless CPU across 50 series, verifying that every model produces non-null forecasts and valid scores across all metrics.
+
+Smoke `14` proves the multi-family Directed Acyclic Graph (DAG) topology (`statistical`, `ml`, `deep_learning`, `native`, and `ensemble` under one `run_id`, with smoke `42` adding the 5th `automl` family) using a compact representative model set. Smoke `21` sweeps all 18 core statistical, ML, deep-learning, and BigQuery-native models plus 6 ensemble strategies (including learned `ridge` and `xgb` stacking) on Dataproc Serverless CPU across 50 series, confirming every model produces non-null forecasts and finite metrics.
 
 ### Backtest Semantics Sweep (`22`–`25`)
-Every series in the seeded benchmark panel has 1,460 daily observations. Smokes `22`–`25` request 6 folds of 28 days with `min_train_size: 1300` (which requires 1,468 observations for non-overlapping folds), intentionally triggering each short-series policy:
 
-- **`22` (`overlap`)**: Compresses the step between fold cutoffs from 28 to 26 days to reach all 6 folds (`backtest_status='reduced'`), and enables `control_arm: true` to populate `yhat_stale`.
-- **`23` (`shrink_train`)**: Reduces `min_train_size` from 1,300 to 1,292 (above `min_train_floor: 1000`) to reach all 6 folds, and tests `expanding_frozen` (`recondition` where supported by the model, automatic refit fallback with `backtest_refit='unsupported'` where not).
-- **`24` (`adapt`)**: Keeps the step and minimum training window intact and scores 5 of 6 folds (`backtest_status='reduced'`).
-- **`25` (`skip`)**: Leaves short series unscored (`backtest_status='unscored'`, `n_folds_achieved=0`) while still generating all 28-step horizon forecasts.
+Every series in the seeded benchmark panel has 1,460 daily observations. Smokes `22`–`25` request 6 folds of 28 days with `min_train_size: 1300` (which requires 1,468 observations for non-overlapping folds), deliberately exercising each short-series policy:
+
+- **`22` (`overlap`):** Compresses the step between fold cutoffs from 28 to 26 days to reach all 6 folds (`backtest_status='reduced'`), and enables `control_arm: true` to populate `yhat_stale`.
+- **`23` (`shrink_train`):** Reduces `min_train_size` from 1,300 to 1,292 (above `min_train_floor: 1000`) to reach all 6 folds, and tests `expanding_frozen` (`recondition` where supported by the model, automatic refit fallback with `backtest_refit='unsupported'` where not).
+- **`24` (`adapt`):** Keeps the step and minimum training window intact and scores 5 of 6 folds (`backtest_status='reduced'`).
+- **`25` (`skip`):** Leaves short series unscored (`backtest_status='unscored'`, `n_folds_achieved=0`) while still generating all 28-step horizon forecasts.
 
 ### Negative GPU Contract Arms (`17`–`19`) and `SF_HIDE_DEVICES`
-Smokes `03`, `06`, and `08` verify that GPU runs succeed when an accelerator is present. Smokes `17`–`19` verify that the platform **refuses to silently fall back to CPU** when a GPU is requested but absent:
+
+Smokes `03`, `06`, and `08` prove GPU runs succeed when an accelerator is attached. Smokes `17`–`19` verify the inverse contract: the worker **refuses to silently fall back to CPU** when a GPU was requested but absent:
 
 ```bash
 SF_HIDE_DEVICES=probe .venv/bin/python tests/smokes/smoke_harness.py \
   configs/smokes/17_gpu_absent_serverless.json --no-rerun
 ```
 
+The table below explains the two device-hiding fault modes supported by `SF_HIDE_DEVICES`.
+
 | `SF_HIDE_DEVICES` Value | Worker Behavior | Purpose |
-|---|---|---|
+| :--- | :--- | :--- |
 | `probe` | Device probe reports `cpu` while CUDA libraries remain intact | Exercises `_require_device` across all three runtimes and records `CONFIG_REPAIRABLE` cell errors |
 | `cuda` | Sets `CUDA_VISIBLE_DEVICES=""` on the worker | Simulates a low-level CUDA driver/device absence |
 
 The smoke harness refuses to launch `*_gpu_absent_*` configs unless `SF_HIDE_DEVICES` is set (or `--allow-unarmed` is passed explicitly). For these three negative arms, a failed run (`FAILED` status with `CONFIG_REPAIRABLE` cells) is the expected passing outcome.
 
 ### Ray Poll Recovery Fault Injection (`SF_RAY_POLL_FAULT`)
-Long-running Vertex AI Ray jobs poll the Ray dashboard every 15 seconds and automatically recover from transient proxy `5xx` errors or 60-minute OAuth token expirations. You can test this recovery path on any Ray smoke config:
+
+Long-running Vertex AI Ray jobs poll the Ray dashboard every 15 seconds and automatically recover from transient proxy `5xx` errors or 60-minute OAuth token expirations. Test this recovery path on any Ray smoke config:
 
 ```bash
 SF_RAY_POLL_FAULT=transport,auth .venv/bin/python tests/smokes/smoke_harness.py \
   configs/smokes/07_ray_cpu.json --force
 ```
 
-The first poll of each Ray job injects a simulated transport (`503`) and/or auth (`401`) error, logs the injection and reconnect at `WARNING` level, mints a fresh token, and completes the run normally.
+The first poll of each Ray job injects a simulated transport (`503`) and/or auth (`401`) error, logs the injection and reconnect at `WARNING` level, mints a fresh token, and finishes the run normally.
 
 ### Covariates, Global/Hybrid DL, Hierarchical Reconciliation, Vertex AI CustomJob, Compute Engine, GKE, and Vertex AI AutoML (`32`–`42`)
-Smokes `32`–`42` exercise the Phase B, Phase C, Phase D, and Phase E expansions and cross-feature interactions against the 100-series covariate + hierarchy benchmark tables (`source_series_covariates_iceberg` and `source_series_covariates_native`):
 
-- **`32` (`32_covariates_three_tier.json`)**: Exercises `static_covariates` (`region`, `category`), `future_covariates` (`is_holiday`, `promo_flag`, `price_index`), and lookahead-safe lagged `past_covariates` (`temperature` lagged `[7, 14]`) across 8 statistical and ML models (`decision_metric="rmsse"`).
-- **`33` (`33_expanded_stats_ml.json`)**: Exercises all 6 new statistical models (`auto_arima`, `auto_ces`, `auto_theta`, `tbats`, `fft`, `kalman`) and 2 new ML models (`random_forest`, `catboost`) across 25 series on `source_series_covariates_native` (`decision_metric="msse"`).
-- **`34` (`34_global_hybrid_dl.json`)**: Exercises multi-series panel training across all 4 `neuralforecast` global models (`tide`, `tft`, `tsmixer`, `patchtst`) and `neuralprophet` (`training_mode="hybrid"`) with three-tier covariates on Vertex AI Ray (`decision_metric="interval_score"`).
-- **`35` (`35_hierarchy_reconciliation.json`)**: Aggregates 40 bottom series into a 57-node hierarchy (`__total__` → `region` → `region/category` → bottom) and reconciles base forecasts and prediction intervals across all 7 FPP3 reconciliation methods (`bottom_up`, `top_down`, `middle_out`, `ols`, `wls_struct`, `wls_var`, `mint_shrink`) (`decision_metric="msis"`).
-- **`36` (`36_covariate_fallback_multi_runtime.json`)**: Exercises `on_unsupported_covariates="fallback"` across 4 model families and 3 runtimes (`theta`, `sarimax`, `xgboost`, `catboost` on Dataproc Serverless Spark; `tide` and `patchtst` in `global` mode on Vertex AI Ray CPU; `arima_plus` and `timesfm` on BigQuery ML), combined with `fleetwide` HPO and `ensemble` (`mean`, `inverse_error`, `nnls`).
-- **`37` (`37_hierarchy_covariates_ensemble.json`)**: Combines 3-level hierarchical reconciliation (`bottom_up`, `wls_struct`, `mint_shrink`), 3-tier covariates (`static_covariates: ["region", "category"]`, `future_covariates`, `past_covariates`, `exog_lags`), univariate fallback (`theta` alongside `sarimax`, `xgboost`, `lightgbm`), and post-hoc `ensemble` (`mean`, `inverse_error`, `nnls`) scoring finite `mase` and `rmsse` across all bottom and aggregated hierarchy nodes.
-- **`38` (`38_vertex_custom_job.json`)**: Exercises `python_runtime="vertex"` with **multi-VM worker pools across all three Python families** (`workers=2` on `n2-standard-8` CPU pools for `statistical` [`theta` on rank 0, `sarimax` on rank 1] and `ml` [`xgboost` on rank 0, `lightgbm` on rank 1], plus `3 x g2-standard-8 + NVIDIA_L4` dedicated per-model GPU VMs for `deep_learning` [`tide` on rank 0, `tsmixer` on rank 1, `neuralprophet` on rank 2]), synchronized via the GCS worker-pool completion barrier, with 3-tier covariates, 3-level hierarchical reconciliation (`bottom_up`, `wls_struct`, `mint_shrink`), and ensembling (`mean`, `inverse_error`, `nnls`).
-- **`39` (`39_gce_single_vm.json`)**: Exercises `python_runtime="gce"` on **direct single-VM Compute Engine (`cos-cloud/cos-stable`, `machine_type="n2-standard-8"`)** across `statistical` (`theta`, `sarimax`), `ml` (`xgboost`), and `deep_learning` (`tide` in `global` mode) with 3-tier covariates, 3-level hierarchical reconciliation (`bottom_up`, `wls_struct`, `mint_shrink`), ensembling (`mean`, `inverse_error`, `nnls`), and triple-redundant zero-orphan VM self-deletion.
-- **`40` (`40_gke_indexed_job.json`)**: Exercises `python_runtime="gke"` (`gke_mode="job"`) using a **Kubernetes `batch/v1` Indexed Job (`completions=2`, `parallelism=2`, `JOB_COMPLETION_INDEX` rank sharding)** across `statistical` (`theta`, `sarimax`), `ml` (`xgboost`, `lightgbm`), and `deep_learning` (`tide` in `global` mode) with 3-tier covariates, 3-level hierarchical reconciliation (`bottom_up`, `wls_struct`, `mint_shrink`), and ensembling (`mean`, `inverse_error`, `nnls`).
-- **`41` (`41_gke_ray.json`)**: Exercises **Ray-on-GKE (`ray==2.61.0`)** under both syntax forms — `python_runtime="gke"` with `gke_mode="ray"` (`statistical`: `theta`, `sarimax`; `ml`: `xgboost`) and `runtime="ray"` with `ray_mode="gke"` (`deep_learning`: `tide` in `global` mode) — with 3-tier covariates, 3-level hierarchical reconciliation (`bottom_up`, `wls_struct`, `mint_shrink`), and ensembling (`mean`, `inverse_error`, `nnls`).
-- **`42` (`42_vertex_automl_tabular_workflow.json`)**: Exercises **Vertex AI Tabular Workflow for Forecasting (`runtime="vertex_automl"`, `automl_mode="tabular_workflow"`)** running `vertex_tide` (`automl` family on `vertex_automl`) alongside `xgboost` (`ml` family on `vertex` CustomJob) and `arima_plus` (`native` family on BigQuery ML) with 3-tier covariates, ensembling (`mean`, `inverse_error`, `nnls`), Stage-1 tuning artifact indexing, and Two-Tier Explainability (`fit_diagnostics.feature_attributions` + `forecast_predictions.explanations`).
+Smokes `32`–`42` verify three-tier covariates, expanded statistical and ML families, global and hybrid deep learning, hierarchical reconciliation, and the Vertex AI, Compute Engine (GCE), Google Kubernetes Engine (GKE), and Vertex AI AutoML runtimes against the 100-series covariate and hierarchy benchmark tables (`source_series_covariates_iceberg` and `source_series_covariates_native`):
+
+- **`32` (`32_covariates_three_tier.json`):** Exercises `static_covariates` (`region`, `category`), `future_covariates` (`is_holiday`, `promo_flag`, `price_index`), and lookahead-safe lagged `past_covariates` (`temperature` lagged `[7, 14]`) across 8 statistical and ML models (`decision_metric="rmsse"`).
+- **`33` (`33_expanded_stats_ml.json`):** Exercises 6 expanded statistical models (`auto_arima`, `auto_ces`, `auto_theta`, `tbats`, `fft`, `kalman`) and 2 additional ML models (`random_forest`, `catboost`) across 25 series on `source_series_covariates_native` (`decision_metric="msse"`).
+- **`34` (`34_global_hybrid_dl.json`):** Exercises multi-series panel training across all 4 `neuralforecast` global models (`tide`, `tft`, `tsmixer`, `patchtst`) and `neuralprophet` (`training_mode="hybrid"`) with three-tier covariates on Vertex AI Ray (`decision_metric="interval_score"`).
+- **`35` (`35_hierarchy_reconciliation.json`):** Aggregates 40 bottom series into a 57-node hierarchy (`__total__` → `region` → `region/category` → bottom) and reconciles base forecasts and prediction intervals across all 7 Forecasting: Principles and Practice (FPP3) reconciliation methods (`bottom_up`, `top_down`, `middle_out`, `ols`, `wls_struct`, `wls_var`, `mint_shrink`) (`decision_metric="msis"`).
+- **`36` (`36_covariate_fallback_multi_runtime.json`):** Exercises `on_unsupported_covariates="fallback"` across 4 model families and 3 runtimes (`theta`, `sarimax`, `xgboost`, `catboost` on Dataproc Serverless Spark; `tide` and `patchtst` in `global` mode on Vertex AI Ray CPU; `arima_plus` and `timesfm` on BigQuery ML), combined with `fleetwide` Hyperparameter Optimization (HPO) and `ensemble` (`mean`, `inverse_error`, Non-Negative Least Squares (`nnls`)).
+- **`37` (`37_hierarchy_covariates_ensemble.json`):** Combines 3-level hierarchical reconciliation (`bottom_up`, `wls_struct`, `mint_shrink`), 3-tier covariates (`static_covariates: ["region", "category"]`, `future_covariates`, `past_covariates`, `exog_lags`), univariate fallback (`theta` alongside `sarimax`, `xgboost`, `lightgbm`), and post-hoc `ensemble` (`mean`, `inverse_error`, `nnls`) scoring finite `mase` and `rmsse` across all bottom and aggregated hierarchy nodes.
+- **`38` (`38_vertex_custom_job.json`):** Exercises `python_runtime="vertex"` with **multi-VM worker pools across all three Python families** (`workers=2` on `n2-standard-8` CPU pools for `statistical` and `ml`, plus `3 x g2-standard-8 + NVIDIA_L4` dedicated per-model GPU VMs for `deep_learning`), synchronized via the Cloud Storage worker-pool completion barrier, with 3-tier covariates, 3-level hierarchical reconciliation, and ensembling.
+- **`39` (`39_gce_single_vm.json`):** Exercises `python_runtime="gce"` on **direct single-VM Compute Engine (`cos-cloud/cos-stable`, `machine_type="n2-standard-8"`)** across `statistical` (`theta`, `sarimax`), `ml` (`xgboost`), and `deep_learning` (`tide` in `global` mode) with 3-tier covariates, 3-level hierarchical reconciliation, ensembling, and triple-redundant zero-orphan VM self-deletion.
+- **`40` (`40_gke_indexed_job.json`):** Exercises `python_runtime="gke"` (`gke_mode="job"`) using a **Kubernetes `batch/v1` Indexed Job (`completions=2`, `parallelism=2`, `JOB_COMPLETION_INDEX` rank sharding)** across `statistical` (`theta`, `sarimax`), `ml` (`xgboost`, `lightgbm`), and `deep_learning` (`tide` in `global` mode) with 3-tier covariates, 3-level hierarchical reconciliation, and ensembling.
+- **`41` (`41_gke_ray.json`):** Exercises **Ray-on-GKE (`ray==2.61.0`)** under both syntax forms — `python_runtime="gke"` with `gke_mode="ray"` (`statistical`: `theta`, `sarimax`; `ml`: `xgboost`) and `runtime="ray"` with `ray_mode="gke"` (`deep_learning`: `tide` in `global` mode) — with 3-tier covariates, 3-level hierarchical reconciliation, and ensembling.
+- **`42` (`42_vertex_automl_tabular_workflow.json`):** Exercises **Vertex AI Tabular Workflow for Forecasting (`runtime="vertex_automl"`, `automl_mode="tabular_workflow"`)** running `vertex_tide` (`automl` family on `vertex_automl`) alongside `xgboost` (`ml` family on `vertex` CustomJob) and `arima_plus` (`native` family on BigQuery ML) with 3-tier covariates, ensembling (`mean`, `inverse_error`, `nnls`), Stage-1 tuning artifact indexing, and Two-Tier Explainability (`fit_diagnostics.feature_attributions` + `forecast_predictions.explanations`).
 
 ---
 
@@ -195,7 +212,7 @@ terraform apply composer-down.tfplan
 
 ## Inspecting Results in BigQuery
 
-Query the semantic views directly for any `run_id`:
+Query the semantic views directly for any `run_id` (sorting models by Weighted Absolute Percentage Error (WAPE)):
 
 ```sql
 -- Run-level status, timing, and efficiency summary
@@ -212,9 +229,9 @@ SELECT * FROM `PROJECT.DATASET.v_model_leaderboard` WHERE run_id = 'RUN_ID' ORDE
 
 ## Offline Guardrails
 
-The smoke configuration library and harness logic are continuously verified in the offline test suite (`make test`):
+The smoke configuration library and harness logic are continuously verified in Continuous Integration (CI) via the offline test suite (`make test`):
 
 - [`tests/smokes/test_smoke_configs.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/smokes/test_smoke_configs.py) — Validates that all 42 smoke configs parse, validate, and plan cleanly across every runtime, hardware, and ensemble combination.
 - [`tests/smokes/test_harness.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/smokes/test_harness.py) — Unit-tests the harness verification and reverse-trace logic against fixture rows.
-- [`tests/smokes/test_airflow_smoke.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/smokes/test_airflow_smoke.py) — Unit-tests the Composer command builders and DAG ID derivation.
+- [`tests/smokes/test_airflow_smoke.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/smokes/test_airflow_smoke.py) — Unit-tests the Cloud Composer command builders and Directed Acyclic Graph (DAG) ID derivation.
 - [`tests/unit/test_airflow_dagbag.py`](https://github.com/statmike/scale-forecasting/blob/main/tests/unit/test_airflow_dagbag.py) — Loads emitted DAGs through a real `airflow.models.DagBag` in CI (`@airflow` marker).

@@ -1,21 +1,10 @@
 # Backtesting
 
-Backtesting is how this product decides which model to believe. It fits on history, predicts a
-window it was not allowed to see, and writes every one of those predictions down next to the actual
-value — so the leaderboard you read afterwards is made of out-of-sample numbers rather than of how
-well each model remembers its own training data.
+Evaluating a forecasting model on its own training window rewards overfitting. Backtesting solves that problem by fitting on past history, forecasting a held-out window the model never saw, and recording every Out-of-Fold (OOF) prediction beside its actual value—so every leaderboard number measures real out-of-sample skill.
 
-This page is about the *method*: what a fold is here, what is reserved from fitting and why, what
-happens to a series too short for the grid you asked for, and what the four schemes actually
-measure. For the field-by-field reference — types, defaults, validation rules — see
-[configuration_reference.md](./configuration_reference.md#backtest--backtestconfig). For the columns
-the results land in, see [output_schemas.md](./output_schemas.md).
+This guide covers the *method*: what a fold is, why the newest fold fits nothing, how short series degrade cleanly instead of failing, and what the four walk-forward schemes actually measure. For the field-by-field schema, see [configuration_reference.md](./configuration_reference.md#backtest--backtestconfig); for output tables and views, see [output_schemas.md](./output_schemas.md).
 
-Backtesting is **off by default**, because the cheapest possible first run is one full-history fit
-per series and no scoring at all. Turn it on with `{"backtest": {"enabled": true}}`. Almost
-everything else in the product that has an opinion — hyperparameter search, learned ensembles,
-`inverse_error` weighting, the comparable leaderboard — depends on it, and says so when it is
-missing.
+Backtesting is **off by default**, because the cheapest first run is a single full-history fit per series with no scoring. Enable it with `{"backtest": {"enabled": true}}`. Hyperparameter Optimization (HPO), learned ensembles, `inverse_error` weighting, Adaptive Conformal Inference (ACI), and `v_model_leaderboard_comparable` all depend on it and warn you when it is off.
 
 ```mermaid
 flowchart TD
@@ -71,12 +60,12 @@ That last step is the one to hold on to. **The shipped forecast is not a fold.**
 a model; it does not produce the forecast. Everything on this page about a series being scored on
 fewer folds, or on no folds at all, is about the score. The forecast is written either way.
 
-Two things land in the registry:
+The two outputs below land in your BigQuery registry for every backtested run:
 
 | Where | Grain | What it is |
-|-------|-------|------------|
-| `backtest_oof` | one row per `(series, model, fold, date)` | The out-of-fold predictions themselves — the raw material. This is what the learned ensembler trains on and what `v_model_leaderboard_comparable` is computed from. |
-| `forecast_metadata` | one row per cell (`fold_id IS NULL`) | The rolled-up metric panel for that cell, plus how the scoring went: `backtest_status`, `n_folds_achieved`, `backtest_note`, `backtest_refit`, `staleness_gap`. |
+| :--- | :--- | :--- |
+| `backtest_oof` | one row per `(series, model, fold, date)` | Raw Out-of-Fold (OOF) predictions used to train learned stackers and compute `v_model_leaderboard_comparable`. |
+| `forecast_metadata` | one row per cell (`fold_id IS NULL`) | Rolled-up 21-metric panel for the cell plus scoring lineage (`backtest_status`, `n_folds_achieved`, `backtest_note`, `backtest_refit`, `staleness_gap`). |
 
 An out-of-fold row carries more than a prediction. Every row has `y_true`, the model's own point
 forecast before any bias correction (`yhat_raw`), the corrected one (`yhat_adjusted`), whichever of
@@ -100,7 +89,7 @@ every fit a cell performs, and `--feasibility` turns that into a single number:
 python -m scale_forecasting.main --config configs/explode_demo.json --feasibility
 ```
 
-```
+```text
 feasibility: 1000 series x 4 models = 4000 cells
   fits: 15640 (19,477,760 training rows) = 3.862 whole-history fits per cell
   3 of 3 folds: 970 series (97.0%) — all folds
@@ -150,7 +139,7 @@ flowchart TD
 Training for fold *k* stops at `val_start − gap`, and the invariant that holds for every fold under
 every scheme and every policy is:
 
-```
+```text
 train_end + gap == val_start
 ```
 
@@ -164,7 +153,7 @@ where `window` defaults to `min_train`.
 
 A series needs
 
-```
+```text
 min_train + gap + horizon + (n_folds − 1) · step
 ```
 
@@ -231,11 +220,13 @@ Two ordinary situations leave nothing to reserve: the run asked for `n_folds: 1`
 in a ragged panel achieved only the newest fold.
 
 Falling back is the right behaviour — a stacker with no rows to fit on is worse than an optimistic
-one — but it has to be **said**, because an in-sample number is indistinguishable from an honest one
-once it is sitting in a metric column. So the run records it:
+one — but the scoring mode has to stay visible, because an in-sample number looks identical to an
+honest one once it sits in a metric column. The table below shows where each run records whether
+Hyperparameter Optimization (HPO) and ensemble scoring used a true holdout fold or fell back to
+in-sample scoring:
 
 | Where | Column | Values |
-|-------|--------|--------|
+| :--- | :--- | :--- |
 | `forecast_metadata` (per cell) | `hpo_scoring` | `holdout` / `in_sample` / `NULL` |
 | the ensemble's rows | `ensemble_scoring` | `holdout` / `in_sample`, or `NULL` for `mean`/`median`, which fit nothing |
 | `run_registry.job_telemetry` | `$.scoring.hpo` | `off` / `holdout` / `in_sample` for the whole run |
@@ -257,8 +248,8 @@ both are the point:
   BY run_id)`, because a view has no config to read. Every series that achieved any fold achieved
   this one, so the rows being compared cover the same window.
 - **The error is pooled, not averaged** — `SUM(|y_true − yhat|) / SUM(|y_true|)` over the whole
-  panel at once, so a fleet number is one WAPE of everything rather than the mean of per-series
-  WAPEs, where a single near-zero series can dominate the ranking.
+  panel at once, so a fleet number is one Weighted Absolute Percentage Error (WAPE) of everything
+  rather than the mean of per-series WAPEs, where a single near-zero series can dominate the ranking.
 
 Carry `n_series` into any comparison you draw from it. Equal `n_series` across the rows is the
 evidence that the models answered the same question; unequal `n_series` is a finding, not a
@@ -275,10 +266,10 @@ universally right answer to that, because every answer gives something up.
 fit and still forecast. `make_folds` clamps under every policy (including `error` at cell level if
 preflight is bypassed) so a scoring shortfall never turns a valid forecast into an error cell.
 
-`backtest.short_series` is where you choose what to give up:
+`backtest.short_series` chooses which trade-off to accept when a series cannot fit the full fold grid:
 
 | Policy | What it does | What you give up |
-|--------|--------------|------------------|
+| :--- | :--- | :--- |
 | `adapt` (default) | Scores the series on the folds it *can* support, dropping the oldest. | **Folds.** A short series is ranked on thinner evidence than a long one. |
 | `overlap` | Narrows `step` until all `n_folds` fit — the widest step that works, so the least overlap that works. | **Fold independence.** Validation windows share observations, so the per-fold scores are correlated and their mean is more confident than the evidence warrants. |
 | `shrink_train` | Lowers `min_train`, as little as the shortfall demands, never below `min_train_floor`. | **Training history.** Early folds fit on less data than you said a model needs. |
@@ -311,12 +302,12 @@ Four behaviours are worth knowing:
 
 ### Telling the three apart afterwards
 
-A reduced backtest and a full one both produce numbers. An unscored series produces the same NULLs
-as a run with backtesting switched off. They support very different conclusions, so the cell records
-which one happened:
+A reduced backtest and a full one both produce numbers, while an unscored series produces the same
+`NULL`s as a run with backtesting off. The table below maps each `backtest_status` value recorded on
+`forecast_metadata` to what actually happened on that cell:
 
 | `backtest_status` | Meaning |
-|-------------------|---------|
+| :--- | :--- |
 | `full` | The geometry the config asked for, exactly. |
 | `reduced` | Scored, but **not on the requested geometry**. |
 | `unscored` | No folds; still fit, still forecast, contributes nothing to any leaderboard. |
@@ -353,23 +344,22 @@ series or across engines, and it is what the ensemble joins on (`ensembler._fold
 written before the cutoff was projected on both engines). Two models blend when they saw the same
 history and forecast the same date — which is what the cutoff says and the ordinal does not.
 
-The same fact drives the scale-free metrics. MASE and RMSSE divide by the mean step of the
-**training** data, so which history goes into the denominator is not a detail; it *is* the number.
-Every scoring path — `backtest_cell`, the BigQuery-native engine, and the ensemble scorer — applies
-`backtest.training_window` so that a native model's MASE and a Python model's MASE are computed over
-the exact same historical slice:
-every observation at or before the cutoff, narrowed to the last `window` observations under
-`sliding`.
+The same fact drives the scale-free metrics. Mean Absolute Scaled Error (MASE) and Root Mean Squared
+Scaled Error (RMSSE) divide by the mean step of the **training** data, so which history goes into the
+denominator is not a detail; it *is* the number. Every scoring path — `backtest_cell`, the
+BigQuery-native engine, and the ensemble scorer — applies `backtest.training_window` so that a native
+model's MASE and a Python model's MASE are computed over the exact same historical slice: every
+observation at or before the cutoff, narrowed to the last `window` observations under `sliding`.
 
 ---
 
 ## 6. Frozen backtesting is two tiers
 
-`scheme` decides what a fold's score is a score *of*. The four answers are different numbers, not
-cheaper approximations of one number.
+`scheme` decides what a fold's score actually measures. The four schemes below answer different
+operational questions rather than acting as cheaper approximations of the same number:
 
 | `scheme` | At each origin | The question it answers |
-|----------|----------------|-------------------------|
+| :--- | :--- | :--- |
 | `expanding` (default) | A fresh model is fit on all history up to the cutoff. | How good is this model when freshly trained? |
 | `sliding` | A fresh model is fit on a fixed-width `window`. | The same, with bounded memory. |
 | `expanding_frozen` | **One** fit on the oldest fold's window, then handed the observations that arrived since, parameters held fixed. | What does refitting less often cost me? |
@@ -389,7 +379,7 @@ So a fold-3 prediction under this scheme is a real forecast issued from fold 3's
 that knows everything up to that origin. What it does not have is *refreshed parameters*. That is a
 production reality, not a handicap: most teams fit monthly and forecast daily.
 
-Ten of the sixteen Python models have that seam (`supports_recondition`). The other six refit for
+Twenty-three of the 31 Python models have that seam (`supports_recondition`). The other 8 refit for
 that fold and record `backtest_refit = 'unsupported'` on `forecast_metadata` rather than pretending
 otherwise. A model that declares the seam can still refuse a particular series at runtime — a filter
 can fail to converge on the extension — and that drops the whole cell to `unsupported` and refits
@@ -410,8 +400,8 @@ short-term structure will look worse the further out you push it. **Ranking mode
 `expanding_stale` score ranks them by inertia.**
 
 What it is good for is exactly one thing, and it is a thing nothing else does: every one of the
-sixteen models supports it identically. There is no `unsupported` fallback and no seam to differ
-over, so it is the one scheme where a cross-model comparison is asking all sixteen the same
+31 Python models supports it identically. There is no `unsupported` fallback and no seam to differ
+over, so it is the one scheme where a cross-model comparison asks all 31 Python models the same
 question, with nothing varying between them but the model.
 
 ### The two never share a leaderboard slice
@@ -423,11 +413,11 @@ appear in the same run.** Comparing them means comparing two `run_id`s, delibera
 thing you have to write down rather than something you can do by accident.
 
 Inside a run, the remaining way two rows can be answers to different questions is a model that fell
-back. `refit_modes` — a sorted `STRING_AGG(DISTINCT backtest_refit)` on **both** leaderboards — is
-how you see it:
+back. The table below explains each `refit_modes` value (`STRING_AGG(DISTINCT backtest_refit)`)
+surfaced on **both** leaderboards:
 
 | `refit_modes` reads | What it means |
-|---------------------|---------------|
+| :--- | :--- |
 | `per_fold` | Every cell refit. The refit schemes, and the correct amount of information for this column to add there. |
 | `recondition` | The whole cohort was genuinely frozen. |
 | `recondition,unsupported` | **Some of it refit instead.** This ranking is mixing two questions. |
@@ -441,7 +431,7 @@ same dates, against the same actuals, with its own intervals. It costs a forecas
 lands per row in `backtest_oof.yhat_stale` and is summarised per cell as
 `forecast_metadata.staleness_gap`:
 
-```
+```text
 staleness_gap = loss(blind arm) − loss(primary arm)
 ```
 
@@ -537,12 +527,14 @@ ORDER BY model_type, horizon_step;
 
 ### Choosing a scheme
 
+Use the table below to match your operational question to the right `backtest.scheme`:
+
 | If you want to know… | Use | And also set |
-|----------------------|-----|--------------|
+| :--- | :--- | :--- |
 | Which model is best, freshly trained (the default question) | `expanding` | `control_arm: true` if you also want the staleness counterfactual for free-ish |
 | The same, but recent history is more representative than old history | `sliding` | `window` |
 | What your real refit cadence costs, for models that can absorb data | `expanding_frozen` | — |
-| How fast models decay untouched, compared like with like across all sixteen | `expanding_stale` | — |
+| How fast models decay untouched, compared like with like across all 31 Python models | `expanding_stale` | — |
 | A forecast issued with a known reporting lag | any | `gap` |
 
 ### A worked config

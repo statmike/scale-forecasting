@@ -17,8 +17,8 @@ import numpy as np
 import pandas as pd
 
 from ..errors import ModelError
-from ..features import invert_transform
 from ..seasonality import seasonal_period
+from ..transforms import invert_transform
 from .base_model import DEFAULT_QUANTILES, BaseModel, register
 
 if TYPE_CHECKING:
@@ -74,7 +74,8 @@ class ThetaModel(BaseModel):
         # advanced origin — which is the honest reading: a stale forecast is less certain.
         pi = self._fitted.prediction_intervals(steps, alpha=0.2)  # ~10/90
         z90 = norm.ppf(0.9)
-        sigma = ((pi["upper"].to_numpy() - pi["lower"].to_numpy()) / (2.0 * z90))[-horizon:]
+        sigma_raw = ((pi["upper"].to_numpy() - pi["lower"].to_numpy()) / (2.0 * z90))[-horizon:]
+        sigma = np.where(np.isfinite(sigma_raw) & (sigma_raw >= 0.0), sigma_raw, 0.0)
 
         t, lam = self.ctx.transform, self.ctx.transform_lambda
         qmap = {q: invert_transform(mean + norm.ppf(q) * sigma, t, lam) for q in quantiles}

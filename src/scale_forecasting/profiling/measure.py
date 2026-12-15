@@ -36,15 +36,24 @@ decision — stays testable with no accelerator, no cluster and no cloud.
 
 from __future__ import annotations
 
-import contextlib
+import logging
 import math
 import os
-import sys
-from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from ..hardware import device_probe_faulted, driver_fit_scope
+from ..hardware import driver_fit_scope
+from .process_probes import (
+    INTRAOP_ENV_VARS as _INTRAOP_ENV_VARS,  # noqa: F401
+)
+from .process_probes import (
+    peak_gpu_bytes,
+    pinned_intraop_threads,
+    reset_rss_peak,
+    rss_bytes,
+)
+
+_log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -64,22 +73,10 @@ _MIN_WALL_S = 1e-6  # seconds
 # letting a probe fit take the whole idle driver measures the driver's core count and calls
 # it a property of the model. See the module docstring.
 _PROBE_INTRAOP_THREADS = 1  # threads per native pool, during measurement only
-
-# Set (and restored) around a probe fit, to cap native pools belonging to libraries that are
-# not loaded yet — the half of the problem `threadpool_limits` structurally cannot reach,
-# since it can only re-size pools that already exist. See `_pinned_intraop_threads`.
-_INTRAOP_ENV_VARS = (
-    "OMP_NUM_THREADS",  # OpenMP — statsmodels' late-loaded pool, the one that escaped
-    "OPENBLAS_NUM_THREADS",
-    "MKL_NUM_THREADS",
-    "NUMEXPR_NUM_THREADS",
-    "VECLIB_MAXIMUM_THREADS",  # macOS Accelerate
-)
-
-# ``getrusage.ru_maxrss`` is KiB on Linux and bytes on macOS. This is not pedantry: getting
-# it wrong is a silent 1024x error in the axis that sizes host memory — one direction on a
-# dev laptop, the other on a cluster.
-_RSS_UNIT_BYTES = 1 if sys.platform == "darwin" else 1024  # bytes per ru_maxrss unit
+_rss_bytes = rss_bytes
+_reset_rss_peak = reset_rss_peak
+_pinned_intraop_threads = pinned_intraop_threads
+_peak_gpu_bytes = peak_gpu_bytes
 
 
 @dataclass(frozen=True)
@@ -178,141 +175,6 @@ class MeasuredFit:
         return max(_MIN_EFFECTIVE_CORES, self.cpu_s / self.wall_s)
 
 
-def _rss_bytes() -> int | None:  # pragma: no cover - platform probe, live-only
-    """This process's peak-RSS high-water mark in bytes, or None where ``resource`` is absent.
-
-    ``ru_maxrss`` is KiB on Linux and bytes on macOS (`_RSS_UNIT_BYTES`). Non-POSIX platforms
-    have no ``resource`` module at all; ``None`` there becomes a ``0`` delta, which already
-    means "no evidence" on this axis, so the platform gap needs no second representation.
-    """
-    try:
-        import resource
-
-        return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * _RSS_UNIT_BYTES
-    except Exception:  # noqa: BLE001 - a probe must never sink the run it is sizing
-        return None
-
-
-def _reset_rss_peak() -> bool:  # pragma: no cover - platform probe, live-only
-    """Zero this process's peak-RSS high-water mark; True when it took, False otherwise.
-
-    Linux exposes this as a write of ``"5"`` to ``/proc/self/clear_refs``
-    (``CLEAR_REFS_MM_HIWATER_RSS``), which resets the mark to the current RSS. Without it
-    ``ru_maxrss`` only ever rises, so in a sequential pre-pass every fit after the first heavy
-    one measures as free and the profile becomes a function of the order the models ran in.
-    Silently a no-op anywhere the file is absent or unwritable — the delta then keeps its
-    documented lower-bound meaning, and `MeasuredFit.rss_peak_reset` records which happened.
-    """
-    try:
-        with open("/proc/self/clear_refs", "w") as handle:
-            handle.write("5")
-        return True
-    except Exception:  # noqa: BLE001 - a probe must never sink the run it is sizing
-        return False
-
-
-@contextlib.contextmanager
-def _pinned_intraop_threads(limit: int) -> Iterator[int | None]:
-    """Cap every native thread pool to ``limit`` for the block; yield the cap actually applied.
-
-    Yields ``None`` when the cap could not be put fully in force, so the caller records an
-    honest ``intraop_threads`` instead of claiming a pin that did not happen.
-
-    **Two mechanisms, because each one alone leaves half the threads running.** Measured on a
-    32-core host, fitting the same four models:
-
-    ==========================  ==============================================
-    pin in force                measured ``effective_cores``
-    ==========================  ==============================================
-    neither                     theta 19.7, sarimax 11.5 — i.e. ``nproc``
-    ``threadpoolctl`` only      theta 4.8, holtwinters 7.3 — still contaminated
-    env vars only               unchanged; the loaded pool ignores them
-    both                        1.00 on every model
-    ==========================  ==============================================
-
-    They are complementary, not alternatives, because the two pools have different lifetimes:
-
-    * `threadpool_limits` re-sizes the pools of libraries **already loaded** — numpy's
-      OpenBLAS, which was dlopened long before this module was imported and therefore read
-      its environment long ago. Env vars cannot touch it.
-    * The env vars cap the pool of a library loaded **later** — one statsmodels dlopens
-      part-way through the fit itself, which is born at its default size (a second
-      32-thread pool; ``/proc/self/status`` shows the thread count going 33 → 65 mid-fit)
-      precisely because it reads the environment at *its* load time, which is after this
-      context manager has run. `threadpoolctl` never saw it, so it cannot cap it.
-
-    Setting the environment is therefore not the no-op an earlier reading of it suggested;
-    it is the only handle on pools that do not exist yet. The variables are restored on exit
-    — the profiling pre-pass runs inside the driver process, which goes on to do real work
-    afterwards, and leaving the fleet's BLAS pinned to one thread would be a silent
-    performance regression far larger than the pre-pass it came from.
-
-    ``threadpoolctl`` arrives with scikit-learn but is imported defensively anyway, because a
-    stripped environment must degrade to a recorded ``None`` rather than crash inside a sizing
-    pre-pass. Env-only is *not* good enough to report a pin: it leaves the already-loaded pool
-    at ``nproc``, which is the dominant contamination, so that path yields ``None`` too.
-
-    The controller is entered by hand rather than with ``with threadpool_limits(...)`` so that
-    an exception raised by the *measured fit* propagates cleanly instead of resuming this
-    generator a second time.
-    """
-    previous = {name: os.environ.get(name) for name in _INTRAOP_ENV_VARS}
-    for name in _INTRAOP_ENV_VARS:
-        os.environ[name] = str(limit)
-
-    def _restore_env() -> None:
-        for name, was in previous.items():
-            if was is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = was
-
-    try:
-        from threadpoolctl import threadpool_limits
-
-        controller = threadpool_limits(limits=limit)
-    except Exception:  # noqa: BLE001 - an un-pinnable environment is a state, not a failure
-        try:
-            yield None
-        finally:
-            _restore_env()
-        return
-    try:
-        yield limit
-    finally:
-        with contextlib.suppress(Exception):  # restoring is best-effort; the fit already ran
-            controller.restore_original_limits()
-        _restore_env()
-
-
-def _peak_gpu_bytes(*, reset: bool = False) -> int | None:  # pragma: no cover - needs a GPU
-    """Peak CUDA bytes allocated since the last reset, or None when NOT MEASURED.
-
-    ``reset=True`` zeroes the allocator's high-water mark instead of reading it — the call that
-    must happen *before* the fit — and returns ``None``, which is also what every no-GPU path
-    returns. Keeping both halves in one function keeps the "torch might not be here" handling
-    in one place: an absent torch, an absent CUDA build and an absent device all land on
-    ``None`` rather than on a ``0`` that a consumer would size against.
-
-    The armed ``probe`` fault lands here too, and this is the second of the two probes it has to
-    reach: `worker._require_device` asks this one first and only consults `hardware.visible_device`
-    for the wording of the message.
-    """
-    if device_probe_faulted():
-        return None
-    try:
-        import torch
-
-        if not torch.cuda.is_available():
-            return None
-        if reset:
-            torch.cuda.reset_peak_memory_stats()
-            return None
-        return int(torch.cuda.max_memory_allocated())
-    except Exception:  # noqa: BLE001 - no accelerator is a normal state, not a failure
-        return None
-
-
 def measure_fit(
     series: pd.DataFrame,
     model_name: str,
@@ -380,7 +242,8 @@ def measure_fit(
         n_obs = len(series)
         try:
             family = str(get_model(model_name).family)
-        except Exception:  # noqa: BLE001 - an unknown model still yields a countable failure
+        except Exception as exc:  # noqa: BLE001 - an unknown model still yields a countable failure
+            _log.debug("Model family lookup failed for %s: %s", model_name, exc)
             family = "unknown"
 
         rss_was_reset = _reset_rss_peak()
@@ -425,6 +288,7 @@ def measure_fit(
             process_rss_bytes=rss_after,
         )
     except Exception as e:  # noqa: BLE001 - a flaky probe widens sizing, it never sinks a run
+        _log.debug("measure_fit failed for model=%s ts_id=%s: %s", model_name, ts_id, e)
         return MeasuredFit(
             ts_id=ts_id,
             model_type=model_name,
@@ -441,13 +305,3 @@ def measure_fit(
 
 
 MIN_WALL_S = _MIN_WALL_S
-
-
-def peak_gpu_bytes(*args: Any, **kwargs: Any) -> Any:
-    """Shared internal helper delegating to `_peak_gpu_bytes`."""
-    return _peak_gpu_bytes(*args, **kwargs)
-
-
-def rss_bytes(*args: Any, **kwargs: Any) -> Any:
-    """Shared internal helper delegating to `_rss_bytes`."""
-    return _rss_bytes(*args, **kwargs)

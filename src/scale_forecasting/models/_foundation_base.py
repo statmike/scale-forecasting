@@ -28,7 +28,7 @@ import numpy as np
 import pandas as pd
 
 from ..errors import ConfigError, ModelError
-from ..features import invert_transform
+from ..transforms import invert_transform
 from .base_model import DEFAULT_QUANTILES, BaseModel, ModelContext
 
 if TYPE_CHECKING:
@@ -43,8 +43,8 @@ _DEFAULT_MAX_CACHED_PIPELINES = 4
 # Bounded LRU per-process foundation pipeline cache and re-entrant thread lock. Keeps active
 # foundation checkpoints resident across cells/folds while serializing `from_pretrained` (which
 # uses process-wide PyTorch `meta`-device hooks) and module inference across worker threads.
-_PIPELINE_CACHE: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
-_FOUNDATION_THREAD_LOCK = threading.RLock()
+_pipeline_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+_foundation_thread_lock = threading.RLock()
 
 
 def _has_c_compiler() -> bool:
@@ -142,7 +142,8 @@ def _checkpoint_load_lock(cache_dir: str) -> Iterator[None]:
         import fcntl
 
         lock_file = open(lock_path, "a+", encoding="utf-8")  # noqa: SIM115
-    except Exception:  # noqa: BLE001 - fallback when fcntl or lock file is unavailable
+    except Exception as exc:  # noqa: BLE001 - fallback when fcntl or lock file is unavailable
+        _log.debug("Checkpoint file lock unavailable for %s: %r", cache_dir, exc)
         yield
         return
 
@@ -150,16 +151,18 @@ def _checkpoint_load_lock(cache_dir: str) -> Iterator[None]:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         yield
     finally:
-        with contextlib.suppress(Exception):
+        try:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-        with contextlib.suppress(Exception):
+        except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+            _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
+        try:
             lock_file.close()
+        except Exception as _sup_exc:  # noqa: BLE001 - best-effort guard
+            _log.debug("Suppressed best-effort error in %s: %s", __name__, _sup_exc)
 
 
-# Apply environment guards at import time before upstream libraries initialize constants.
-_ensure_writable_hf_cache()
-if not _has_c_compiler():
-    os.environ.setdefault("TORCH_DISABLE_NATIVE_JIT", "1")
+# Environment guards are applied lazily inside get_or_load_foundation_pipeline() so importing
+# scale_forecasting.models never mutates os.environ or scans PATH on CPU/offline runs.
 
 
 def _release_accelerator_memory() -> None:
@@ -175,9 +178,9 @@ def _release_accelerator_memory() -> None:
 
 def clear_foundation_cache() -> None:
     """Evict all cached foundation model pipelines and release host/device memory."""
-    with _FOUNDATION_THREAD_LOCK:
-        if _PIPELINE_CACHE:
-            _PIPELINE_CACHE.clear()
+    with _foundation_thread_lock:
+        if _pipeline_cache:
+            _pipeline_cache.clear()
             _release_accelerator_memory()
 
 
@@ -189,13 +192,13 @@ def get_or_load_foundation_pipeline(
 ) -> Any:
     """Return the cached foundation pipeline for ``cache_key``, or load with LRU eviction."""
     cap = max(1, int(max_entries))
-    with _FOUNDATION_THREAD_LOCK:
-        if cache_key in _PIPELINE_CACHE:
-            _PIPELINE_CACHE.move_to_end(cache_key)
-            return _PIPELINE_CACHE[cache_key]
+    with _foundation_thread_lock:
+        if cache_key in _pipeline_cache:
+            _pipeline_cache.move_to_end(cache_key)
+            return _pipeline_cache[cache_key]
         evicted = False
-        while len(_PIPELINE_CACHE) >= cap:
-            _PIPELINE_CACHE.popitem(last=False)
+        while len(_pipeline_cache) >= cap:
+            _pipeline_cache.popitem(last=False)
             evicted = True
         if evicted:
             _release_accelerator_memory()
@@ -209,12 +212,12 @@ def get_or_load_foundation_pipeline(
                 clear_foundation_cache()
                 obj = loader()
             except RuntimeError as exc:
-                if "out of memory" in str(exc).lower() and _PIPELINE_CACHE:
+                if "out of memory" in str(exc).lower() and _pipeline_cache:
                     clear_foundation_cache()
                     obj = loader()
                 else:
                     raise
-        _PIPELINE_CACHE[cache_key] = obj
+        _pipeline_cache[cache_key] = obj
         return obj
 
 
@@ -447,7 +450,7 @@ class FoundationBaseModel(BaseModel):
             X_futr=full_exog,
             static_covs=self.ctx.static_covariates if self.supports_static_covariates else None,
         )
-        with _FOUNDATION_THREAD_LOCK:
+        with _foundation_thread_lock:
             point_all, deciles_all = self._predict_batch_raw(
                 pipeline, [item], steps, is_panel=False
             )[0]
@@ -521,7 +524,7 @@ class FoundationBaseModel(BaseModel):
                 )
             )
 
-        with _FOUNDATION_THREAD_LOCK:
+        with _foundation_thread_lock:
             batch_preds = self._predict_batch_raw(pipeline, items, horizon, is_panel=True)
         t = self.ctx.transform
         out: dict[str, pd.DataFrame] = {}

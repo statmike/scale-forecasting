@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import math
 import warnings
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any, ClassVar
 
 import numpy as np
@@ -29,19 +31,23 @@ from ._foundation_base import (
 )
 from .base_model import register
 
-_VALID_TIMESFM_TORCH_VERSIONS: dict[str, str] = {
-    "3.0": "3.0",
-    "v3.0": "3.0",
-    "3": "3.0",
-    "v3": "3.0",
-    "2.5": "2.5",
-    "v2.5": "2.5",
-}
+_VALID_TIMESFM_TORCH_VERSIONS: Mapping[str, str] = MappingProxyType(
+    {
+        "3.0": "3.0",
+        "v3.0": "3.0",
+        "3": "3.0",
+        "v3": "3.0",
+        "2.5": "2.5",
+        "v2.5": "2.5",
+    }
+)
 
-_DEFAULT_REPO_BY_VERSION: dict[str, str] = {
-    "3.0": "google/timesfm-3.0-pytorch",
-    "2.5": "google/timesfm-2.5-200m-pytorch",
-}
+_DEFAULT_REPO_BY_VERSION: Mapping[str, str] = MappingProxyType(
+    {
+        "3.0": "google/timesfm-3.0-pytorch",
+        "2.5": "google/timesfm-2.5-200m-pytorch",
+    }
+)
 
 
 def _fit_predict_ridge_xreg(
@@ -51,34 +57,56 @@ def _fit_predict_ridge_xreg(
     ridge: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Fit a standardized L2-regularized linear model ``y ~ X_train`` and predict on ``X_test``."""
-    n_obs, n_feats = X_train.shape
+    y_arr = np.asarray(y, dtype=np.float64)
+    x_tr_raw = np.asarray(X_train, dtype=np.float64)
+    x_te_raw = np.asarray(X_test, dtype=np.float64)
+    n_obs, n_feats = x_tr_raw.shape
     if n_obs < 2 or n_feats == 0:
-        return np.zeros(n_obs, dtype=np.float32), np.zeros(len(X_test), dtype=np.float32)
+        return np.zeros(n_obs, dtype=np.float32), np.zeros(len(x_te_raw), dtype=np.float32)
 
-    y_mean = float(np.mean(y))
-    y_std = float(np.std(y))
+    y_valid = np.isfinite(y_arr)
+    if int(np.count_nonzero(y_valid)) < 2:
+        return np.zeros(n_obs, dtype=np.float32), np.zeros(len(x_te_raw), dtype=np.float32)
+
+    # Impute any NaN/±inf covariate entries using finite training-slice column means.
+    col_means = np.zeros(n_feats, dtype=np.float64)
+    for col_idx in range(n_feats):
+        col_vals = x_tr_raw[y_valid, col_idx]
+        fin_vals = col_vals[np.isfinite(col_vals)]
+        col_means[col_idx] = float(np.mean(fin_vals)) if fin_vals.size > 0 else 0.0
+    x_tr_clean = np.where(np.isfinite(x_tr_raw), x_tr_raw, col_means[None, :])
+    x_te_clean = np.where(np.isfinite(x_te_raw), x_te_raw, col_means[None, :])
+
+    y_fit = y_arr[y_valid]
+    x_fit = x_tr_clean[y_valid]
+    y_mean = float(np.mean(y_fit))
+    y_std = float(np.std(y_fit))
     if not np.isfinite(y_std) or y_std < 1e-6:
         y_std = 1.0
-    y_norm = (y - y_mean) / y_std
+    y_norm = (y_fit - y_mean) / y_std
 
-    x_mean = np.mean(X_train, axis=0)
-    x_std = np.std(X_train, axis=0)
-    x_std = np.where(x_std > 1e-6, x_std, 1.0)
-    X_tr_norm = (X_train - x_mean) / x_std
-    X_te_norm = (X_test - x_mean) / x_std
+    x_mean = np.mean(x_fit, axis=0)
+    x_std = np.std(x_fit, axis=0)
+    x_std = np.where(np.isfinite(x_std) & (x_std > 1e-6), x_std, 1.0)
+    X_fit_norm = (x_fit - x_mean) / x_std
+    X_tr_norm = (x_tr_clean - x_mean) / x_std
+    X_te_norm = (x_te_clean - x_mean) / x_std
 
     # Augment with intercept column (unpenalized).
+    A_fit = np.column_stack([X_fit_norm, np.ones(len(y_fit), dtype=np.float64)])
     A_tr = np.column_stack([X_tr_norm, np.ones(n_obs, dtype=np.float64)])
-    A_te = np.column_stack([X_te_norm, np.ones(len(X_test), dtype=np.float64)])
+    A_te = np.column_stack([X_te_norm, np.ones(len(x_te_clean), dtype=np.float64)])
     reg = np.eye(n_feats + 1, dtype=np.float64) * max(1e-4, float(ridge))
     reg[-1, -1] = 0.0
     try:
-        beta = np.linalg.solve(A_tr.T @ A_tr + reg, A_tr.T @ y_norm)
+        beta = np.linalg.solve(A_fit.T @ A_fit + reg, A_fit.T @ y_norm)
     except np.linalg.LinAlgError:
-        beta, _, _, _ = np.linalg.lstsq(A_tr, y_norm, rcond=None)
+        beta, _, _, _ = np.linalg.lstsq(A_fit, y_norm, rcond=None)
 
     pred_tr = (A_tr @ beta) * y_std + y_mean
     pred_te = (A_te @ beta) * y_std + y_mean
+    pred_tr = np.where(np.isfinite(pred_tr), pred_tr, y_mean)
+    pred_te = np.where(np.isfinite(pred_te), pred_te, y_mean)
     return pred_tr.astype(np.float32), pred_te.astype(np.float32)
 
 
@@ -325,7 +353,13 @@ class TimesFMTorchModel(FoundationBaseModel):
                 lagged_tr = np.concatenate(
                     [np.full(lag, float(p_vals[0]), dtype=np.float32), p_vals[:-lag]]
                 )
-                lagged_te = p_vals[-steps:] if hist_len >= steps else np.resize(p_vals, steps)
+                if hist_len >= steps:
+                    lagged_te = p_vals[-steps:]
+                elif hist_len > 0:
+                    edge_pad = np.full(steps - hist_len, float(p_vals[-1]), dtype=np.float32)
+                    lagged_te = np.concatenate([p_vals, edge_pad])
+                else:
+                    lagged_te = np.zeros(steps, dtype=np.float32)
                 tr_cols.append(lagged_tr)
                 te_cols.append(lagged_te.astype(np.float32))
 

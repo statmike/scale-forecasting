@@ -22,21 +22,30 @@ Touching `RunConfig`/`Settings` alone pays no model-import cost.
 
 ```mermaid
 flowchart TD
-    subgraph Doors["Three Python Surfaces (`import scale_forecasting as sf`)"]
-        D1["1. Easy Path: `sf.Forecaster`<br/>.dry_run() · .feasibility() · .dag()<br/>.run() · .monitor() · .review_run()"]
+    subgraph Doors["Three Python Surfaces (import scale_forecasting as sf)"]
+        D1["1. Easy Path: sf.Forecaster<br/>.dry_run() · .feasibility() · .dag()<br/>.run() · .monitor() · .review_run()"]
         D2["2. Direct Path: Embed in Spark / Ray<br/>sf.make_group_runner · sf.make_chunk_runner<br/>sf.chunk_cells · sf.run_group"]
-        D3["3. Manage Path: `sf.Registry`<br/>.doctor() · .close_runs() · .drop_run()<br/>.ensure_bq_agent() · .ask() · .sop_summary_df()"]
+        D3["3. Manage Path: sf.Registry<br/>.doctor() · .close_runs() · .drop_run()<br/>.ensure_bq_agent() · .ask() · .sop_summary_df()"]
     end
     D1 --> Main["main.run (Family DAG Orchestrator)"]
-    Main --> Cell["worker.run_cell (Single Series × Model)"]
+    Main --> Cell["worker.run_cell (Single Series x Model)"]
     D2 --> Cell
     Cell --> BQ["BigQuery Registry & Views"]
     D3 --> BQ
+
+    classDef config fill:#FEF7E0,stroke:#F9AB00,stroke-width:1.5px,color:#7A5A00
+    classDef compute fill:#E6F4EA,stroke:#34A853,stroke-width:1.5px,color:#0D652D
+    classDef data fill:#E8F0FE,stroke:#4285F4,stroke-width:1.5px,color:#174EA6
+    class D1,D2,D3 config
+    class Main,Cell compute
+    class BQ data
 ```
 
 ---
 
 ## The easy path: `Forecaster`
+
+Point `Forecaster` at a JSON config, a Python dict, or a live panel DataFrame, inspect the offline plan, and execute across all configured runtimes under one deterministic `run_id`:
 
 ```python
 import scale_forecasting as sf
@@ -58,10 +67,10 @@ print(result.run_id, result.dataset_ref)
 print(result.views)  # the eleven analytical SQL views — query any of them by run_id
 ```
 
-`Forecaster` construction:
+Use any of the constructors below to build a `Forecaster` from a config file, past run, or raw dataset:
 
 | Constructor | Source |
-|-------------|--------|
+| :--- | :--- |
 | `sf.Forecaster(cfg)` | an in-memory `sf.RunConfig` |
 | `sf.Forecaster.from_file(path)` | a JSON config file (raises `sf.ConfigError` on a bad file) |
 | `sf.Forecaster.from_dict(data)` | an already-parsed dict (raises `sf.ConfigError` on a bad schema) |
@@ -92,7 +101,7 @@ Useful methods and properties:
   panel's series lengths from BigQuery and returns the report lines (cost multiplier, fold-coverage
   histogram, suggested `min_train`). The one planning call that touches GCP; if it can't reach the
   panel it returns a single line saying so rather than raising.
-- `.dag() -> tuple[DagNode, ...]` — the planned execution DAG, offline: one node per model family
+- `.dag() -> tuple[DagNode, ...]` — the planned execution Directed Acyclic Graph (DAG), offline: one node per model family
   plus the ensemble, each with its deterministic `job_key`, resolved runtime/hardware, and upstream
   deps (see [Plan the DAG and trace the jobs](#plan-the-dag-and-trace-the-jobs)).
 - `.variant_matrix() -> pd.DataFrame` — the resolved model/variant taxonomy matrix, offline: one row
@@ -120,9 +129,7 @@ result = forecaster.run()
 
 ### Plan the DAG and trace the jobs
 
-A run is a DAG of **one job per model family** (`statistical` / `ml` / `deep_learning` / `automl` / `native`), each on
-its resolved runtime, plus a downstream ensemble node. Two methods expose that DAG — one offline
-(what *will* run) and one live (what *did*), lined up by the same deterministic `job_key`:
+A run executes as a Directed Acyclic Graph (DAG) with **one job per model family** (`statistical` / `ml` / `deep_learning` / `automl` / `native`), each on its resolved runtime, followed by a downstream ensemble node. Two methods expose that DAG—one offline (what *will* run) and one live (what *did*), lined up by the same deterministic `job_key`:
 
 ```python
 forecaster = sf.Forecaster.from_file("configs/all_families_10k.json")
@@ -146,8 +153,7 @@ for job in forecaster.jobs():  # defaults to this config's run_id
 
 ### Reviewing, explaining, and plotting results
 
-After a run finishes, `Forecaster` provides zero-SQL pandas DataFrame builders and publication-grade
-`matplotlib` visualizers directly from the BigQuery registry:
+After a run finishes, `Forecaster` provides zero-SQL pandas DataFrame builders and publication-grade `matplotlib` visualizers directly from the BigQuery registry—covering Forecast Value Added (FVA), Reorder Points (ROP), Safety Stock (SS), Temporal Hierarchies for Forecasting (THieF), Sales and Operations Planning (S&OP) Goal-Seek Quadratic Programs (QPs), and Mean Absolute Revision (MAR). The table below summarizes each inspection method:
 
 | Method | Returns | Purpose |
 |--------|---------|---------|
@@ -232,24 +238,15 @@ r2 = reg.ask("Show me the FVA waterfall stages for that same run.", conversation
 sop_df = reg.sop_summary_df(limit=5)
 ```
 
-Every method delegates to `registry.ops`, the same code
-`python -m scale_forecasting.registry.ops <verb>` runs, so the notebook, the SDK and the CLI can't
-diverge. The destructive verbs preview by default and refuse a run that is still in flight (check
-with `monitor(probe=True)` first — a `RUNNING` row can also be a dead job — then pass `force=True`).
-`close_runs` is the exception, and the one to reach for when a header is *stuck* rather than wrong:
-it repairs abandoned `RUNNING` rows from the job rows they already have — checked against the
-families the run's config planned, so a family that never submitted is not mistaken for one that
-never existed — deletes nothing, and skips any run whose jobs are not yet all terminal. To probe one of those skipped runs you need
-`probes.reconcile.probe_run(run_id)` rather than `monitor(probe=True)` — `monitor` lives on
-`Forecaster` and wants a config, and a stuck run is usually one you only have an id for. There is deliberately no wipe method: a full teardown is `bq rm -r -f <dataset>`. Full verb
-reference: [running_and_reviewing.md §6](./running_and_reviewing.md#6-managing-the-registry).
+Every method delegates to `registry.ops`—the same code behind `python -m scale_forecasting.registry.ops <verb>`—so notebooks, the SDK, and the CLI stay identical. Destructive verbs preview by default and refuse any run still in flight (run `monitor(probe=True)` first to catch dead `RUNNING` jobs, then pass `force=True` if needed).
+
+`close_runs` is the safe repair path when a run header is *stuck* rather than wrong. It reconciles abandoned `RUNNING` headers from the job rows they already have—checked against the families the run's config planned—deletes nothing, and skips any run whose jobs are not yet terminal. To probe a skipped run by ID, call `probes.reconcile.probe_run(run_id)`. There is deliberately no wipe method (`bq rm -r -f <dataset>` handles full teardown); see [running_and_reviewing.md §6](./running_and_reviewing.md#6-managing-the-registry) for the full verb reference.
 
 ---
 
 ## The direct path: drive Spark or Ray yourself
 
-When you already have your own Spark or Ray job, you can call the model machinery directly and skip
-the SDK. The stable surface is:
+When you already own a Spark or Ray job, you can call the model machinery directly and skip the `Forecaster` facade while preserving identical per-cell behavior. The table below lists the five stable direct-path functions:
 
 | Name | What it is |
 |------|-----------|

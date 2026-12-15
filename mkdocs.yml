@@ -211,6 +211,10 @@ nav:
       - Surgical run repair: api/retry_run.md
       - Ray orphan reaper: api/ray_reaper.md
       - Synthetic data generator: api/data_gen.md
+      - What-if scenario simulation: api/scenarios.md
+      - Executive HTML & JSON reports: api/report.md
+      - Econometric & operational diagnostics: api/diagnostics.md
+      - Cluster specs & Ray lifecycle: api/clusters.md
   - System Validation:
       - System validation ledger: validation.md
       - Smoke testing guide: smoke_testing.md

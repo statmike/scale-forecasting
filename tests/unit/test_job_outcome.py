@@ -144,9 +144,9 @@ def test_missing_or_running_family_counts_as_failed() -> None:
     )
 
 
-def test_no_base_families_is_completed() -> None:
-    # degenerate: nothing to fail → COMPLETED
-    assert job_outcome.combined_run_status({}, ensemble_enabled=False) == "COMPLETED"
+def test_no_base_families_is_failed() -> None:
+    # P0-17: empty job_statuses (e.g., cluster creation failed before any job row landed) -> FAILED.
+    assert job_outcome.combined_run_status({}, ensemble_enabled=False) == "FAILED"
 
 
 def test_ensemble_incomplete_downgrades_completed_run() -> None:

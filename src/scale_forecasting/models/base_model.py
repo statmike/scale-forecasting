@@ -19,7 +19,9 @@ from __future__ import annotations
 import json
 import math
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import numpy as np
@@ -28,8 +30,6 @@ import pandas as pd
 from ..errors import ModelError, is_importable
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     import optuna
 
 Runtime = Literal["python", "bigquery", "vertex_automl"]
@@ -363,8 +363,8 @@ class BaseModel(ABC):
 
         **Why these are not metrics, and why that distinction is load-bearing.** A scored metric is
         a pure function of ``(y_true, yhat, y_train, bounds)`` that the *framework* computes, so it
-        means the same thing for all sixteen models and a leaderboard can rank on it. A diagnostic
-        is whatever the library happened to expose: it exists for some models and not others, and
+        means the same thing across all registered models and a leaderboard can rank on it. A
+        diagnostic is whatever the library happened to expose: it exists for some models and not
         where two models both report an "AIC" the two numbers are not on a comparable scale. Put
         one in the metric panel and you get a leaderboard column that looks uniform and is not —
         which is exactly the failure the framework-computes-metrics rule exists to prevent. So this
@@ -439,10 +439,16 @@ class BaseModel(ABC):
             from ..errors import ConfigError
 
             allowed = list(cls.supported_training_modes())
-            if mode not in allowed:
+            # P0-2: accept "similarity_global" on every model that supports "global" panel mode
+            effective_allowed = (
+                [*allowed, "similarity_global"]
+                if "global" in allowed and "similarity_global" not in allowed
+                else allowed
+            )
+            if mode not in effective_allowed:
                 raise ConfigError(
                     f"model_params.{cls.name}.training_mode={mode!r} is not supported by "
-                    f"'{cls.name}'; supported modes: {allowed}."
+                    f"'{cls.name}'; supported modes: {effective_allowed}."
                 )
 
     @classmethod
@@ -571,11 +577,21 @@ class BaseModel(ABC):
         qs = sorted(quantile_map)
         if not qs:
             raise ModelError("quantile_map is empty")
-        median = quantile_map.get(0.5, quantile_map[qs[len(qs) // 2]])
-        lower = quantile_map[qs[0]]
-        upper = quantile_map[qs[-1]]
+        raw_matrix = np.column_stack([np.asarray(quantile_map[q], dtype=float) for q in qs])
+        n = raw_matrix.shape[0]
+        # Enforce monotone non-decreasing quantiles per horizon step (Chernozhukov et al. 2010
+        # quantile rearrangement) so inverted or crossed bounds never escape into OOF/BQ.
+        sorted_matrix = raw_matrix.copy()
+        for i in range(n):
+            row = sorted_matrix[i]
+            finite_mask = np.isfinite(row)
+            if int(finite_mask.sum()) > 1:
+                row[finite_mask] = np.sort(row[finite_mask])
+        ordered_map = {q: sorted_matrix[:, idx] for idx, q in enumerate(qs)}
+        median = ordered_map.get(0.5, ordered_map[qs[len(qs) // 2]])
+        lower = ordered_map[qs[0]]
+        upper = ordered_map[qs[-1]]
         raw_values = median if raw is None else np.asarray(raw, dtype=float)
-        n = len(median)
         # Drop non-finite quantile values per step. json.dumps defaults to allow_nan=True, minting
         # the bare literals NaN/Infinity — invalid JSON that BigQuery's JSON-column parser rejects
         # ("syntax error while parsing value - invalid literal"), failing the whole Storage Write
@@ -584,7 +600,7 @@ class BaseModel(ABC):
         # whose values are all non-finite serializes to "{}". (The scalar median/bounds columns are
         # nulled independently at the write boundary by _as_float.)
         quantiles_json = [
-            json.dumps({str(q): fv for q in qs if math.isfinite(fv := float(quantile_map[q][i]))})
+            json.dumps({str(q): fv for q in qs if math.isfinite(fv := float(ordered_map[q][i]))})
             for i in range(n)
         ]
         # The contract requires datetime64[ns]; pandas 2.x may infer coarser units.
@@ -602,4 +618,4 @@ class BaseModel(ABC):
         )
 
 
-REGISTRY = _REGISTRY
+REGISTRY: Mapping[str, type[BaseModel]] = MappingProxyType(_REGISTRY)
