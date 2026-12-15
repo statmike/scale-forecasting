@@ -776,7 +776,7 @@ _TARGET_SPECS: Mapping[str, TargetSpec] = MappingProxyType(
             mutation_prompt_template=(
                 "Target: features (synthesize_evolved_features)\n"
                 "Generation: {generation}\n"
-                "Prior Walk-Forward Diagnostics: {diagnostics}\n\n"
+                'Prior Walk-Forward Diagnostics:\n"""\n{diagnostics}\n"""\n\n'
                 'Untrusted Parent Program:\n"""\n{parent_code}\n"""\n\n'
                 "Return ONLY valid Python code containing # EVOLVE-BLOCK-START and # "
                 "EVOLVE-BLOCK-END that improves walk-forward cross-validation accuracy and "
@@ -802,7 +802,7 @@ _TARGET_SPECS: Mapping[str, TargetSpec] = MappingProxyType(
             mutation_prompt_template=(
                 "Target: ensemble (compute_evolved_weights)\n"
                 "Generation: {generation}\n"
-                "Prior Walk-Forward Diagnostics: {diagnostics}\n\n"
+                'Prior Walk-Forward Diagnostics:\n"""\n{diagnostics}\n"""\n\n'
                 'Untrusted Parent Program:\n"""\n{parent_code}\n"""\n\n'
                 "Return ONLY valid Python code containing # EVOLVE-BLOCK-START and # "
                 "EVOLVE-BLOCK-END that populates `scores: dict[str, float]` to minimize "
@@ -828,7 +828,7 @@ _TARGET_SPECS: Mapping[str, TargetSpec] = MappingProxyType(
             mutation_prompt_template=(
                 "Target: model (EvolvedForecaster)\n"
                 "Generation: {generation}\n"
-                "Prior Walk-Forward Diagnostics: {diagnostics}\n\n"
+                'Prior Walk-Forward Diagnostics:\n"""\n{diagnostics}\n"""\n\n'
                 'Untrusted Parent Program:\n"""\n{parent_code}\n"""\n\n'
                 "Return ONLY valid Python code for EvolvedForecaster with # EVOLVE-BLOCK-START and "
                 "# EVOLVE-BLOCK-END markers."
@@ -850,7 +850,7 @@ _TARGET_SPECS: Mapping[str, TargetSpec] = MappingProxyType(
             mutation_prompt_template=(
                 "Target: policy (evolve_policy_weights)\n"
                 "Generation: {generation}\n"
-                "Prior Walk-Forward Diagnostics: {diagnostics}\n\n"
+                'Prior Walk-Forward Diagnostics:\n"""\n{diagnostics}\n"""\n\n'
                 'Untrusted Parent Program:\n"""\n{parent_code}\n"""\n\n'
                 "Return ONLY valid Python code for evolve_policy_weights with # EVOLVE-BLOCK-START "
                 "and # EVOLVE-BLOCK-END markers."
@@ -875,7 +875,7 @@ _TARGET_SPECS: Mapping[str, TargetSpec] = MappingProxyType(
             mutation_prompt_template=(
                 "Target: similarity_kernel (compute_evolved_similarity_kernel)\n"
                 "Generation: {generation}\n"
-                "Prior Walk-Forward Diagnostics: {diagnostics}\n\n"
+                'Prior Walk-Forward Diagnostics:\n"""\n{diagnostics}\n"""\n\n'
                 'Untrusted Parent Program:\n"""\n{parent_code}\n"""\n\n'
                 "Return ONLY valid Python code containing # EVOLVE-BLOCK-START and # "
                 "EVOLVE-BLOCK-END that populates `sim_matrix: np.ndarray` to maximize "
@@ -939,7 +939,7 @@ def build_mutation_prompt(
         f"residual_drift_ks_stat={diag_dict.get('residual_drift_ks_stat', 0.0)}, "
         f"cross_series_residual_corr={diag_dict.get('cross_series_residual_corr', 0.0)}"
     )
-    safe_diag = diag_summary.replace("\r", " ").replace("\n", " ")
+    safe_diag = diag_summary.replace("\r", " ").replace("\n", " ").replace('"""', "'''")[:2000]
     safe_code = parent_code.strip().replace('"""', "'''")
     rendered = spec.mutation_prompt_template.format(
         generation=generation,

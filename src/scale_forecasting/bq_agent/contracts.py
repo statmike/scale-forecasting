@@ -254,16 +254,19 @@ class BQAgentRegistration:
 _HTML_TAG_RE = re.compile(r"<[a-zA-Z/!?][^>]*>")
 _MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+_MD_REF_LINK_DEF_RE = re.compile(r"(?m)^\s*\[[^\]]+\]:\s*\S+.*$")
 _UNSAFE_URI_RE = re.compile(r"(?i)\b(?:javascript|vbscript|data):")
 _TRUSTED_MD_LINK_PREFIXES: tuple[str, ...] = (
     "https://console.cloud.google.com/",
     "#",
 )
+_BLOCKED_VEGALITE_KEYS: frozenset[str] = frozenset({"url", "href"})
 
 
 def _sanitize_markdown_narrative(text: str) -> str:
     """Sanitize LLM-generated narrative before rendering as Jupyter/Colab Markdown."""
     cleaned = _HTML_TAG_RE.sub("", text)
+    cleaned = _MD_REF_LINK_DEF_RE.sub("", cleaned)
     cleaned = _MD_IMAGE_RE.sub(
         lambda m: f"(image redacted: {m.group(1)})" if m.group(1).strip() else "(image redacted)",
         cleaned,
@@ -282,6 +285,19 @@ def _sanitize_markdown_narrative(text: str) -> str:
     if cleaned.count("```") % 2 == 1:
         cleaned = f"{cleaned}\n```"
     return cleaned
+
+
+def _sanitize_vegalite_spec(spec: Any) -> Any:
+    """Recursively strip external ``url`` and ``href`` keys from untrusted Vega-Lite specs."""
+    if isinstance(spec, dict):
+        return {
+            key: _sanitize_vegalite_spec(val)
+            for key, val in spec.items()
+            if str(key).strip().lower() not in _BLOCKED_VEGALITE_KEYS
+        }
+    if isinstance(spec, list):
+        return [_sanitize_vegalite_spec(item) for item in spec]
+    return spec
 
 
 def _sanitize_inline_markdown_token(text: str) -> str:
@@ -324,10 +340,15 @@ class BQAgentResponse:
             parts.extend(["", "```sql", _sanitize_sql_fence_body(self.sql), "```"])
         if not self.df.empty:
             try:
-                preview = self.df.head(10).to_markdown(index=False)
+                raw_preview = self.df.head(10).to_markdown(index=False)
+                preview = _sanitize_markdown_narrative(raw_preview) if raw_preview else ""
             except (ImportError, ValueError) as exc:
                 logger.debug("Falling back to plain-text table preview: %s", exc)
-                preview = "```text\n" + self.df.head(10).to_string(index=False) + "\n```"
+                preview = (
+                    "```text\n"
+                    + _sanitize_sql_fence_body(self.df.head(10).to_string(index=False))
+                    + "\n```"
+                )
             if preview:
                 parts.extend(["", preview])
         return "\n".join(parts)
@@ -356,7 +377,9 @@ class BQAgentResponse:
                 if get_ipython() is not None:
                     display(
                         {
-                            "application/vnd.vegalite.v5+json": self.chart_spec,
+                            "application/vnd.vegalite.v5+json": _sanitize_vegalite_spec(
+                                self.chart_spec
+                            ),
                             "text/plain": self.answer or "Forecast Registry Agent chart",
                         },
                         raw=True,

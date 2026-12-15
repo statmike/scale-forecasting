@@ -523,6 +523,10 @@ class IslandPopulationBuffer:
         return min(all_cands, key=lambda c: c.score) if all_cands else None
 
 
+class _RecitationBlockedError(RuntimeError):
+    """Raised when Vertex AI blocks candidate generation due to recitation detection."""
+
+
 class VertexGeminiEvolutionClient:
     """Backup non-default evolution transport using standard Vertex AI Gemini.
 
@@ -586,7 +590,7 @@ class VertexGeminiEvolutionClient:
         candidate_model: str,
     ) -> None:
         """Raise an explicit error if any candidate was blocked for recitation."""
-        if not isinstance(candidates, (list, tuple)):
+        if not isinstance(candidates, Sequence) or isinstance(candidates, (str, bytes, bytearray)):
             return
         for cand in candidates:
             reason = (
@@ -600,7 +604,7 @@ class VertexGeminiEvolutionClient:
                     candidate_model,
                     reason,
                 )
-                raise RuntimeError(
+                raise _RecitationBlockedError(
                     f"Vertex AI Gemini blocked generation for {candidate_model} "
                     "due to recitation check (FINISH_REASON_RECITATION)."
                 )
@@ -651,6 +655,8 @@ class VertexGeminiEvolutionClient:
                         )
                         if "text" in resp:
                             return str(resp["text"])
+                except _RecitationBlockedError:
+                    raise
                 except Exception as exc:  # noqa: BLE001 - retry fallback model on preview 404
                     last_exc = exc
                     _log.warning(
@@ -695,6 +701,8 @@ class VertexGeminiEvolutionClient:
                             parts = cands[0].get("content", {}).get("parts", [])
                             if parts and "text" in parts[0]:
                                 return str(parts[0]["text"])
+                except _RecitationBlockedError:
+                    raise
                 except Exception as exc:
                     last_exc = exc
                     _log.warning(
